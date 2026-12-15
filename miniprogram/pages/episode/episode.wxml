@@ -1,0 +1,118 @@
+<view class="page">
+  <view class="task-banner" wx:for="{{tasks}}" wx:key="id">
+    <view class="task-head">
+      <text class="task-name">{{item.title}}</text>
+      <text class="task-percent">{{item.percentText}}</text>
+    </view>
+    <text class="task-stage" wx:if="{{item.stage}}">{{item.stage}}</text>
+    <view class="task-track">
+      <view class="task-fill" style="{{item.progressStyle}}"></view>
+    </view>
+  </view>
+
+  <view class="skeleton" wx:if="{{viewState === 'loading'}}">
+    <view class="skeleton-line"></view>
+    <view class="skeleton-line"></view>
+    <view class="skeleton-line short"></view>
+  </view>
+
+  <view class="state" wx:elif="{{viewState === 'error'}}">
+    <text class="state-title">加载失败</text>
+    <text class="state-desc">{{errorMessage}}</text>
+    <view class="state-action" bindtap="handleRetry">重新加载</view>
+  </view>
+
+  <block wx:else>
+    <view class="hero" wx:if="{{episode}}">
+      <text class="hero-index">第 {{episode.index}} 集</text>
+      <text class="hero-title">{{episode.title}}</text>
+      <text class="hero-desc" wx:if="{{episode.synopsis}}">{{episode.synopsis}}</text>
+    </view>
+
+    <view class="section-head">
+      <text class="section-title">片段与镜头</text>
+      <text class="section-count">{{clips.length}} 个片段</text>
+    </view>
+
+    <view class="state" wx:if="{{!clips.length}}">
+      <text class="state-title">还没有分镜</text>
+      <text class="state-desc">点下面的「生成分镜」，模型会按这一集的剧本正文拆镜头；也可以直接点「一键出片」从拆镜一路做到出片。</text>
+    </view>
+
+    <view
+      class="clip"
+      wx:for="{{clips}}"
+      wx:key="id"
+      data-id="{{item.id}}"
+      bindtap="handlePlay"
+    >
+      <view class="clip-media">
+        <image class="clip-poster" wx:if="{{item.poster}}" src="{{item.poster}}" mode="aspectFill"></image>
+        <view class="clip-poster clip-poster-fallback" wx:else>
+          <text class="clip-num">{{item.index}}</text>
+        </view>
+        <view class="clip-badge" wx:if="{{item.ready}}">▶</view>
+      </view>
+
+      <view class="clip-body">
+        <view class="clip-top">
+          <text class="clip-title">{{item.title}}</text>
+          <text class="clip-status {{item.statusClass}}">{{item.statusText}}</text>
+        </view>
+        <text class="clip-meta">{{item.metaText}}</text>
+        <text class="clip-sizes" wx:if="{{item.sizeText}}">{{item.sizeText}}</text>
+      </view>
+    </view>
+
+    <view class="bottom-hold"></view>
+  </block>
+
+  <!-- 本集操作条：四个动作都会建任务，同一时间只放一个 -->
+  <view class="bottom-bar" wx:if="{{viewState === 'ready'}}">
+    <view
+      class="bottom-item {{pending || exporting ? 'bottom-item-off' : ''}}"
+      bindtap="handleStoryboard"
+    >{{pending === 'storyboard' ? '拆镜中…' : '生成分镜'}}</view>
+    <view
+      class="bottom-item {{pending || exporting ? 'bottom-item-off' : ''}}"
+      bindtap="handleRender"
+    >{{pending === 'render' ? '出片中…' : '生成本集'}}</view>
+    <view
+      class="bottom-item {{pending || exporting ? 'bottom-item-off' : ''}}"
+      bindtap="handleAuto"
+    >{{pending === 'auto' ? '排队中…' : '一键出片'}}</view>
+    <view
+      class="bottom-item bottom-item-on"
+      bindtap="handleExport"
+    >{{exporting ? '导出中…' : '导出本集'}}</view>
+  </view>
+
+  <!-- 导出进度：ffmpeg 拼接是长任务，给个明确的「在跑」状态，别让人以为点了没反应 -->
+  <view class="sheet" wx:if="{{exporting && exportSheetOpen}}">
+    <view class="sheet-mask" bindtap="handleHideExport"></view>
+    <view class="export-card">
+      <text class="export-title">正在导出本集</text>
+      <text class="export-desc">{{exportStage}}</text>
+      <text class="export-hint">导出在服务器上跑，可以点「收起」继续看别的，稍后再点「导出本集」会接上同一个任务。</text>
+      <view class="export-close" bindtap="handleHideExport">收起</view>
+    </view>
+  </view>
+
+  <!-- 播放层：一次只放一个，避免多路 video 同时解码 -->
+  <view class="player" wx:if="{{playing}}">
+    <view class="player-head">
+      <text class="player-title">{{playing.title}}</text>
+      <text class="player-close" bindtap="handleClosePlayer">关闭</text>
+    </view>
+    <video
+      class="player-video"
+      src="{{playing.video}}"
+      poster="{{playing.poster}}"
+      autoplay
+      controls
+      object-fit="contain"
+      show-center-play-btn
+      enable-progress-gesture
+    ></video>
+  </view>
+</view>

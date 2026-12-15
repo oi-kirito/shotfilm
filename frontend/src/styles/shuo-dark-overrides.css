@@ -1,0 +1,453 @@
+/* shuo 深色外壳：把 app.css 里「白色工作台」写死的浅色组件统一压成深色。
+   只在 shuo 外壳（非画布编辑器）里生效；弹窗 / 下拉是挂在 body 上的，所以用 body:has(...) 做前缀。 */
+body:has(.sf-app.sh-shell) .sf-input,
+body:has(.sf-app.sh-shell) .sf-textarea,
+body:has(.sf-app.sh-shell) .sf-select,
+body:has(.sf-app.sh-shell) select.sf-input {
+  background: #121216; border-color: #2e2e36; color: #ececf1; box-shadow: none;
+}
+body:has(.sf-app.sh-shell) .sf-input:focus,
+body:has(.sf-app.sh-shell) .sf-textarea:focus,
+body:has(.sf-app.sh-shell) .sf-select:focus { border-color: #5a5a66; box-shadow: 0 0 0 3px rgba(139, 107, 255, 0.12); }
+body:has(.sf-app.sh-shell) .sf-input::placeholder,
+body:has(.sf-app.sh-shell) .sf-textarea::placeholder { color: #6c6c76; }
+body:has(.sf-app.sh-shell) .sf-input:disabled,
+body:has(.sf-app.sh-shell) .sf-textarea:disabled { opacity: 0.6; }
+
+body:has(.sf-app.sh-shell) .sf-btn { background: #1c1c22; border-color: #34343d; color: #ececf1; box-shadow: none; }
+body:has(.sf-app.sh-shell) .sf-btn:hover:not(:disabled) { background: #26262d; border-color: #4a4a55; color: #fff; }
+body:has(.sf-app.sh-shell) .sf-btn.primary { background: #f2f2f5; border-color: #f2f2f5; color: #111; }
+body:has(.sf-app.sh-shell) .sf-btn.primary:hover:not(:disabled) { background: #ffffff; border-color: #ffffff; color: #000; filter: none; }
+body:has(.sf-app.sh-shell) .sf-btn.ghost { background: transparent; border-color: transparent; color: #c9c9d2; }
+body:has(.sf-app.sh-shell) .sf-btn.ghost:hover:not(:disabled) { background: #1c1c22; color: #fff; }
+body:has(.sf-app.sh-shell) .sf-btn.danger { background: rgba(255, 107, 107, 0.1); border-color: rgba(255, 107, 107, 0.35); color: #ff8a8a; }
+body:has(.sf-app.sh-shell) .sf-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+body:has(.sf-app.sh-shell) .sf-btn.primary:disabled { background: #5a5a62; border-color: #5a5a62; color: #d6d6dc; opacity: 1; }
+
+body:has(.sf-app.sh-shell) .sf-card { background: #141418; border-color: #26262e; box-shadow: none; }
+body:has(.sf-app.sh-shell) .sf-iconbtn { background: #1c1c22; border-color: #34343d; color: #d0d0d8; }
+body:has(.sf-app.sh-shell) .sf-iconbtn:hover:not(:disabled) { background: #26262d; color: #fff; }
+body:has(.sf-app.sh-shell) .sf-tag { background: #26262d; border-color: transparent; color: #c9c9d2; }
+body:has(.sf-app.sh-shell) .sf-tag.ok { background: rgba(52, 211, 153, 0.14); color: #5fe0ae; }
+body:has(.sf-app.sh-shell) .sf-tag.warn { background: rgba(245, 176, 65, 0.14); color: #f5c26b; }
+body:has(.sf-app.sh-shell) .sf-tag.err { background: rgba(255, 107, 107, 0.14); color: #ff8a8a; }
+body:has(.sf-app.sh-shell) .sf-tag.accent { background: rgba(139, 107, 255, 0.18); color: #c3b2ff; }
+
+/* 下拉胶囊（ChipSelect）没传 dark 的地方也按深色画 */
+body:has(.sf-app.sh-shell) .sf-cs-btn { background: #141418; border-color: #2e2e36; color: #ececf1; }
+body:has(.sf-app.sh-shell) .sf-cs-btn:hover:not(:disabled) { border-color: #4a4a55; }
+body:has(.sf-app.sh-shell) .sf-cs-menu { background: #16161b; border-color: #2e2e36; color: #ececf1; box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55); }
+body:has(.sf-app.sh-shell) .sf-cs-opt { color: #d0d0d8; background: transparent; }
+body:has(.sf-app.sh-shell) .sf-cs-opt:hover:not(:disabled) { background: #22222a; color: #fff; }
+body:has(.sf-app.sh-shell) .sf-cs-opt.on { background: #26262d; color: #fff; }
+body:has(.sf-app.sh-shell) .sf-cs-opt:disabled { color: #6c6c76; }
+body:has(.sf-app.sh-shell) .sf-cs-option-meta { color: #8a8a95; }
+
+body:has(.sf-app.sh-shell) .sf-menu { background: #16161b; border-color: #2e2e36; }
+body:has(.sf-app.sh-shell) .sf-menu-item { color: #d0d0d8; }
+body:has(.sf-app.sh-shell) .sf-menu-item:hover { background: #22222a; color: #fff; }
+body:has(.sf-app.sh-shell) .sf-menu-item.danger { color: #ff8a8a; }
+
+body:has(.sf-app.sh-shell) .sf-modal { background: #141418; border-color: #2e2e36; color: #ececf1; }
+body:has(.sf-app.sh-shell) .sf-modal-head,
+body:has(.sf-app.sh-shell) .sf-modal-foot { border-color: #26262e; }
+body:has(.sf-app.sh-shell) .sf-modal-title { color: #fff; }
+body:has(.sf-app.sh-shell) .sf-modal-sub { color: #9a9aa5; }
+body:has(.sf-app.sh-shell) .sf-mask { background: rgba(0, 0, 0, 0.6); }
+body:has(.sf-app.sh-shell) .sf-toast { background: #1c1c22; border-color: #34343d; color: #ececf1; }
+
+/* 工作台旧组件 */
+body:has(.sf-app.sh-shell) .sf-step-n { background: transparent; color: inherit; }
+body:has(.sf-app.sh-shell) .sf-asset-run-strip { background: #141418; border-color: #2a2a31; color: #c9c9d2; }
+body:has(.sf-app.sh-shell) .sf-asset-run-strip.live { background: rgba(139, 107, 255, 0.1); border-color: rgba(139, 107, 255, 0.4); color: #c3b2ff; }
+body:has(.sf-app.sh-shell) .sf-asset-run-strip.has-failure:not(.live) { background: rgba(255, 107, 107, 0.08); border-color: rgba(255, 107, 107, 0.35); color: #ff8a8a; }
+body:has(.sf-app.sh-shell) .sf-asset-run-strip strong { color: #ececf1; }
+body:has(.sf-app.sh-shell) .sf-asset-run-strip.live strong { color: #d7ccff; }
+body:has(.sf-app.sh-shell) .sf-asset-run-current { color: #9a9aa5; }
+body:has(.sf-app.sh-shell) .sf-asset-run-meter { background: #26262d; }
+body:has(.sf-app.sh-shell) .sf-asset-run-meter i { background: #8b6bff; }
+body:has(.sf-app.sh-shell) .sf-asset-run-strip b { color: #c9c9d2; }
+body:has(.sf-app.sh-shell) .sf-live-tasks { background: #16161b; border-color: #2e2e36; color: #ececf1; box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55); }
+body:has(.sf-app.sh-shell) .sf-live-tasks-handle { background: #1c1c22; color: #ececf1; border-color: #2e2e36; }
+body:has(.sf-app.sh-shell) .sf-live-tasks-handle:hover { background: #26262d; }
+body:has(.sf-app.sh-shell) .sf-prompt-box { background: #121216; border-color: #2a2a31; color: #ececf1; }
+body:has(.sf-app.sh-shell) .sf-clip-n,
+body:has(.sf-app.sh-shell) .sf-fdot { background: #26262d; color: #ececf1; border-color: #34343d; }
+body:has(.sf-app.sh-shell) .sf-ep-done { background: rgba(52, 211, 153, 0.85); color: #06281b; }
+body:has(.sf-app.sh-shell) .sf-update-notice:hover { background: #1c1c22; }
+body:has(.sf-app.sh-shell) .sf-text-action { color: #c9c9d2; }
+body:has(.sf-app.sh-shell) .sf-text-action:hover { color: #fff; }
+body:has(.sf-app.sh-shell) .sf-asset-media.audio { background: #1c1c22; }
+body:has(.sf-app.sh-shell) .sf-voice-tab-count { background: #26262d; color: #c9c9d2; }
+body:has(.sf-app.sh-shell) ::-webkit-scrollbar-thumb { background: #34343d; }
+
+/* 素材库 / 任务记录 / 设置等页面自带的标题栏 */
+.sf-app.sh-shell .sf-top { background: rgba(5, 5, 6, 0.94); border-bottom-color: #1a1a20; }
+.sf-app.sh-shell .sf-top h1 { color: #fff; }
+.sf-app.sh-shell .sf-top-sub { color: #9a9aa5; }
+/* 没有左侧栏了，收起侧栏的按钮也不要了 */
+.sf-app.sh-shell .sf-top-side-toggle { display: none; }
+.sf-app.sh-shell .sf-top-back { background: #141418; border-color: #2e2e36; color: #ececf1; }
+
+/* =====================================================================
+   通用控件状态统一（悬停 / 按下 / 聚焦 / 禁用）
+   作用范围：shuo 外壳（.sf-app.sh-shell）+ 登录页 / 桌面初始化页（.sh-auth）。
+   只补状态、不改尺寸和布局；页面自己的专用样式（更高优先级）照常生效。
+   设计变量见 app.css :root 与 shuo-shell.css。
+   ===================================================================== */
+
+/* ---- 焦点环：键盘操作时才出现，鼠标点击不出现。:where 让它优先级为最低，页面自定义的焦点样式照常覆盖 ---- */
+:where(body:has(.sf-app.sh-shell), body:has(.sh-auth))
+  :where(button, a[href], summary, [role='button'], [role='tab'], [role='menuitem'], [role='option'], [role='switch'], [role='checkbox'], [tabindex]:not([tabindex='-1'])):focus-visible {
+  outline: 2px solid var(--focus-color);
+  outline-offset: 2px;
+}
+/* 原来浅色主题的文字选中色在深色背景上几乎看不见 */
+:where(body:has(.sf-app.sh-shell), body:has(.sh-auth)) ::selection { background: rgba(139, 107, 255, 0.38); color: #fff; }
+/* 原生复选框 / 单选 / 滑块跟主题色走 */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(input[type='checkbox'], input[type='radio'], input[type='range'], progress) { accent-color: var(--accent); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) select option { background-color: #16161b; color: #ececf1; }
+
+/* ---- 按钮 .sf-btn ---- */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-btn {
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out), filter var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+.sh-auth .sf-btn { background: #1c1c22; border-color: #34343d; color: #ececf1; }
+.sh-auth .sf-btn:hover:not(:disabled) { background: #26262d; border-color: #4a4a55; color: #fff; }
+.sh-auth .sf-btn.primary { background: #f2f2f5; border-color: #f2f2f5; color: #111; }
+.sh-auth .sf-btn.primary:hover:not(:disabled) { background: #fff; border-color: #fff; color: #000; filter: none; }
+.sh-auth .sf-btn.ghost { background: transparent; border-color: transparent; color: #c9c9d2; }
+.sh-auth .sf-btn.ghost:hover:not(:disabled) { background: #1c1c22; color: #fff; }
+.sh-auth .sf-btn.primary:disabled { background: #5a5a62; border-color: #5a5a62; color: #d6d6dc; opacity: 1; }
+/* 按下：轻微下沉 + 压暗，所有变体通用 */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-btn:active:not(:disabled) { transform: translateY(1px); filter: brightness(0.9); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-btn:focus-visible { outline: 2px solid var(--focus-color); outline-offset: 2px; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-btn:disabled { cursor: not-allowed; transform: none; filter: none; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-btn[aria-busy='true'] { cursor: progress; }
+/* 危险按钮悬停时原来会变成普通灰按钮（红色含义丢失） */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-btn.danger:hover:not(:disabled) {
+  background: rgba(255, 107, 107, 0.18); border-color: rgba(255, 107, 107, 0.55); color: #ffa3a3;
+}
+/* 白色主按钮里的加载圈原来是白色，看不见 */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-btn.primary:not(:disabled) .sf-spin { border-color: rgba(0, 0, 0, 0.18); border-top-color: #111; }
+
+/* ---- 图标按钮 .sf-iconbtn ---- */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-iconbtn {
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-iconbtn:active:not(:disabled) { transform: translateY(1px); filter: brightness(0.9); }
+/* 原来焦点环是浅色主题的半透明黑，深色下看不见 */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-iconbtn:focus-visible { outline: 2px solid var(--focus-color); outline-offset: 2px; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-iconbtn:disabled { opacity: var(--disabled-opacity); cursor: not-allowed; }
+
+/* ---- 输入框 / 多行输入 / 原生下拉 ---- */
+.sh-auth :is(.sf-input, .sf-textarea, .sf-select) { background: #121216; border-color: #2e2e36; color: #ececf1; box-shadow: none; }
+.sh-auth :is(.sf-input, .sf-textarea)::placeholder { color: #6c6c76; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-input, .sf-textarea, .sf-select) {
+  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-input, .sf-textarea, .sf-select):hover:not(:focus):not(:disabled):not([readonly]) { border-color: #42424c; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-input, .sf-textarea, .sf-select):focus {
+  border-color: rgba(139, 107, 255, 0.7); box-shadow: var(--focus-ring); outline: none;
+}
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-input, .sf-textarea, .sf-select):disabled { opacity: 0.55; cursor: not-allowed; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-input, .sf-textarea, .sf-select)[aria-invalid='true'] { border-color: rgba(255, 107, 107, 0.7); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-input, .sf-textarea, .sf-select)[aria-invalid='true']:focus { box-shadow: 0 0 0 3px rgba(255, 107, 107, 0.2); }
+/* 浏览器自动填充默认是浅蓝底，深色主题里很刺眼 */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-input:-webkit-autofill {
+  -webkit-text-fill-color: #ececf1; caret-color: #ececf1;
+  box-shadow: 0 0 0 1000px #121216 inset; transition: background-color 99999s;
+}
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-input:-webkit-autofill:focus { box-shadow: 0 0 0 1000px #121216 inset, var(--focus-ring); }
+
+/* ---- 胶囊下拉 ChipSelect ---- */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-cs-btn { transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-cs-btn:focus-visible { outline: 2px solid var(--focus-color); outline-offset: 2px; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-cs-btn:disabled { opacity: var(--disabled-opacity); cursor: not-allowed; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-cs-opt:focus-visible { outline: 2px solid var(--focus-color); outline-offset: -2px; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-cs-opt:disabled { cursor: not-allowed; }
+
+/* ---- 卡片菜单 .sf-menu ---- */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-menu { box-shadow: var(--shadow-pop); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-menu-item { transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-menu-item:active:not(:disabled) { background: #2a2a32; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-menu-item:focus-visible { outline: 2px solid var(--focus-color); outline-offset: -2px; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-menu-item:disabled { opacity: var(--disabled-opacity); cursor: not-allowed; background: transparent; }
+/* 删除类菜单项悬停时原来会变白字（红色含义丢失） */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-menu-item.danger:hover:not(:disabled) { background: rgba(255, 107, 107, 0.12); color: #ffa3a3; }
+
+/* ---- 分段标签 .sf-tab ---- */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-tab { transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-tab:hover:not(.on) { color: var(--text); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-tab:focus-visible { outline: 2px solid var(--focus-color); outline-offset: -2px; }
+
+/* ---- 状态标签 .sf-tag：可点击的标签给出悬停反馈 ---- */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(button.sf-tag, a.sf-tag) { cursor: pointer; transition: filter var(--dur-fast) var(--ease-out); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(button.sf-tag, a.sf-tag):hover:not(:disabled) { filter: brightness(1.2); }
+
+/* ---- 开关 .sf-switch（新增通用组件）----
+   用法：<button type="button" role="switch" aria-checked={on} className="sf-switch" />
+   与设置弹窗里的开关同尺寸同配色；也兼容 .on 类名。 */
+.sf-switch {
+  position: relative; display: inline-block; flex: none; width: 36px; height: 20px; padding: 0; border: 0;
+  border-radius: var(--radius-pill); background: #3a3a44; cursor: pointer; vertical-align: middle;
+  transition: background-color var(--dur) var(--ease-out);
+}
+.sf-switch::after {
+  content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%;
+  background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4); transition: transform var(--dur) var(--ease-out), width var(--dur-fast) var(--ease-out);
+}
+.sf-switch:hover:not(:disabled) { background: #4a4a55; }
+.sf-switch:is([aria-checked='true'], .on) { background: var(--accent, #8b6bff); }
+.sf-switch:is([aria-checked='true'], .on):hover:not(:disabled) { background: #9b80ff; }
+.sf-switch:is([aria-checked='true'], .on)::after { transform: translateX(16px); }
+.sf-switch:active:not(:disabled)::after { width: 19px; }
+.sf-switch:is([aria-checked='true'], .on):active:not(:disabled)::after { transform: translateX(13px); }
+.sf-switch:focus-visible { outline: 2px solid var(--focus-color, #b9a6ff); outline-offset: 2px; }
+.sf-switch:disabled { opacity: var(--disabled-opacity, 0.45); cursor: not-allowed; }
+
+/* ---- 气泡提示 [data-tip]（新增）----
+   <button data-tip="显示密码" data-tip-pos="top|bottom|left|right"> ，默认显示在下方。
+   悬停 350ms 或键盘聚焦时出现；用了 ::after 的元素不要再加 data-tip。 */
+:where([data-tip]) { position: relative; }
+:where([data-tip])::after {
+  content: attr(data-tip); position: absolute; z-index: var(--z-toast, 200); left: 50%; top: calc(100% + 6px);
+  width: max-content; max-width: 260px; padding: 5px 9px; border: 1px solid #3a3a44; border-radius: var(--radius-sm, 6px);
+  background: #26262d; color: #f2f2f5; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font-size: 12px; font-weight: 400; line-height: 1.45; letter-spacing: 0; text-align: left; white-space: normal; overflow-wrap: anywhere;
+  pointer-events: none; opacity: 0; visibility: hidden; transform: translate(-50%, -3px);
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out), visibility 0s linear var(--dur-fast);
+}
+:where([data-tip]):is(:hover, :focus-visible)::after {
+  opacity: 1; visibility: visible; transform: translate(-50%, 0);
+  transition: opacity var(--dur-fast) var(--ease-out) 350ms, transform var(--dur-fast) var(--ease-out) 350ms, visibility 0s linear 350ms;
+}
+:where([data-tip='']):is(:hover, :focus-visible)::after { display: none; }
+:where([data-tip][data-tip-pos='top'])::after { top: auto; bottom: calc(100% + 6px); transform: translate(-50%, 3px); }
+:where([data-tip][data-tip-pos='top']):is(:hover, :focus-visible)::after { transform: translate(-50%, 0); }
+:where([data-tip][data-tip-pos='left'])::after { left: auto; right: calc(100% + 6px); top: 50%; transform: translate(3px, -50%); }
+:where([data-tip][data-tip-pos='left']):is(:hover, :focus-visible)::after { transform: translate(0, -50%); }
+:where([data-tip][data-tip-pos='right'])::after { left: calc(100% + 6px); top: 50%; transform: translate(-3px, -50%); }
+:where([data-tip][data-tip-pos='right']):is(:hover, :focus-visible)::after { transform: translate(0, -50%); }
+/* 靠右边缘的按钮用 end：气泡右对齐，不会冲出屏幕 */
+:where([data-tip][data-tip-pos='bottom-end'])::after { left: auto; right: 0; transform: translateY(-3px); }
+:where([data-tip][data-tip-pos='bottom-end']):is(:hover, :focus-visible)::after { transform: none; }
+
+/* ---- 滚动条：深色下细一点，悬停变粗变亮 ---- */
+/* 原来深色主题没写悬停色，鼠标移上去会变成浅色主题的米灰色 */
+body:has(.sf-app.sh-shell) ::-webkit-scrollbar-thumb { border: 2px solid transparent; background-clip: padding-box; border-radius: 999px; }
+body:has(.sf-app.sh-shell) ::-webkit-scrollbar-thumb:hover { background: #4a4a55; border-width: 1px; background-clip: padding-box; }
+body:has(.sf-app.sh-shell) ::-webkit-scrollbar-thumb:active { background: #5a5a66; border-width: 1px; background-clip: padding-box; }
+body:has(.sf-app.sh-shell) ::-webkit-scrollbar-corner { background: transparent; }
+
+/* ---- 提示条 toast ----
+   挪到右上角顶栏下方：原来在右下角，会盖住 AI 助手输入框和发送按钮。
+   提示条不拦截鼠标，盖住的按钮照样能点。
+   11-23：顶栏下方右侧仍会压住工作台二级导航右侧的「项目设置 / 一键成片」和 AI 助手侧栏的「新对话 / 关闭」，
+   改为：有工作台二级导航时再往下让出导航高度；AI 助手侧栏打开时让到侧栏左边。 */
+.sf-toasts { top: 64px; right: 16px; bottom: auto; align-items: flex-end; pointer-events: none; z-index: var(--z-toast, 200); }
+body:not(:has(.sh-header)) .sf-toasts { top: 16px; }
+body:has(.sh-ws-nav) .sf-toasts { top: 120px; }
+body:has(.sh-wa:not(.closing)) .sf-toasts { right: calc(var(--sh-wa-w, 420px) + 16px); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast {
+  display: flex; align-items: flex-start; gap: 9px; box-sizing: border-box;
+  min-width: 220px; max-width: min(420px, calc(100vw - 32px)); padding: 10px 14px 10px 11px;
+  border: 1px solid #34343d; border-radius: var(--radius, 10px); background: rgba(28, 28, 34, 0.97); color: #ececf1;
+  box-shadow: var(--shadow-pop); font-size: 13px; line-height: 1.55; white-space: pre-line; overflow-wrap: anywhere;
+  pointer-events: none; animation: sh-toast-in var(--dur) var(--ease-out);
+}
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast::before {
+  content: 'i'; flex: none; width: 18px; height: 18px; margin-top: 1px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 11px; font-weight: 700; line-height: 1; font-family: var(--font); background: rgba(139, 107, 255, 0.22); color: #c3b2ff;
+}
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast.ok { border-color: rgba(52, 211, 153, 0.35); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast.ok::before { content: '✓'; background: rgba(52, 211, 153, 0.18); color: #5fe0ae; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast.warn { border-color: rgba(245, 176, 65, 0.38); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast.warn::before { content: '!'; background: rgba(245, 176, 65, 0.18); color: #f5c26b; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast.err { border-color: rgba(255, 107, 107, 0.42); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast.err::before { content: '!'; background: rgba(255, 107, 107, 0.2); color: #ff8a8a; }
+@keyframes sh-toast-in { from { opacity: 0; transform: translateY(-6px); } }
+
+/* ---- 弹窗 Modal：进场动效、长标题省略 ---- */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-mask { animation: sh-mask-in var(--dur) var(--ease-out); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-modal { box-shadow: var(--shadow-modal); animation: sh-modal-in var(--dur-slow) var(--ease-out); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-modal:focus { outline: none; }
+.sf-modal-head .sf-modal-title { flex: 0 1 auto; }
+.sf-modal-head .sf-modal-title > h3 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sf-modal-head .sf-modal-title > .sf-modal-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@keyframes sh-mask-in { from { opacity: 0; } }
+@keyframes sh-modal-in { from { opacity: 0; transform: translateY(8px) scale(0.985); } }
+
+@media (prefers-reduced-motion: reduce) {
+  :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-mask, .sf-modal, .sf-toast) { animation: none; }
+  :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-btn, .sf-iconbtn):active:not(:disabled) { transform: none; }
+  .sf-switch, .sf-switch::after, :where([data-tip])::after { transition: none; }
+}
+
+/* =====================================================================
+   登录页 / 桌面端初始化页（.sh-auth）：与 shuo 外壳同一套深色视觉
+   ===================================================================== */
+.sh-auth {
+  position: relative; min-height: 100%; height: 100%; display: grid; place-items: center; padding: 24px; overflow-y: auto;
+  background: radial-gradient(900px 520px at 50% -10%, rgba(139, 107, 255, 0.16), transparent 62%),
+    radial-gradient(700px 420px at 90% 110%, rgba(75, 123, 255, 0.1), transparent 60%), #050506;
+  color: #ececf1;
+}
+.sh-auth-card {
+  width: min(392px, 100%); margin: auto; padding: 30px 28px 24px; border: 1px solid #26262e; border-radius: 16px;
+  background: rgba(20, 20, 24, 0.92); box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55); animation: sh-modal-in var(--dur-slow) var(--ease-out);
+}
+.sh-auth-brand { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.sh-auth-brand svg { width: 30px; height: 30px; flex: none; }
+.sh-auth-brand b { font-size: 22px; font-weight: 800; letter-spacing: -0.01em; color: #fff; }
+.sh-auth-sub { margin: 0 0 22px; font-size: 13px; color: #9a9aa5; }
+.sh-auth-tabs { display: flex; gap: 4px; padding: 3px; margin-bottom: 20px; border: 1px solid #26262e; border-radius: 10px; background: #0f0f12; }
+.sh-auth-tabs button {
+  flex: 1; height: 32px; border: 0; border-radius: 7px; background: transparent; color: #9a9aa5; font-size: 13px; cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.sh-auth-tabs button:hover:not([aria-selected='true']) { color: #ececf1; background: rgba(255, 255, 255, 0.04); }
+.sh-auth-tabs button[aria-selected='true'] { background: #26262d; color: #fff; font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4); }
+.sh-auth .sf-field { margin-bottom: 14px; }
+.sh-auth .sf-label { color: #c9c9d2; font-size: 12.5px; margin-bottom: 6px; }
+.sh-auth .sf-input { height: 40px; padding: 0 12px; border-radius: 9px; font-size: 14px; }
+.sh-auth-pass { position: relative; }
+.sh-auth-pass .sf-input { padding-right: 42px; }
+.sh-auth-eye {
+  position: absolute; top: 50%; right: 6px; width: 30px; height: 30px; margin-top: -15px; display: grid; place-items: center;
+  border: 0; border-radius: 7px; background: transparent; color: #8a8a95; cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.sh-auth-eye:hover { background: rgba(255, 255, 255, 0.06); color: #ececf1; }
+.sh-auth-eye:focus-visible { outline: 2px solid var(--focus-color); outline-offset: 0; }
+.sh-auth-err { margin-top: 6px; font-size: 12px; line-height: 1.5; color: #ff8a8a; }
+.sh-auth-caps { margin-top: 6px; font-size: 12px; color: #f5c26b; }
+.sh-auth-alert {
+  display: flex; gap: 8px; align-items: flex-start; margin: 0 0 14px; padding: 9px 12px; border: 1px solid rgba(255, 107, 107, 0.35);
+  border-radius: 9px; background: rgba(255, 107, 107, 0.08); color: #ffb3b3; font-size: 12.5px; line-height: 1.55;
+}
+.sh-auth-alert .sh-auth-alert-tx { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.sh-auth-alert button { flex: none; padding: 0; border: 0; background: none; color: #fff; font-size: 12.5px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.sh-auth .sf-btn.block { height: 42px; margin-top: 6px; border-radius: 10px; font-size: 14px; font-weight: 600; }
+.sh-auth-foot { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 14px; font-size: 12px; color: #8a8a95; }
+.sh-auth-foot button {
+  padding: 2px 8px; border: 1px solid #34343d; border-radius: 6px; background: #1c1c22; color: #c9c9d2; font-size: 12px; cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.sh-auth-foot button:hover { background: #26262d; color: #fff; }
+.sh-auth-foot code { font-family: var(--mono); color: #c9c9d2; }
+/* 桌面端初始化页 */
+.sh-auth-card h1 { margin: 0 0 6px; font-size: 20px; font-weight: 700; color: #fff; }
+.sh-auth-hint { margin: 8px 0 0; font-size: 12px; line-height: 1.6; color: #8a8a95; }
+.sh-auth-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.sh-auth-chips button {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 9px; border: 1px solid #2e2e36;
+  border-radius: 999px; background: #141418; color: #c9c9d2; font-size: 12px; cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.sh-auth-chips button:hover { background: #1c1c22; border-color: #4a4a55; color: #fff; }
+.sh-auth-ok {
+  margin: 0 0 14px; padding: 9px 12px; border: 1px solid rgba(52, 211, 153, 0.35); border-radius: 9px;
+  background: rgba(52, 211, 153, 0.08); color: #8ff0c6; font-size: 12.5px;
+}
+.sh-auth-actions { display: flex; gap: 8px; margin-top: 6px; }
+.sh-auth-actions .sf-btn { height: 40px; border-radius: 10px; }
+.sh-auth-actions .sf-btn.primary { flex: 1; font-weight: 600; }
+@media (max-height: 640px) { .sh-auth-card { padding: 22px 22px 18px; } .sh-auth-sub { margin-bottom: 14px; } }
+
+/* =====================================================================
+   第二轮统一（用户反馈「细节不到位」后的加严项）
+   ===================================================================== */
+
+/* ---- 次要文字对比度 ≥ 4.5:1 ----
+   原 --faint #6c6c76 在 #16161b 上只有约 3.6:1；#8e8e99 在最浅的面板 #26262d 上也有约 4.6:1。
+   --muted #9a9aa5 在 #26262d 上约 5.5:1，保持不变。 */
+/* 选择器写得比各页面主题文件（如 body:has(.sh-home)）更具体，保证这条对比度底线全站生效 */
+body:has(.sf-app.sh-shell),
+body:has(.sh-auth.sh-auth) { --faint: #8e8e99; --disabled-opacity: 0.45; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-input, .sf-textarea)::placeholder { color: #85858f; }
+
+/* ---- 不用模糊 / 半透明制造残影：浮层、顶栏、遮罩一律实底，去掉 backdrop-filter ---- */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) * { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+.sf-app.sh-shell .sf-top { background: #050506; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-mask { background: rgba(0, 0, 0, 0.72); }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast { background: #1c1c22; }
+.sh-auth-card { background: #141418; }
+
+/* ---- 禁用态：统一透明度 + 禁止光标 ---- */
+:where(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :where(button, input, select, textarea, [aria-disabled='true']):disabled,
+:where(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :where([aria-disabled='true']) { cursor: not-allowed; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-btn, .sf-iconbtn, .sf-cs-btn, .sf-chip-btn, .sf-menu-item, .sf-input, .sf-textarea, .sf-select):disabled {
+  opacity: var(--disabled-opacity); cursor: not-allowed;
+}
+/* 主按钮禁用原来是另一套灰底（不透明），和其它按钮的禁用不一致 */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-btn.primary:disabled { background: #f2f2f5; border-color: #f2f2f5; color: #111; opacity: var(--disabled-opacity); }
+
+/* ---- 小按钮点击区域 ≥ 28px ----
+   视觉尺寸不变（不挤乱各页面布局），用透明伪元素把可点区域补到 28px。
+   :where 让 position 优先级最低，原本绝对定位的按钮不受影响。 */
+:where(.sf-iconbtn, .sf-btn.xs, .sf-btn.sm) { position: relative; }
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-iconbtn, .sf-btn.xs, .sf-btn.sm)::before {
+  content: ''; position: absolute; pointer-events: auto;
+  top: min(0px, calc(50% - 14px)); bottom: min(0px, calc(50% - 14px));
+  left: min(0px, calc(50% - 14px)); right: min(0px, calc(50% - 14px));
+}
+.sh-auth-chips button,
+.sh-auth-foot button { min-height: 28px; }
+
+/* ---- 多行输入：自动增高 + 统一最小高度 ----
+   field-sizing 让 textarea 随内容长高（Chromium 123+；旧内核退回可拖拽高度）。
+   写了 rows 的文本框说明页面要固定行数，不改。 */
+:where(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-textarea { min-height: 88px; }
+:where(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-textarea:where(:not([rows])) {
+  field-sizing: content;
+}
+
+/* ---- 输入框下方的说明行：字数 / 保存状态放在框外，不压在边框上（新增）----
+   <div class="sf-field-meta"><span>说明</span><span class="sf-field-count">12 / 500</span></div>
+   <span class="sf-save-state saving|saved|err">已保存</span> */
+.sf-field-meta {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 18px; margin-top: 6px;
+  font-size: 12px; line-height: 18px; color: var(--muted);
+}
+.sf-field-meta > :first-child:not(.sf-field-count):not(.sf-save-state) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sf-field-count { margin-left: auto; flex: none; font-variant-numeric: tabular-nums; color: var(--muted); }
+.sf-field-count.over { color: var(--err); }
+.sf-save-state { display: inline-flex; align-items: center; gap: 5px; flex: none; font-size: 12px; color: var(--muted); }
+.sf-save-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.sf-save-state.saving { color: var(--warn); }
+.sf-save-state.saved { color: var(--ok); }
+.sf-save-state.err { color: var(--err); }
+
+/* ---- 空状态卡片（新增，供各页面复用）----
+   <div class="sf-empty-card">
+     <div class="sf-empty-card-ico">图标</div>
+     <div class="sf-empty-card-title">还没有素材</div>
+     <div class="sf-empty-card-desc">一句话说明下一步做什么</div>
+     <div class="sf-empty-card-actions"><button class="sf-btn primary">主操作</button><button class="sf-btn">次操作</button></div>
+   </div>
+   加 .compact 用在侧栏 / 小面板里。 */
+.sf-empty-card {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0; box-sizing: border-box;
+  width: 100%; min-height: 220px; padding: 36px 24px; text-align: center;
+  border: 1px dashed var(--border, #34343d); border-radius: var(--radius-lg, 14px); background: var(--panel, #16161b);
+}
+.sf-empty-card-ico {
+  width: 48px; height: 48px; display: grid; place-items: center; margin-bottom: 14px; border-radius: 14px;
+  border: 1px solid var(--border, #34343d); background: var(--panel-2, #1c1c22); color: var(--muted, #9a9aa5); font-size: 20px;
+}
+.sf-empty-card-ico svg { width: 22px; height: 22px; }
+.sf-empty-card-title { max-width: 100%; font-size: 15px; font-weight: 600; line-height: 1.5; color: var(--text, #ececf1); overflow-wrap: anywhere; }
+.sf-empty-card-desc { max-width: 420px; margin-top: 6px; font-size: 13px; line-height: 1.6; color: var(--muted, #9a9aa5); overflow-wrap: anywhere; }
+.sf-empty-card-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 18px; }
+.sf-empty-card-actions:empty { display: none; }
+.sf-empty-card.compact { min-height: 0; padding: 22px 16px; border-radius: var(--radius, 10px); }
+.sf-empty-card.compact .sf-empty-card-ico { width: 36px; height: 36px; margin-bottom: 10px; border-radius: 10px; font-size: 16px; }
+.sf-empty-card.compact .sf-empty-card-title { font-size: 13.5px; }
+.sf-empty-card.compact .sf-empty-card-desc { font-size: 12px; }
+.sf-empty-card.compact .sf-empty-card-actions { margin-top: 12px; }
+/* 旧的 <Empty> 组件：操作按钮居中排开 */
+.sf-empty .sf-mt { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }

@@ -1,0 +1,69 @@
+<view class="page">
+  <view class="tip">创建后进入剧本页：可以一句话写故事，也可以直接粘剧本原文，然后开始分析。</view>
+
+  <view class="field">
+    <text class="field-label">剧名</text>
+    <input
+      class="field-input"
+      value="{{title}}"
+      placeholder="例如：刀剑神域19：月之摇篮"
+      placeholder-class="ph"
+      maxlength="40"
+      bindinput="onTitle"
+    />
+  </view>
+
+  <text class="field-label-block">题材</text>
+  <view class="chips">
+    <view
+      class="chip {{typeKey === item.key ? 'chip-on' : ''}}"
+      wx:for="{{types}}"
+      wx:key="key"
+      data-key="{{item.key}}"
+      bindtap="onType"
+    >{{item.label}}</view>
+    <text class="field-hint" wx:if="{{!types.length}}">题材还没加载出来，不选也能建，会用默认题材。</text>
+  </view>
+
+  <text class="field-label-block">画风</text>
+  <view class="chips">
+    <view
+      class="chip {{styleKey === item.key ? 'chip-on' : ''}}"
+      wx:for="{{styles}}"
+      wx:key="key"
+      data-key="{{item.key}}"
+      bindtap="onStyle"
+    >{{item.label}}</view>
+  </view>
+
+  <text class="field-label-block">单镜头时长</text>
+  <view class="chips">
+    <view
+      class="chip {{tier === item.value ? 'chip-on' : ''}}"
+      wx:for="{{tiers}}"
+      wx:key="label"
+      data-value="{{item.value}}"
+      bindtap="onTier"
+    >{{item.label}}</view>
+  </view>
+  <text class="field-hint">镜头越短，一集拆出来的镜头越多，出片更细但更慢、更费额度。</text>
+
+  <view class="field">
+    <text class="field-label">简介（可留空）</text>
+    <textarea
+      class="field-area"
+      value="{{description}}"
+      placeholder="一句话说清这部片子讲什么，之后生成分镜时会带上"
+      placeholder-class="ph"
+      maxlength="200"
+      auto-height
+      bindinput="onDesc"
+    ></textarea>
+  </view>
+
+  <button
+    class="btn {{submitting ? 'btn-off' : ''}}"
+    disabled="{{submitting}}"
+    bindtap="handleCreate"
+  >{{submitting ? '创建中…' : '创建并进入剧本'}}</button>
+</view>

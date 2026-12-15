@@ -1,0 +1,36 @@
+/* d04 工作台细节：官方模式英文稿提示（一行、不显眼） */
+.sf-official-note{margin:0 0 6px;font-size:12px;line-height:1.5;color:var(--muted,#8a8f98)}
+.sf-official-note>summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:4px;user-select:none}
+.sf-official-note>summary::-webkit-details-marker{display:none}
+.sf-official-note>summary::after{content:"▾";font-size:10px;opacity:.7}
+.sf-official-note[open]>summary::after{content:"▴"}
+.sf-official-note ul{margin:4px 0 0;padding-left:18px;white-space:normal;overflow-wrap:anywhere}
+
+/* p06 素材卡（sh-acard）：无图占位不再显示虚线加号；「需重新生成」角标短文案不压右下；试听固定右下 */
+.sh-acard:not(.has-img)[data-state='idle'] .sh-acard-wait .ic,
+.sh-acard:not(.has-img):not([data-state]) .sh-acard-wait .ic{display:none}
+.sh-acard-stale{max-width:calc(100% - 16px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sh-acard-media .sh-acard-name{padding-right:40px}
+.sh-acard-media .sh-acard-vplay{position:absolute;right:8px;bottom:6px;margin-left:0}
+
+/* 分镜脚本空状态：拆镜进度（阶段 + 进度条 + 已用时间） */
+.sh-sb-progress { width: min(420px, 90%); margin: 6px auto 0; text-align: left; }
+.sh-sb-progress-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 12.5px; color: #e6e6ec; }
+.sh-sb-progress-head .st { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh-sb-progress-head b { flex: none; font-weight: 600; font-variant-numeric: tabular-nums; color: #fff; }
+.sh-sb-progress-bar { position: relative; height: 6px; margin: 8px 0 7px; border-radius: 3px; background: #26262e; overflow: hidden; }
+.sh-sb-progress-bar > i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: linear-gradient(90deg, #7b6cff, #a99bff); transition: width 0.6s ease; }
+.sh-sb-progress-foot { font-size: 11.5px; color: #9a9aa6; line-height: 1.5; }
+
+/* 分镜脚本集卡片：拆分镜进行中 */
+.sh-sb-badge.run { background: rgba(123, 108, 255, 0.22); color: #d9d3ff; border-color: rgba(150, 138, 255, 0.45); }
+.sh-sb-badge.run::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: #a99bff; vertical-align: 1px; animation: sh-sb-pulse 1.4s ease-in-out infinite; }
+@keyframes sh-sb-pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .sh-sb-badge.run::before { animation: none; } }
+.sh-sb-bar.run > i { background: linear-gradient(90deg, #7b6cff, #a99bff); }
+.sh-sb-stats.run { display: block; min-width: 0; }
+.sh-sb-stats.run .st { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c9c4ef; }
+.sh-sb-cont.is-running { opacity: 0.75; cursor: default; }
+
+/* 分镜提示词格式：按钮上直接写当前实际格式 */
+.sh-sb-format .pre .fmt { font-weight: 700; color: #fff; }

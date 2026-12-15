@@ -1,0 +1,176 @@
+<view class="page">
+  <view class="task-banner" wx:for="{{tasks}}" wx:key="id">
+    <view class="task-head">
+      <text class="task-name">{{item.title}}</text>
+      <text class="task-percent">{{item.percentText}}</text>
+    </view>
+    <text class="task-stage" wx:if="{{item.stage}}">{{item.stage}}</text>
+    <view class="task-track">
+      <view class="task-fill" style="{{item.progressStyle}}"></view>
+    </view>
+  </view>
+
+  <view class="skeleton" wx:if="{{viewState === 'loading'}}">
+    <view class="skeleton-line"></view>
+    <view class="skeleton-line"></view>
+    <view class="skeleton-line short"></view>
+  </view>
+
+  <view class="state" wx:elif="{{viewState === 'error'}}">
+    <text class="state-title">加载失败</text>
+    <text class="state-desc">{{errorMessage}}</text>
+    <view class="state-action" bindtap="handleRetry">重新加载</view>
+  </view>
+
+  <block wx:else>
+    <!-- 一句话写故事 -->
+    <view class="sec-head">
+      <text class="sec-title">一句话写故事</text>
+      <text class="sec-count">AI 写进原文框</text>
+    </view>
+    <view class="field">
+      <textarea
+        class="field-area"
+        value="{{idea}}"
+        placeholder="例如：废土世界里，一个修表匠捡到了能倒转十秒的怀表"
+        placeholder-class="ph"
+        maxlength="500"
+        auto-height
+        bindinput="onIdea"
+      ></textarea>
+    </view>
+    <button
+      class="btn btn-ghost {{ideating ? 'btn-off' : ''}}"
+      disabled="{{ideating}}"
+      bindtap="handleIdeate"
+    >{{ideating ? '正在写…' : '生成故事稿'}}</button>
+
+    <!-- 剧本原文 -->
+    <view class="sec-head">
+      <text class="sec-title">剧本原文</text>
+      <text class="sec-count">{{rawText.length}} 字</text>
+    </view>
+    <view class="field">
+      <textarea
+        class="field-area field-area-tall"
+        value="{{rawText}}"
+        placeholder="把小说或剧本粘进来，也可以先用上面的「生成故事稿」自动写一份。"
+        placeholder-class="ph"
+        maxlength="1000000"
+        bindinput="onRawText"
+      ></textarea>
+      <text class="field-hint">上次分析过的原文会自动读回来，改完再点「开始分析」就按新稿重新拆分集。分集正文请到下面按集改 —— 那才是分镜真正读的内容。</text>
+    </view>
+
+    <view class="analyze-row">
+      <input
+        class="count-input"
+        type="number"
+        value="{{episodeCount}}"
+        placeholder="集数（留空=自动）"
+        placeholder-class="ph"
+        bindinput="onEpisodeCount"
+      />
+      <button
+        class="btn analyze-btn {{analyzing ? 'btn-off' : ''}}"
+        disabled="{{analyzing}}"
+        bindtap="handleAnalyze"
+      >{{analyzing ? '分析中…' : '开始分析'}}</button>
+    </view>
+
+    <!-- 分集列表 -->
+    <view class="sec-head">
+      <text class="sec-title">分集</text>
+      <text class="sec-count">{{episodes.length}} 集</text>
+    </view>
+
+    <view class="state" wx:if="{{!episodes.length}}">
+      <text class="state-title">还没有分集</text>
+      <text class="state-desc">贴好原文点「开始分析」，模型会拆集并写摘要。</text>
+    </view>
+
+    <view
+      class="ep"
+      wx:for="{{episodes}}"
+      wx:key="id"
+      data-id="{{item.id}}"
+      data-title="{{item.title}}"
+      bindtap="handleOpenEpisode"
+    >
+      <view class="ep-body">
+        <view class="ep-top">
+          <text class="ep-index">{{item.indexText}}</text>
+          <text class="ep-chars">{{item.charsText}}</text>
+        </view>
+        <text class="ep-title">{{item.title}}</text>
+        <text class="ep-synopsis" wx:if="{{item.synopsis}}">{{item.synopsis}}</text>
+        <text class="ep-preview" wx:else>{{item.bodyPreview}}</text>
+        <view class="ep-foot">
+          <view class="btn-mini" data-id="{{item.id}}" catchtap="handleEdit">编辑</view>
+        </view>
+      </view>
+    </view>
+  </block>
+
+  <!-- 分集编辑器 -->
+  <view class="sheet" wx:if="{{editing}}">
+    <view class="sheet-mask" bindtap="handleCloseEditor"></view>
+    <view class="sheet-body">
+      <view class="sheet-head">
+        <text class="sheet-title">{{editing.indexText}}</text>
+        <text class="sheet-close" bindtap="handleCloseEditor">关闭</text>
+      </view>
+
+      <view class="field">
+        <text class="field-label">标题</text>
+        <input
+          class="field-input"
+          value="{{editing.title}}"
+          placeholder="这一集叫什么"
+          placeholder-class="ph"
+          maxlength="128"
+          bindinput="onEditTitle"
+        />
+      </view>
+
+      <view class="field">
+        <text class="field-label">梗概</text>
+        <textarea
+          class="field-area"
+          value="{{editing.synopsis}}"
+          placeholder="一两句话概括这一集的情节"
+          placeholder-class="ph"
+          maxlength="500"
+          auto-height
+          bindinput="onEditSynopsis"
+        ></textarea>
+      </view>
+
+      <view class="field">
+        <text class="field-label">正文（{{editing.charsText}}）</text>
+        <textarea
+          class="field-area field-area-tall"
+          value="{{editing.scriptText}}"
+          placeholder="这一集的剧本正文，分镜按它拆镜头"
+          placeholder-class="ph"
+          maxlength="100000"
+          bindinput="onEditScript"
+        ></textarea>
+      </view>
+
+      <view class="btn-row">
+        <button
+          class="btn btn-ghost btn-half {{optimizing ? 'btn-off' : ''}}"
+          disabled="{{optimizing}}"
+          bindtap="handleOptimize"
+        >{{optimizing ? '重写中…' : 'AI 优化标题梗概'}}</button>
+        <view class="btn-row-gap"></view>
+        <button
+          class="btn btn-half {{saving ? 'btn-off' : ''}}"
+          disabled="{{saving}}"
+          bindtap="handleSave"
+        >{{saving ? '保存中…' : '保存'}}</button>
+      </view>
+    </view>
+  </view>
+</view>

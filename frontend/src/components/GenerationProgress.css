@@ -1,0 +1,125 @@
+/* 生成过程面板（GenerationProgress.tsx）。深色界面为主，颜色都走本地变量，接入处可以覆盖。 */
+
+.sf-genp {
+  --genp-bg: rgba(255, 255, 255, 0.04);
+  --genp-border: rgba(255, 255, 255, 0.1);
+  --genp-text: rgba(255, 255, 255, 0.88);
+  --genp-muted: rgba(255, 255, 255, 0.5);
+  --genp-accent: #8b7bff;
+  --genp-ok: #4cc38a;
+  --genp-warn: #f0b45a;
+  --genp-err: #ff6b6b;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--genp-border);
+  border-radius: 12px;
+  background: var(--genp-bg);
+  color: var(--genp-text);
+  font-size: 13px;
+  line-height: 1.6;
+  min-width: 0;
+}
+.sf-genp.is-compact { gap: 6px; padding: 8px 10px; font-size: 12px; }
+
+.sf-genp-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.sf-genp-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--genp-muted); flex: none; }
+.sf-genp.is-running .sf-genp-dot { background: var(--genp-accent); animation: sf-genp-pulse 1.2s ease-in-out infinite; }
+.sf-genp.is-done .sf-genp-dot { background: var(--genp-ok); }
+.sf-genp.is-stopped .sf-genp-dot { background: var(--genp-warn); }
+.sf-genp.is-error .sf-genp-dot { background: var(--genp-err); }
+.sf-genp-title { font-weight: 600; }
+.sf-genp-status { color: var(--genp-muted); }
+.sf-genp-attempt { padding: 0 6px; border-radius: 999px; background: rgba(240, 180, 90, 0.15); color: var(--genp-warn); font-size: 12px; }
+.sf-genp-meta { margin-left: auto; display: inline-flex; gap: 10px; color: var(--genp-muted); font-variant-numeric: tabular-nums; }
+
+/* 胶囊之间留 18px，「→」画在两个胶囊正中间（以前画在后一个胶囊里面，看着像那一步的一部分） */
+.sf-genp-steps { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0; padding: 0; list-style: none; }
+.sf-genp-step {
+  position: relative;
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px;
+  border: 1px solid var(--genp-border); color: var(--genp-muted); white-space: nowrap;
+}
+.sf-genp-step + .sf-genp-step::before {
+  content: '→'; position: absolute; right: 100%; top: 50%; width: 18px; transform: translateY(-50%);
+  text-align: center; line-height: 1; color: var(--genp-muted); opacity: 0.6; pointer-events: none;
+}
+.sf-genp-step.is-doing { color: var(--genp-text); border-color: var(--genp-accent); background: rgba(139, 123, 255, 0.12); }
+.sf-genp-step.is-doing .sf-genp-step-mark { color: var(--genp-accent); animation: sf-genp-pulse 1.2s ease-in-out infinite; }
+.sf-genp-step.is-done .sf-genp-step-mark { color: var(--genp-ok); }
+.sf-genp-step.is-error { color: var(--genp-err); border-color: rgba(255, 107, 107, 0.5); }
+.sf-genp-step.is-skipped { opacity: 0.5; }
+.sf-genp-step-detail { color: var(--genp-muted); font-variant-numeric: tabular-nums; }
+/* 11-25 打磨13：胶囊 / 阶段文字 / 角标永远不超出进度框，长了单行省略号，完整内容看悬停提示 */
+.sf-genp-steps { min-width: 0; max-width: 100%; }
+/* 不能给胶囊加 overflow:hidden：两个胶囊之间的「→」画在胶囊外面，会被裁掉 */
+.sf-genp-step { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.sf-genp-step-mark, .sf-genp-step-label { flex: none; }
+.sf-genp-step-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sf-genp-stage { min-width: 0; max-width: 100%; }
+.sf-genp-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sf-genp-attempt { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sf-genp-step.is-doing .sf-genp-step-detail { color: var(--genp-text); }
+
+.sf-genp-stage { color: var(--genp-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.sf-genp-bar { position: relative; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.sf-genp-bar > i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; background: var(--genp-accent); transition: width 0.6s linear; }
+.sf-genp-bar.is-indeterminate > i { width: 30%; animation: sf-genp-slide 1.4s ease-in-out infinite; }
+.sf-genp.is-done .sf-genp-bar > i { background: var(--genp-ok); }
+
+.sf-genp-text {
+  overflow-y: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.25);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13px;
+  scrollbar-width: thin;
+}
+.sf-genp.is-compact .sf-genp-text { font-size: 12px; padding: 6px 8px; }
+.sf-genp-placeholder { color: var(--genp-muted); }
+.sf-genp-caret {
+  display: inline-block; width: 7px; height: 1em; margin-left: 1px; vertical-align: text-bottom;
+  background: var(--genp-accent); animation: sf-genp-blink 1s steps(1) infinite;
+}
+.sf-genp-thinking { color: var(--genp-muted); font-size: 12px; }
+
+.sf-genp-items-t { color: var(--genp-muted); font-size: 12px; margin-bottom: 4px; }
+.sf-genp-items ol { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; max-height: 320px; overflow-y: auto; }
+.sf-genp-item {
+  padding: 6px 10px; border-radius: 8px; border: 1px solid var(--genp-border); background: rgba(255, 255, 255, 0.03);
+  animation: sf-genp-in 0.25s ease-out;
+}
+.sf-genp-item-t { font-weight: 600; }
+.sf-genp-item-b { color: var(--genp-muted); white-space: pre-wrap; word-break: break-word; }
+
+.sf-genp-preview { margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.sf-genp-preview img { max-width: 100%; max-height: 220px; object-fit: contain; border-radius: 8px; background: #000; align-self: flex-start; }
+.sf-genp-preview figcaption { color: var(--genp-muted); font-size: 12px; }
+
+.sf-genp-note { color: var(--genp-warn); font-size: 12px; }
+.sf-genp-error { color: var(--genp-err); font-size: 12px; }
+
+.sf-genp-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.sf-genp-btn {
+  padding: 3px 12px; border-radius: 8px; border: 1px solid var(--genp-border);
+  background: transparent; color: var(--genp-text); font-size: 12px; cursor: pointer;
+}
+.sf-genp-btn:hover { border-color: var(--genp-accent); }
+.sf-genp-btn.primary { border-color: var(--genp-accent); color: var(--genp-accent); }
+
+@keyframes sf-genp-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+@keyframes sf-genp-blink { 50% { opacity: 0; } }
+@keyframes sf-genp-slide { 0% { left: -30%; } 100% { left: 100%; } }
+@keyframes sf-genp-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-genp-dot, .sf-genp-step-mark, .sf-genp-caret, .sf-genp-bar.is-indeterminate > i, .sf-genp-item { animation: none !important; }
+}
+
+/* 11-26 打磨16：全站颜色规则——已停止（已取消）是灰色，不是橙色提醒 */
+.sf-genp.is-stopped .sf-genp-dot { background: var(--genp-muted); }

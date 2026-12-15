@@ -1,0 +1,14 @@
+.page {
+  padding: 24rpx 0 60rpx;
+}
+
+.tip {
+  margin: 0 24rpx 28rpx;
+  padding: 20rpx 24rpx;
+  border: 1rpx solid #1f2a3d;
+  border-radius: 16rpx;
+  background: #101a2c;
+  font-size: 24rpx;
+  line-height: 1.7;
+  color: #8ba4cc;
+}

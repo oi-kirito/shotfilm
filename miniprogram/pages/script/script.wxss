@@ -1,0 +1,84 @@
+.page {
+  padding: 8rpx 0 80rpx;
+}
+
+/* ---------- 原文 + 集数这一行 ---------- */
+
+.analyze-row {
+  display: flex;
+  align-items: center;
+  padding: 0 24rpx;
+}
+
+.count-input {
+  width: 240rpx;
+  height: 92rpx;
+  margin-right: 20rpx;
+  padding: 0 24rpx;
+  border: 1rpx solid #232a3a;
+  border-radius: 18rpx;
+  background: #11151f;
+  font-size: 27rpx;
+  color: #e8ebf2;
+}
+
+.analyze-btn {
+  flex: 1;
+  margin: 0;
+}
+
+/* ---------- 分集卡片 ---------- */
+
+.ep {
+  margin: 20rpx 24rpx;
+  padding: 24rpx;
+  border: 1rpx solid #1c2230;
+  border-radius: 20rpx;
+  background: #11151f;
+}
+
+.ep-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ep-index {
+  font-size: 23rpx;
+  color: #7fa6e8;
+}
+
+.ep-chars {
+  font-size: 22rpx;
+  color: #4e5666;
+}
+
+.ep-title {
+  display: block;
+  margin-top: 10rpx;
+  font-size: 30rpx;
+  font-weight: 600;
+  color: #f2f5fb;
+}
+
+.ep-synopsis {
+  display: block;
+  margin-top: 10rpx;
+  font-size: 25rpx;
+  line-height: 1.6;
+  color: #8b95a8;
+}
+
+.ep-preview {
+  display: block;
+  margin-top: 10rpx;
+  font-size: 25rpx;
+  line-height: 1.6;
+  color: #626b7d;
+}
+
+.ep-foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 18rpx;
+}

@@ -1,0 +1,152 @@
+# ---- 密钥与环境（绝不入库）----
+.env
+.env.*
+!.env.example
+**/ark_key.txt
+*.pem
+*.key
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# ---- Node ----
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# ---- 运行数据 ----
+backend/static/*
+!backend/static/.gitkeep
+*.db
+*.sqlite3
+*.log
+logs/
+
+# ---- 浏览器工具产物 ----
+tools/browser/out/
+tools/browser/profile*/
+tools/browser/*profile*/
+tools/browser/screenshots/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+
+# ---- 临时验证产物 / 本地运行时（含敏感 token，不入库）----
+.tmp-verify/
+Python/
+
+# ---- 大文件 / 运行产物（2026-11-23 整理，不上传 Gitee）----
+# 成片、试片、临时目录
+output/
+.tmp/
+_run_logs/
+_cont/
+_singing/
+mobi_out/
+第一序列-第二季/
+墙外-单人参考图/
+# 桌面端打包产物与测试输出
+desktop/release/
+desktop/test-results/
+desktop/resources/bin/
+desktop/.wrangler/
+backend/build/
+*.exe
+# 浏览器 / 工具缓存
+.browser/
+tools/browser/
+.codex/
+_codex-schema/
+.obsidian/
+# 媒体与调试文件
+*.mp4
+*.webm
+*.mov
+*.cpuprofile
+*.aicpkg
+*.zip
+/_*.png
+/_*.jpg
+/_*.json
+/_profile-*
+# 备份文件（各轮改动前的 .bak / .bak_xxx）
+*.bak
+*.bak[0-9]
+*.bak_*
+# 根目录误生成的空文件（PowerShell 重定向留下的）
+/$null
+/(*
+/.a.zip
+# 前端测试页
+frontend/public/_cw_harness.html
+frontend/public/_ui_compare.html
+# 调试截图 / 临时页面 / 会话缓存
+/*.png
+/*.html
+frontend/*.png
+frontend/.*.png
+frontend/frontend
+*.tar.gz
+/second.txt
+/_novel_*
+/.codex-canvas-current.json
+.claudian/
+.skill-read/
+.a.zip
+# 本地 token / 账号缓存（绝不入库）
+/.tmp_token.txt
+/.tmp_email.txt
+/_token.txt
+/.wrangler/
+/.claude/
+/.x/
+/gh.json
+# 根目录调试脚本与临时文本（_dump_*.py、_t5d.txt 这类）
+/_*.txt
+/_*.py
+/_*.sql
+/_*.mp3
+/_agent_report.md
+/_story_*.md
+/.codex-*
+/.sf-node-references
+backend/_q*.py
+backend/'workflow_id'
+frontend/.tmp-verify-*
+frontend/test-results/
+# 根目录被 shell 误生成的空文件
+/0
+/230
+/500
+/100')
+/[[]*
+/[{]*
+/x)
+/x.*
+/e.*
+/n.*
+/q.*
+/r.*
+/t.*
+/console.*
+# 新电脑生成的 SQLite 库
+backend/shotfilm.db*
+# Local data excluded from the public source tree
+backend/cache/
+backend/app/data/voice_references/
+backend/app/data/voice_*.json
+frontend/public/voice_samples/
+*.kiro_*

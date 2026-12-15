@@ -1,0 +1,221 @@
+/* 图片标注编辑器（CanvasAnnotateEditor） */
+.ca-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 2400;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: rgba(0, 0, 0, 0.82);
+  backdrop-filter: blur(2px);
+  color: #e8e8ee;
+  user-select: none;
+  animation: ca-fade 0.16s ease;
+}
+@keyframes ca-fade { from { opacity: 0; } to { opacity: 1; } }
+
+.ca-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid #2a2a31;
+  border-radius: 14px;
+  background: #141418;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  max-width: 96vw;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.ca-sep { width: 1px; height: 22px; margin: 0 4px; background: #2a2a31; }
+
+.ca-btn {
+  height: 34px;
+  min-width: 34px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: #d4d4dc;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.ca-btn:hover:not(:disabled) { background: #22222a; color: #fff; }
+.ca-btn.on { background: rgba(139, 107, 255, 0.18); border-color: rgba(139, 107, 255, 0.65); color: #fff; }
+.ca-btn:disabled { opacity: 0.35; cursor: default; }
+.ca-close { color: #ff5c5c; }
+.ca-close:hover:not(:disabled) { background: rgba(255, 92, 92, 0.12); color: #ff7070; }
+.ca-text span { white-space: nowrap; }
+.ca-primary { background: #fff; color: #111; padding: 0 14px; }
+.ca-primary:hover:not(:disabled) { background: #e9e9ee; color: #000; }
+
+.ca-color span {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+}
+
+.ca-size {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid #2a2a31;
+  border-radius: 9px;
+  background: #1c1c22;
+}
+.ca-size b { min-width: 24px; text-align: center; font-size: 13px; font-variant-numeric: tabular-nums; color: #fff; }
+.ca-size input[type='range'] {
+  width: 120px;
+  height: 4px;
+  appearance: none;
+  border-radius: 4px;
+  background: linear-gradient(to right, #3d7bff var(--ca-fill, 40%), #e8e8ee var(--ca-fill, 40%));
+  outline: none;
+  cursor: pointer;
+}
+.ca-size input[type='range']::-webkit-slider-thumb {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #3d7bff;
+  border: 2px solid #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+.ca-size input[type='range']::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #3d7bff;
+  border: 2px solid #fff;
+}
+
+.ca-pop-anchor { position: relative; display: inline-flex; }
+.ca-pop {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  padding: 10px;
+  border: 1px solid #2a2a31;
+  border-radius: 12px;
+  background: #1c1c22;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.5);
+}
+.ca-palette { display: flex; align-items: center; gap: 8px; }
+.ca-palette > button {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18);
+  cursor: pointer;
+}
+.ca-palette > button.on { border-color: #fff; box-shadow: 0 0 0 2px #8b6bff; }
+.ca-custom { display: inline-flex; align-items: center; gap: 6px; padding-left: 6px; border-left: 1px solid #2a2a31; font-size: 12px; color: #b8b8c2; cursor: pointer; white-space: nowrap; }
+.ca-custom input[type='color'] { width: 26px; height: 26px; padding: 0; border: none; border-radius: 6px; background: none; cursor: pointer; }
+.ca-info { width: 340px; display: flex; flex-direction: column; gap: 7px; font-size: 12.5px; color: #d4d4dc; line-height: 1.5; }
+.ca-info kbd {
+  display: inline-block;
+  min-width: 18px;
+  padding: 0 5px;
+  border: 1px solid #3a3a44;
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: #141418;
+  font: 600 11px/18px ui-monospace, monospace;
+  text-align: center;
+  color: #fff;
+}
+.ca-muted { color: #8c8c98; font-size: 12px; }
+
+.ca-body { position: relative; display: grid; place-items: center; }
+.ca-state {
+  position: absolute;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 18px;
+  border: 1px solid #2a2a31;
+  border-radius: 12px;
+  background: #141418;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.ca-error { color: #ff8a8a; border-color: rgba(255, 92, 92, 0.4); }
+
+.ca-stage {
+  position: relative;
+  border-radius: 4px;
+  overflow: hidden;
+  touch-action: none;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+  /* 隐藏底图时用棋盘格表示透明 */
+  background-color: #2a2a31;
+  background-image:
+    linear-gradient(45deg, #1c1c22 25%, transparent 25%),
+    linear-gradient(-45deg, #1c1c22 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #1c1c22 75%),
+    linear-gradient(-45deg, transparent 75%, #1c1c22 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+}
+.ca-layer { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.ca-draw { touch-action: none; }
+
+.ca-cursor {
+  position: absolute;
+  z-index: 3;
+  border: 1.5px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.ca-cursor.eraser { border-style: dashed; background: rgba(255, 255, 255, 0.08); }
+
+.ca-text-input {
+  position: absolute;
+  z-index: 4;
+  min-width: 160px;
+  padding: 0 2px;
+  border: 1px dashed rgba(255, 255, 255, 0.75);
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.25);
+  font-weight: 600;
+  font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+  outline: none;
+}
+.ca-text-input::placeholder { color: rgba(255, 255, 255, 0.45); font-weight: 400; font-size: 13px; }
+
+.ca-spin { animation: ca-spin 0.8s linear infinite; }
+@keyframes ca-spin { to { transform: rotate(360deg); } }
+
+/* ===== q1126u 打磨16（备份 .bak_q1126u）===== */
+/* 粗细滑杆用画布统一的紫色；轨道原来是一大条浅白，深色里刺眼 */
+.ca-size input[type='range'] { background: linear-gradient(to right, #8b6bff var(--ca-fill, 40%), #3a3a44 var(--ca-fill, 40%)); }
+.ca-size input[type='range']::-webkit-slider-thumb { background: #8b6bff; }
+.ca-size input[type='range']::-moz-range-thumb { background: #8b6bff; }
+/* 「保存」按钮原来是白底黑字，在深色遮罩上是整块亮白；改成和其他弹窗一样的紫色主按钮 */
+.ca-primary { background: #8b6bff; color: #fff; }
+.ca-primary:hover:not(:disabled) { background: #9b80ff; color: #fff; }
+/* 读图失败的说明比较长：允许换行，不在小屏上冲出屏幕 */
+.ca-state { white-space: normal; max-width: min(560px, 90vw); line-height: 1.6; }
+.ca-btn:focus-visible { outline: 2px solid #8b6bff; outline-offset: 1px; }
+
+/* q1126z 打磨17：打开标注时焦点移到整个标注层上（方便键盘），不画焦点框 */
+.ca-mask:focus { outline: none; }

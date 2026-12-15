@@ -1,0 +1,21 @@
+/* q-canvas.css —— 首页 / 任务记录 流畅度（11-24 第二轮，见 _run_logs/handoff_q_canvas.md）
+   只放本任务新增的样式。进度条统一成 transform 写法（和任务中心一致）：
+   <i> 宽 100%，translateX(进度-100%)，过渡只走 transform；不定进度改用 motion.css 的 sf-m-slide-x。 */
+
+/* 首页项目包（导入 / 收集 / 复制）进度弹窗 */
+html .sh-pkg-main .bar > i.sf-m-fill { width: 100%; transition: transform .35s var(--ease-out, ease); will-change: transform; }
+html .sh-pkg-main .bar.indeterminate > i { left: 0; animation: sf-m-slide-x 1.15s ease-in-out infinite; }
+
+/* 首页项目卡封面底部的任务进度 */
+html .sh-run-bar { overflow: hidden; }
+html .sh-run-bar > i.sf-m-fill { width: 100%; transition: transform .4s var(--ease-out, ease); will-change: transform; }
+
+/* 任务记录：进行中卡片的进度条（不定进度仍用 tasks-page.css 的 tk-indet） */
+html .tk-bar > i.sf-m-fill { width: 100%; transition: transform var(--dur-slow, .32s) var(--ease-out, ease); will-change: transform; }
+
+@media (prefers-reduced-motion: reduce) {
+  html .sh-pkg-main .bar.indeterminate > i { animation: none; }
+  html .sh-pkg-main .bar > i.sf-m-fill,
+  html .sh-run-bar > i.sf-m-fill,
+  html .tk-bar > i.sf-m-fill { transition: none; }
+}

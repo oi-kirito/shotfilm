@@ -1,0 +1,32 @@
+/* 11-27：素材设定 · 音频页（AudioLibrary.tsx） */
+.sh-audio-lib { display: flex; flex-direction: column; gap: 10px; min-height: 0; flex: 1; overflow: auto; padding: 2px; }
+.sh-audio-lib-bar { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #9a9aa6; }
+.sh-audio-lib-bar .tip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sh-audio-err { padding: 8px 10px; border-radius: 8px; background: rgba(255,90,90,.1); color: #ff8f8f; font-size: 12px; }
+.sh-audio-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.sh-audio-card { position: relative; display: flex; gap: 12px; align-items: center; padding: 12px; border: 1px solid #2b2b36; border-radius: 12px; background: #15151c; cursor: pointer; }
+.sh-audio-card:hover { border-color: #3d3d4c; }
+.sh-audio-card.on { border-color: #8b7bff; box-shadow: 0 0 0 1px #8b7bff; }
+.sh-audio-card:focus-visible { outline: 2px solid #8b7bff; outline-offset: 2px; }
+.sh-audio-card-ic { position: relative; flex: 0 0 56px; height: 56px; display: grid; place-items: center; border-radius: 10px; background: #1f1f2a; }
+.sh-audio-card-ic .sf-vplay { position: relative; }
+.sh-audio-card-body { min-width: 0; }
+.sh-audio-card-body .n { display: flex; align-items: center; gap: 6px; }
+.sh-audio-card-body .n b { color: #f2f2f6; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sh-audio-card-body .s { margin-top: 4px; font-size: 12px; color: #9a9aa6; }
+.sh-audio-lib .tag, .sh-audio-detail .tag { flex: 0 0 auto; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; color: #f5b041; background: rgba(245,176,65,.12); }
+.sh-audio-lib .tag.lib, .sh-audio-detail .tag.lib { color: #b9aeff; background: rgba(139,123,255,.15); }
+.sh-audio-detail { display: flex; flex-direction: column; gap: 10px; padding: 14px; }
+.sh-audio-player { width: 100%; }
+.sh-audio-detail-name { display: flex; align-items: center; gap: 8px; }
+.sh-audio-detail-name b { font-size: 15px; color: #f2f2f6; }
+.sh-audio-detail-name .sec { margin-left: auto; font-size: 12px; color: #9a9aa6; font-variant-numeric: tabular-nums; }
+.sh-audio-detail-row { display: flex; gap: 8px; font-size: 12px; color: #d6d6de; }
+.sh-audio-detail-row .k, .sh-audio-detail-k { color: #9a9aa6; font-size: 12px; }
+.sh-audio-select { height: 34px; padding: 0 10px; border: 1px solid #2b2b36; border-radius: 8px; background: #15151c; color: #f2f2f6; }
+.sh-audio-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 34px; border: 1px solid #2b2b36; border-radius: 8px; background: #1b1b24; color: #d6d6de; cursor: pointer; }
+.sh-audio-btn.pri { background: #f2f2f6; color: #111; border-color: #f2f2f6; }
+.sh-audio-btn.danger:hover:not(:disabled) { color: #ff8f8f; border-color: rgba(255,90,90,.5); }
+.sh-audio-btn:disabled { opacity: .45; cursor: default; }
+.sh-audio-btn:focus-visible, .sh-audio-select:focus-visible { outline: 2px solid #8b7bff; outline-offset: 1px; }
+.sh-audio-note { font-size: 12px; color: #9a9aa6; line-height: 1.6; }

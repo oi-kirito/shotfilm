@@ -1,0 +1,234 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { get } from '../lib/api'
+import { ToastProvider } from '../lib/store'
+import ModelPicker from './ModelPicker'
+
+vi.mock('../lib/settingsEvents', () => ({ openSettings: vi.fn() }))
+
+vi.mock('../lib/api', () => ({
+  get: vi.fn((path: string) => {
+    if (path === '/models/available') {
+      return Promise.resolve({
+        models: [
+          {
+            model_str: 'ark:default-image',
+            name: 'Default Image',
+            provider: 'ark',
+            provider_key: 'ark',
+            is_default: true,
+            is_winner: true,
+            specs: {},
+            capabilities: {},
+          },
+        ],
+      })
+    }
+    if (path === '/comfy/workflows') {
+      return Promise.resolve({
+        items: [
+          {
+            id: 'video-workflow',
+            name: '分镜流水线-视频',
+            output_type: 'video',
+          },
+        ],
+      })
+    }
+    return Promise.resolve({ items: [] })
+  }),
+}))
+
+afterEach(() => {
+  cleanup()
+  localStorage.clear()
+})
+
+const trigger = () => screen.getByRole('button', { name: /^选择模型/ }) as HTMLButtonElement
+
+describe('ModelPicker', () => {
+  it('shows the selected workflow without waiting for a delayed model list', async () => {
+    vi.mocked(get).mockImplementationOnce(() => new Promise(() => {}))
+    const onChange = vi.fn()
+    render(<ModelPicker scene="video_generation" value="__comfy_workflow__:video-workflow" onChange={onChange} includeComfyWorkflows />)
+    await waitFor(() => expect(trigger().textContent).toContain('分镜流水线-视频'))
+    fireEvent.click(trigger())
+    expect(await screen.findByRole('menuitem', { name: /ComfyUI 工作流/ })).toBeTruthy()
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('keeps working ComfyUI options accessible if the model list fails', async () => {
+    vi.mocked(get).mockRejectedValueOnce(new Error('连接失败'))
+    const onChange = vi.fn()
+    render(<ModelPicker scene="video_generation" value="" onChange={onChange} autoDefault={false} includeComfyWorkflows />)
+    await waitFor(() => expect(trigger().querySelector('.mp-trigger-skel')).toBeNull())
+    fireEvent.click(trigger())
+    expect((await screen.findByRole('alert')).textContent).toContain('模型列表加载失败')
+    fireEvent.click(await screen.findByRole('menuitem', { name: /ComfyUI 工作流/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /分镜流水线-视频/ }))
+    expect(onChange).toHaveBeenCalledWith('__comfy_workflow__:video-workflow')
+  })
+
+  it('retries failed workflows without marking the saved workflow as removed or changing it', async () => {
+    vi.mocked(get).mockClear().mockResolvedValueOnce({ models: [{ model_str: 'ark:video', provider_key: 'ark', name: 'Video' }] })
+      .mockRejectedValueOnce(new Error('连接失败'))
+    const onChange = vi.fn()
+    render(<ModelPicker scene="video_generation" value="__comfy_workflow__:video-workflow" onChange={onChange} includeComfyWorkflows />)
+    await waitFor(() => expect(trigger().querySelector('.mp-trigger-skel')).toBeNull())
+    expect(trigger().title).not.toContain('下线')
+    fireEvent.click(trigger())
+    expect((await screen.findByRole('alert')).textContent).toContain('ComfyUI 工作流加载失败')
+    expect(screen.getByRole('menuitem', { name: /ark/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    await waitFor(() => expect(trigger().textContent).toContain('分镜流水线-视频'))
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(onChange).not.toHaveBeenCalled()
+    expect(vi.mocked(get).mock.calls.filter(([path]) => path === '/models/available')).toHaveLength(1)
+  })
+
+  it.each([true, false])('never validates a video choice against the previous image list (autoDefault=%s)', async (autoDefault) => {
+    const onChange = vi.fn()
+    const { rerender } = render(
+      <ModelPicker scene="image_generation" value="ark:default-image" onChange={onChange} autoDefault={autoDefault} />,
+    )
+    await waitFor(() => expect(trigger().textContent).toContain('Default Image'))
+    vi.mocked(get).mockResolvedValueOnce({ models: [{ model_str: 'ark:video', name: 'Video Model' }] })
+    rerender(<ModelPicker scene="video_generation" value="ark:video" onChange={onChange} autoDefault={autoDefault} />)
+    await waitFor(() => expect(trigger().textContent).toContain('Video Model'))
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it.each([['', true], ['ark:removed', true], ['ark:removed', false]] as const)(
+    'preserves "%s" with autoDefault=%s when every model is locked',
+    async (value, autoDefault) => {
+      vi.mocked(get).mockResolvedValueOnce({ models: [
+        { model_str: 'ark:locked', name: 'Locked', access: { allowed: false }, is_default: true },
+      ] })
+      const onChange = vi.fn()
+      render(<ModelPicker scene="video_generation" value={value} autoDefault={autoDefault} onChange={onChange} />)
+      await waitFor(() => expect(trigger().querySelector('.mp-trigger-skel')).toBeNull())
+      expect(onChange).not.toHaveBeenCalled()
+    },
+  )
+
+  it('skips a locked winner when selecting the initial model', async () => {
+    vi.mocked(get).mockResolvedValueOnce({ models: [
+      { model_str: 'ark:locked', name: 'Locked', access: { allowed: false }, is_winner: true },
+      { model_str: 'ark:usable', name: 'Usable' },
+    ] })
+    const onChange = vi.fn()
+    render(<ModelPicker scene="video_generation" value="" onChange={onChange} />)
+    await waitFor(() => expect(trigger().querySelector('.mp-trigger-skel')).toBeNull())
+    expect(onChange).toHaveBeenCalledWith('ark:usable')
+  })
+
+  it('does not continuously retry an automatic replacement rolled back by the server', async () => {
+    const onChange = vi.fn()
+    const picker = (value: string) => (
+      <ModelPicker scene="image_generation" value={value} onChange={onChange} autoDefault={false} />
+    )
+    const { rerender } = render(picker('ark:retired'))
+    await waitFor(() => expect(onChange).toHaveBeenCalledWith(''))
+    rerender(picker(''))
+    rerender(picker('ark:retired'))
+    expect(onChange).toHaveBeenCalledTimes(1)
+  })
+
+  it('updates duration specs when the selected episode model changes', async () => {
+    vi.mocked(get).mockResolvedValueOnce({ models: [
+      { model_str: 'ark:seedance', name: 'Seedance', capabilities: {}, specs: { duration: [4, 12, 30] } },
+      { model_str: 'ark:other', name: 'Other', capabilities: {}, specs: { duration: [4, 12] } },
+    ] })
+    const onSpecs = vi.fn()
+    const onChange = vi.fn()
+    const { rerender } = render(<ModelPicker scene="video_generation" value="ark:seedance"
+      onChange={onChange} onSpecs={onSpecs} />)
+    await waitFor(() => expect(onSpecs).toHaveBeenLastCalledWith({ duration: [4, 12, 30] }))
+    rerender(<ModelPicker scene="video_generation" value="ark:other"
+      onChange={onChange} onSpecs={onSpecs} />)
+    await waitFor(() => expect(onSpecs).toHaveBeenLastCalledWith({ duration: [4, 12] }))
+  })
+
+  it('shows the selected extra workflow even when no cloud models are available', async () => {
+    vi.mocked(get).mockResolvedValueOnce({ models: [] })
+    render(<ModelPicker scene="video_generation" value="__comfy_workflow__:swap"
+      onChange={vi.fn()} autoDefault={false}
+      extraOptions={[{ value: '__comfy_workflow__:swap', label: 'OpenJutsu · 角色替换', displayLabel: 'OpenJutsu' }]} />)
+    await waitFor(() => expect(trigger().textContent).toContain('OpenJutsu'))
+    expect(trigger().disabled).toBe(false)
+    expect(trigger().textContent).not.toContain('暂无可用模型')
+  })
+
+  it('keeps a selected ComfyUI workflow when model options load', async () => {
+    const onChange = vi.fn()
+    const value = '__comfy_workflow__:workflow-1'
+
+    render(
+      <ModelPicker
+        scene="image_generation"
+        value={value}
+        onChange={onChange}
+        includeComfyWorkflows
+      />,
+    )
+
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith('/models/available', {
+        scene: 'image_generation',
+      })
+    })
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('lists ComfyUI video workflows under their own vendor group', async () => {
+    render(
+      <ModelPicker
+        scene="video_generation"
+        value=""
+        onChange={() => {}}
+        autoDefault={false}
+        includeComfyWorkflows
+      />,
+    )
+
+    await waitFor(() => expect(trigger().querySelector('.mp-trigger-skel')).toBeNull())
+    fireEvent.click(trigger())
+    fireEvent.click(await screen.findByRole('menuitem', { name: /ComfyUI 工作流/ }))
+    expect(await screen.findByRole('option', { name: /分镜流水线-视频/ })).not.toBeNull()
+  })
+
+  it('remembers the chosen model per scene', async () => {
+    const onChange = vi.fn()
+    render(<ModelPicker scene="image_generation" value="" onChange={onChange} autoDefault={false} />)
+    await waitFor(() => expect(trigger().querySelector('.mp-trigger-skel')).toBeNull())
+    fireEvent.click(trigger())
+    fireEvent.click(await screen.findByRole('menuitem', { name: /ark/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /Default Image/ }))
+    expect(onChange).toHaveBeenCalledWith('ark:default-image')
+    expect(JSON.parse(localStorage.getItem('sf.modelPicker.recent.image_generation') || '[]')).toEqual(['ark:default-image'])
+  })
+
+  it('G1: replaces an unavailable saved model with the default and tells the user once', async () => {
+    const onChange = vi.fn()
+    const { unmount } = render(
+      <ToastProvider>
+        <ModelPicker scene="image_generation" value="ark:gone-model" onChange={onChange} />
+      </ToastProvider>,
+    )
+    await waitFor(() => expect(onChange).toHaveBeenCalledWith('ark:default-image'))
+    expect(await screen.findByText(/已不可用，已换成默认「Default Image」/)).not.toBeNull()
+    expect(screen.getByRole('button', { name: '去设置' })).not.toBeNull()
+    unmount()
+
+    /* 同一个模型同一会话里不再提示（另一个选择器、重新挂载都一样），但照样换成默认 */
+    const again = vi.fn()
+    render(
+      <ToastProvider>
+        <ModelPicker scene="image_generation" value="ark:gone-model" onChange={again} />
+      </ToastProvider>,
+    )
+    await waitFor(() => expect(again).toHaveBeenCalledWith('ark:default-image'))
+    expect(screen.queryByText(/已不可用/)).toBeNull()
+  })
+})

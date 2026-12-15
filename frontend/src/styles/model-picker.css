@@ -1,0 +1,292 @@
+/* ======================================================================
+   全站通用模型选择器（照 SHUO）：
+   · 触发按钮沿用 .sf-chip-select / .sf-cs-btn，各页面已有的上下文样式继续生效
+   · 浮层挂 body，深色圆角；一级 = 厂商，二级 = 该厂商的模型
+   ====================================================================== */
+
+/* ---------- 触发按钮 ---------- */
+.sf-chip-select.mp-root { min-width: 0; }
+.sf-chip-select.mp-root .sf-cs-btn.mp-trigger {
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+/* 首页旧样式在按钮前画了一个方块图标，现在换成厂商图标 */
+.sf-chip-select.mp-root .sf-cs-btn.mp-trigger::before { display: none !important; content: none !important; }
+.mp-trigger .sf-cs-value { flex: 0 1 auto; }
+.mp-trigger .mp-trigger-icon { flex: none; }
+.mp-trigger.is-unavailable .sf-cs-value { color: #f0a35b; }
+.mp-trigger .mp-trigger-skel {
+  display: inline-block;
+  width: 64px;
+  height: 10px;
+  border-radius: 5px;
+  background: linear-gradient(90deg, rgba(255,255,255,.08), rgba(255,255,255,.18), rgba(255,255,255,.08));
+  background-size: 200% 100%;
+  animation: mp-shimmer 1.1s linear infinite;
+}
+/* 收起显示 ˅，打开显示 ˄（旋转沿用 .sf-chip-select.open .sf-cs-caret） */
+.sf-chip-select.mp-root .sf-cs-caret { flex: none; }
+
+/* ---------- 厂商图标 ---------- */
+.mp-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -.02em;
+  user-select: none;
+}
+.mp-icon.is-sm { width: 16px; height: 16px; border-radius: 5px; font-size: 9.5px; }
+.mp-icon.is-lg { width: 22px; height: 22px; border-radius: 6px; font-size: 11.5px; }
+
+/* ---------- 浮层 ---------- */
+.mp-layer {
+  position: fixed;
+  /* 浮层挂在 body 上，要盖过助手面板（900）和各类弹窗（最高约 3000） */
+  z-index: 4100;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border: 1px solid #2e2e36;
+  border-radius: 14px;
+  background: #1a1a1f;
+  color: #ececf1;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .55), 0 0 0 1px rgba(0, 0, 0, .2);
+  font-size: 14px;
+  font-family: inherit;
+  overflow: hidden;
+  animation: mp-in .14s ease-out;
+}
+.mp-layer.is-up { transform-origin: bottom left; }
+.mp-layer.is-down { transform-origin: top left; }
+.mp-layer.is-sub { animation-name: mp-in-side; }
+@keyframes mp-in { from { opacity: 0; transform: translateY(4px) scale(.985); } to { opacity: 1; transform: none; } }
+@keyframes mp-in-side { from { opacity: 0; transform: translateX(-4px); } to { opacity: 1; transform: none; } }
+@keyframes mp-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+.mp-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* 只在真的放不下时出现；细、无轨道，不留「残影」 */
+  scrollbar-width: thin;
+  scrollbar-color: #3a3a44 transparent;
+}
+.mp-scroll::-webkit-scrollbar { width: 6px; }
+.mp-scroll::-webkit-scrollbar-track { background: transparent; }
+.mp-scroll::-webkit-scrollbar-thumb { background: #3a3a44; border-radius: 3px; }
+
+.mp-section-title {
+  padding: 8px 10px 4px;
+  font-size: 11.5px;
+  color: #8a8a96;
+  letter-spacing: .02em;
+}
+.mp-sep { height: 1px; margin: 5px 6px; background: #2a2a31; flex: none; }
+
+/* ---------- 行 ---------- */
+.mp-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 50px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color .1s;
+}
+.mp-row.is-compact { min-height: 40px; }
+.mp-row:hover:not(:disabled),
+.mp-row.is-active:not(:disabled) { background: #2a2a31; }
+.mp-row.is-current .mp-row-name { color: #fff; font-weight: 600; }
+.mp-row.is-current .mp-row-dot { opacity: 1; }
+.mp-row:disabled { cursor: not-allowed; opacity: .45; }
+.mp-row:focus-visible { outline: 2px solid #7c6cff; outline-offset: -2px; }
+.mp-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mp-row-sub { font-size: 11.5px; color: #8a8a96; white-space: nowrap; flex: none; }
+.mp-row-chev { flex: none; color: #6f6f7a; font-size: 15px; line-height: 1; }
+.mp-row-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #8b7bff;
+  opacity: 0;
+}
+.mp-row-check { flex: none; width: 14px; color: #a99bff; display: inline-flex; justify-content: center; }
+
+/* 模型行：名字 + 标签一行，耗时在右 */
+.mp-model-main { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; }
+.mp-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  line-height: 16px;
+  background: #2c2c34;
+  color: #b8b8c4;
+}
+.mp-tag.is-default { background: rgba(139, 123, 255, .18); color: #b9adff; }
+.mp-tag.is-rec { background: rgba(70, 190, 140, .16); color: #7fd8b0; }
+.mp-tag.is-fast { background: rgba(240, 170, 80, .15); color: #f0bf7a; }
+.mp-tag.is-lock { background: rgba(255, 255, 255, .06); color: #9a9aa6; }
+
+/* ---------- 搜索 ---------- */
+.mp-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 36px;
+  margin: 2px 2px 6px;
+  padding: 0 10px;
+  border: 1px solid #2e2e36;
+  border-radius: 9px;
+  background: #141418;
+  color: #8a8a96;
+}
+.mp-search:focus-within { border-color: #5b52b8; }
+.mp-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: #ececf1;
+  font: inherit;
+  font-size: 13px;
+}
+/* 占位字原来 #6f6f7a，对比度 3.7，提到 #8a8a96（约 5.4） */
+.mp-search input::placeholder { color: #8a8a96; }
+
+/* ---------- 底部 ---------- */
+.mp-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 40px;
+  margin-top: 4px;
+  padding: 0 12px;
+  border: 0;
+  border-top: 1px solid #2a2a31;
+  border-radius: 0 0 9px 9px;
+  background: transparent;
+  color: #9a9aa6;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.mp-foot:hover { color: #ececf1; background: #222228; }
+
+/* ---------- 空 / 加载 / 错误 ---------- */
+.mp-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 22px 14px 18px;
+  color: #9a9aa6;
+  font-size: 13px;
+  text-align: center;
+  line-height: 1.6;
+}
+.mp-state.is-error { color: #f3a7a7; }
+.mp-btn {
+  height: 30px;
+  padding: 0 14px;
+  border: 1px solid #3a3a44;
+  border-radius: 8px;
+  background: #24242b;
+  color: #ececf1;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.mp-btn:hover { background: #2e2e36; }
+.mp-btn.is-primary { background: #f2f2f5; border-color: #f2f2f5; color: #111; }
+.mp-btn.is-primary:hover { background: #fff; }
+.mp-skel-row { display: flex; align-items: center; gap: 10px; height: 50px; padding: 0 12px; }
+.mp-skel-row .mp-sk {
+  border-radius: 6px;
+  background: linear-gradient(90deg, #24242b, #2f2f37, #24242b);
+  background-size: 200% 100%;
+  animation: mp-shimmer 1.1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mp-layer, .mp-trigger .mp-trigger-skel, .mp-skel-row .mp-sk { animation: none; }
+}
+
+/* ---------- 渠道没配 Key：「未配置」 ---------- */
+.mp-trigger .mp-trigger-tag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 16px;
+  background: rgba(240, 163, 91, .16);
+  color: #f0a35b;
+}
+.mp-row.is-muted .mp-row-name { color: #8a8a96; }
+.mp-row.is-muted .mp-icon { filter: grayscale(.85); opacity: .6; }
+.mp-warn {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 2px 2px 6px;
+  padding: 9px 10px;
+  border: 1px solid rgba(240, 163, 91, .35);
+  border-radius: 8px;
+  background: rgba(240, 163, 91, .1);
+  color: #f3c08f;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.mp-warn-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.mp-warn .mp-btn { position: relative; height: 26px; padding: 0 10px; font-size: 12px; }
+/* 表单里整宽的触发按钮：模型名靠左、箭头靠右（以前名字居中，空状态又靠左，两种对齐混在一起） */
+.sf-chip-select.mp-root .sf-cs-btn.mp-trigger { justify-content: flex-start; }
+.sf-chip-select.mp-root .mp-trigger .sf-cs-caret { margin-left: auto; }
+
+/* ===== q1125：按下态、点击区 ===== */
+.mp-btn, .mp-foot { position: relative; transition: background-color .12s ease, border-color .12s ease, color .12s ease; }
+.mp-btn:active { background: #34343d; }
+.mp-btn.is-primary:active { background: #dcdce2; border-color: #dcdce2; }
+.mp-foot:active { background: #28282f; }
+.mp-row:active:not(:disabled) { background: #303038; }
+
+/* q1126u：深色界面里白底主按钮（「去设置添加模型」「换成 …」）是一块刺眼的亮块，和全站主按钮统一成紫色 */
+.mp-btn.is-primary { background: #7c5cff; border-color: #7c5cff; color: #fff; }
+.mp-btn.is-primary:hover { background: #8b6bff; border-color: #8b6bff; }
+.mp-btn.is-primary:active { background: #6a4ce6; border-color: #6a4ce6; }

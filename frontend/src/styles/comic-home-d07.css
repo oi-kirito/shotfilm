@@ -1,0 +1,59 @@
+/* d07 首页项目卡片细节 */
+.sh-card-body{min-width:0}
+.sh-title{min-width:0;max-width:100%}
+.sh-meta{flex-wrap:nowrap;min-width:0}
+.sh-meta>span:first-child{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sh-meta .sh-warn{flex:0 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:transparent;border:0;padding:0;font:inherit;font-size:11.5px;cursor:pointer}
+.sh-meta .sh-warn::before{flex:none}
+.sh-meta .sh-warn:hover{text-decoration:underline}
+.sh-stage{flex:none}
+.sh-kind{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sh-running{max-width:calc(100% - 16px);white-space:nowrap}
+/* q1125h 首页卡片底边进度条改 scaleX：不用裁边，放出上沿光晕（q-canvas.css 为 translateX 加的 overflow:hidden 在首页卡片上撤掉） */
+html body .sh-run-bar{overflow:visible}
+/* q1126d：首页删除后撤销条底部的 8 秒倒计时细线。原来类名叫 .sh-undo-bar，和画布「替换图片撤销条」
+   （shuo-canvas.css，后加载）重名，被盖成 position:fixed + 深色底，又被撤销条的 overflow:hidden 裁掉，倒计时线看不见 */
+.sh-undo-timer{position:absolute;left:0;bottom:0;height:2px;width:100%;background:var(--cv-accent,#8b7cf6);transform-origin:left;animation:sh-undo-shrink linear forwards;pointer-events:none}
+@media (prefers-reduced-motion: reduce){.sh-undo-timer{animation:none}}
+
+/* q1126u：首页项目卡封面图读不出来时（文件被删 / 地址失效）不露裂图：图片藏起来，露出和「没有封面」一样的胶片图标 */
+.sh-cover:has(> img)::before{content:'';position:absolute;inset:0;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235a5a66' stroke-width='1.5'%3E%3Crect x='3' y='5' width='18' height='14' rx='2'/%3E%3Cpath d='M3 9h18M8 5v4M13 5v4M18 5v4'/%3E%3C/svg%3E") center/26px 26px no-repeat;pointer-events:none}
+.sh-cover > img{position:relative}
+/* q1126u：项目超过 100 个时的说明（提醒用橙色） */
+.sh-cap-note{margin:14px 2px 0;font-size:12px;line-height:1.6;color:#ffb35c}
+
+/* q1126u：案例库（首页「导入项目 → 从案例库复制」）原来是浅色主题的写法：白底标签、白底统计块、近黑的标题，
+   放进深色弹窗里标题几乎看不见、统计块很刺眼。这里按首页深色配色改，只在弹窗里生效 */
+.sf-modal .sf-case-library-state{color:#9a9aa5}
+.sf-modal .sf-case-library-state.error{color:#ff8a8a}
+.sf-modal .sf-case-library-tabs{border-bottom-color:#2e2e36}
+.sf-modal .sf-case-library-tabs button{max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-color:#33333c;background:#1c1c22;color:#bdbdc6}
+.sf-modal .sf-case-library-tabs button:hover{border-color:#5a5a66;color:#fff}
+.sf-modal .sf-case-library-tabs button.on{border-color:#8b6bff;background:rgba(139,107,255,.16);color:#fff}
+.sf-modal .sf-case-library-tabs button:focus-visible,.sf-modal .sf-case-media-strip button:focus-visible{outline:2px solid #8b6bff;outline-offset:2px}
+.sf-modal .sf-case-media-strip button.on{border-color:#8b6bff;box-shadow:0 0 0 1px #8b6bff}
+.sf-modal .sf-case-media-strip button span{font-size:10px}
+.sf-modal .sf-case-info{border-left-color:#2e2e36;border-top-color:#2e2e36}
+.sf-modal .sf-case-source{color:#9a9aa5}
+.sf-modal .sf-case-info h4{color:#f1f1f4;overflow-wrap:anywhere}
+.sf-modal .sf-case-info > p{color:#bdbdc6}
+.sf-modal .sf-case-stats{border-color:#2e2e36;background:#2e2e36}
+.sf-modal .sf-case-stats span{background:#1c1c22;color:#9a9aa5;font-size:11px}
+.sf-modal .sf-case-stats b{color:#f1f1f4}
+.sf-modal .sf-case-info dl > div{border-bottom-color:#2a2a31}
+.sf-modal .sf-case-info dt{color:#9a9aa5}
+.sf-modal .sf-case-info dd{color:#d8d8de}
+.sf-modal .sf-case-info .sf-case-copy-note{color:#9a9aa5;font-size:11px}
+.sf-modal .sf-case-copy-status-head{color:#bdbdc6}
+.sf-modal .sf-case-copy-status-head b{color:#f1f1f4}
+.sf-modal .sf-case-copy-bar{background:#2a2a31}
+.sf-modal .sf-case-copy-bar i{background:#8b6bff}
+.sf-modal .sf-case-copy-status small{color:#9a9aa5}
+
+/* 打磨17（q1126z）：批量管理没勾选时的提示、重命名名字为空的提示（提醒用橙色）、风格库筛空时两个按钮、案例库复制中不能关闭的说明 */
+.sh-sel-hint{font-size:12px;color:#8d8d98;margin-right:4px;white-space:nowrap}
+@media (max-width:1280px){.sh-sel-hint{display:none}}
+.sh-rename-hint{margin-top:6px;font-size:12px;line-height:1.5;color:#ffb35c}
+.sh-lib-empty{text-align:center}
+.sh-lib-empty > div{max-width:min(520px,90%);overflow-wrap:anywhere}
+.sf-modal .sf-case-copy-lock{display:block;margin-top:6px;font-size:11px;line-height:1.5;color:#ffb35c}

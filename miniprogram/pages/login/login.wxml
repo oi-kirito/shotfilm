@@ -1,0 +1,67 @@
+<view class="page">
+  <view class="head">
+    <text class="logo">ShotFilm</text>
+    <text class="tagline">AI 漫剧工作台 · 小程序端</text>
+  </view>
+
+  <view class="form">
+    <view class="field">
+      <text class="label">邮箱</text>
+      <input
+        class="input"
+        type="text"
+        value="{{email}}"
+        placeholder="{{mode === 'register' ? '用于登录的邮箱' : '邮箱或账号'}}"
+        placeholder-class="placeholder"
+        maxlength="64"
+        bindinput="handleEmailInput"
+      />
+    </view>
+
+    <view class="field" wx:if="{{mode === 'register'}}">
+      <text class="label">昵称（可不填）</text>
+      <input
+        class="input"
+        type="text"
+        value="{{nickname}}"
+        placeholder="展示用，默认取邮箱前缀"
+        placeholder-class="placeholder"
+        maxlength="32"
+        bindinput="handleNicknameInput"
+      />
+    </view>
+
+    <view class="field">
+      <text class="label">密码</text>
+      <input
+        class="input"
+        password
+        value="{{password}}"
+        placeholder="{{mode === 'register' ? '至少 6 位' : '登录密码'}}"
+        placeholder-class="placeholder"
+        maxlength="64"
+        bindinput="handlePasswordInput"
+      />
+    </view>
+
+    <view class="error" wx:if="{{errorMessage}}">
+      <text>{{errorMessage}}</text>
+    </view>
+
+    <button
+      class="submit {{submitting ? 'is-loading' : ''}}"
+      loading="{{submitting}}"
+      disabled="{{submitting}}"
+      bindtap="handleSubmit"
+    >
+      {{submitting ? '请稍候' : (mode === 'register' ? '注册并进入' : '登录')}}
+    </button>
+
+    <view class="switch" bindtap="handleToggleMode">
+      <text wx:if="{{mode === 'login'}}">还没有账号？<text class="switch-link">注册一个</text></text>
+      <text wx:else>已有账号？<text class="switch-link">去登录</text></text>
+    </view>
+  </view>
+
+  <text class="foot">注册后即可使用，看到的是自己名下的漫剧项目。</text>
+</view>

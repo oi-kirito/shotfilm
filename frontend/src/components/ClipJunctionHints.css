@@ -1,0 +1,9 @@
+/* p04：衔接拿不准 / 建议改成同机位连续 */
+.sf-junction.is-uncertain { outline: 1.5px dashed rgba(234, 179, 8, 0.85); outline-offset: 2px; }
+.sf-junction-suggest { display: flex; align-items: center; gap: 8px; margin: 6px 0; padding: 6px 8px;
+  border-radius: 6px; background: rgba(234, 179, 8, 0.12); color: inherit; font-size: 12px; line-height: 1.5; }
+.sf-junction-suggest span { flex: 1; }
+
+/* 11-26 打磨16：「拿不准」虚线框和建议条也用统一的提醒橙 */
+.sf-junction.is-uncertain { outline-color: rgba(245, 176, 65, 0.85); }
+.sf-junction-suggest { background: rgba(245, 176, 65, 0.12); }

@@ -1,0 +1,120 @@
+/* shuo 全站外壳：顶栏 + 深色主题（除画布编辑器外全站生效） */
+/* .sh-auth：登录页 / 桌面端初始化页，不在外壳里，但用同一套深色变量 */
+body:has(.sh-shell),
+body:has(.sh-auth) {
+  --bg: #050506; --bg-soft: #0c0c0f; --panel: #16161b; --panel-2: #1c1c22; --panel-3: #26262d;
+  --border: #34343d; --border-soft: #26262e;
+  --text: #ececf1; --text-2: #c9c9d2; --muted: #9a9aa5; --faint: #6c6c76;
+  --accent: #8b6bff; --accent-2: #b9a6ff; --accent-soft: rgba(139, 107, 255, 0.16); --grad: #f2f2f5;
+  --ok: #34d399; --ok-soft: rgba(52, 211, 153, 0.12); --warn: #f5b041; --warn-soft: rgba(245, 176, 65, 0.12);
+  --err: #ff6b6b; --err-soft: rgba(255, 107, 107, 0.12);
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.45); --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.35);
+  /* 统一设计变量的深色值（变量名见 app.css :root） */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4); --shadow-pop: 0 18px 40px rgba(0, 0, 0, 0.55);
+  --shadow-modal: 0 28px 80px rgba(0, 0, 0, 0.6);
+  --hover-bg: rgba(255, 255, 255, 0.06); --press-bg: rgba(255, 255, 255, 0.1);
+  --focus-color: #b9a6ff; --focus-ring: 0 0 0 3px rgba(139, 107, 255, 0.28);
+  --border-strong: #4a4a55; --surface-pop: #16161b; --surface-input: #121216;
+  color-scheme: dark; background: #050506; color: var(--text);
+}
+
+.sf-app.sh-shell { flex-direction: column; background: #050506; }
+.sf-app.sh-shell > .sf-main { flex: 1; min-height: 0; width: 100%; }
+
+.sh-header {
+  flex: 0 0 52px; height: 52px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+  padding: 0 16px; background: #050506; border-bottom: 1px solid #1a1a20; position: relative; z-index: 40;
+}
+.sh-left { display: flex; align-items: center; }
+.sh-logo { display: inline-flex; align-items: center; gap: 8px; color: #fff; text-decoration: none; font-weight: 800; font-size: 19px; letter-spacing: -0.01em; }
+.sh-logo svg { width: 26px; height: 26px; }
+.sh-center { position: relative; }
+.sh-center-btn {
+  height: 32px; display: inline-flex; align-items: center; gap: 8px; padding: 0 10px; border: 0; border-radius: 8px;
+  background: transparent; color: #ececf1; font-size: 13px; cursor: pointer;
+}
+.sh-center-btn:hover { background: #16161b; }
+.sh-center-btn .doc { width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; font-size: 11px; color: #c9b8ff; background: rgba(139, 107, 255, 0.22); border: 1px solid rgba(139, 107, 255, 0.5); }
+.sh-center-btn .arr { opacity: 0.7; margin-left: 2px; }
+.sh-center-menu {
+  position: absolute; top: 40px; left: 50%; transform: translateX(-50%); min-width: 160px; padding: 6px;
+  background: #16161b; border: 1px solid #2e2e36; border-radius: 12px; box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  display: flex; flex-direction: column;
+}
+.sh-center-menu a { padding: 8px 12px; border-radius: 8px; color: #d0d0d8; text-decoration: none; font-size: 13px; }
+.sh-center-menu a:hover { background: #22222a; color: #fff; }
+.sh-center-menu a.on { color: #fff; font-weight: 600; background: #22222a; }
+.sh-right { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.sh-pts { display: inline-flex; height: 30px; border: 1px solid #2a2a31; border-radius: 8px; overflow: hidden; background: #111115; }
+.sh-pts a { display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; color: #ececf1; text-decoration: none; font-size: 12.5px; }
+.sh-pts a + a { border-left: 1px solid #2a2a31; padding: 0 10px; }
+.sh-pts a:hover { background: #1c1c22; }
+.sh-pts .ic { font-size: 14px; }
+.sh-bell { position: relative; width: 32px; height: 30px; border-radius: 8px; border: 1px solid #2a2a31; background: #111115; color: #ececf1; display: grid; place-items: center; cursor: pointer; }
+.sh-bell:hover { background: #1c1c22; }
+.sh-bell .dot { position: absolute; top: 4px; right: 5px; width: 6px; height: 6px; border-radius: 50%; background: #ff4d4f; }
+.sh-member { height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border: 1px solid #2a2a31; border-radius: 8px; background: #111115; color: #ececf1; text-decoration: none; font-size: 12px; }
+.sh-member:hover { background: #1c1c22; }
+.sh-ver { font-size: 12px; color: #ececf1; padding-left: 4px; }
+@media (max-width: 860px) { .sh-member, .sh-ver { display: none; } }
+
+/* 工作室切换菜单（第 5 轮） */
+.sh-center-menu { display: grid !important; grid-template-columns: repeat(2, 220px); gap: 8px; padding: 8px !important; min-width: 0 !important; }
+.sh-center-menu a.sh-studio { display: flex; align-items: center; gap: 10px; padding: 9px 10px !important; border-radius: 10px !important; border: 1px solid #26262e; background: #121216; }
+.sh-center-menu a.sh-studio:hover { background: #1c1c22 !important; border-color: #3a3a44; }
+.sh-center-menu a.sh-studio.on { border-color: rgba(139, 107, 255, 0.6); background: rgba(139, 107, 255, 0.12) !important; }
+.sh-studio .ic { width: 28px; height: 28px; flex: none; border-radius: 8px; display: grid; place-items: center; font-size: 14px; border: 1px solid; }
+.sh-studio.blue .ic { color: #8fb4ff; border-color: rgba(96, 140, 255, 0.55); background: rgba(96, 140, 255, 0.16); }
+.sh-studio.violet .ic { color: #c3b2ff; border-color: rgba(139, 107, 255, 0.55); background: rgba(139, 107, 255, 0.16); }
+.sh-studio.teal .ic { color: #6fe0cf; border-color: rgba(63, 179, 160, 0.55); background: rgba(63, 179, 160, 0.14); }
+.sh-studio.amber .ic { color: #f5c26b; border-color: rgba(245, 176, 65, 0.5); background: rgba(245, 176, 65, 0.12); }
+.sh-studio.gray .ic { color: #d0d0d8; border-color: #3a3a44; background: #1c1c22; }
+.sh-studio .tx { display: flex; flex-direction: column; min-width: 0; }
+.sh-studio .tx b { font-size: 13px; color: #fff; font-weight: 600; }
+.sh-studio .tx small { font-size: 11px; color: #8a8a95; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sh-center-btn .arr { transition: transform 0.15s; }
+.sh-center-btn .arr.up { transform: rotate(90deg); }
+
+/* 顶栏中间菜单：统一淡入 + 轻微缩放（规范见 motion.css） */
+.sh-center-menu { animation: sf-m-drop-in var(--dur-base) var(--ease-out); transform-origin: 50% 0; }
+.sh-center-btn:focus-visible, .sh-pts > button:focus-visible, .sh-member:focus-visible { outline: 2px solid var(--focus-color, #b9a6ff); outline-offset: 2px; }
+
+/* 顶栏「AI 助手」统一入口（只在剧本工作台 / 画布出现） */
+.sh-ai-entry {
+  position: relative; display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px;
+  border: 1px solid #2a2a31; border-radius: 8px; background: #111115; color: #ececf1; font-size: 12.5px; cursor: pointer;
+}
+.sh-ai-entry:hover { background: #1c1c22; border-color: #3a3a44; color: #fff; }
+.sh-ai-entry.on { background: #1f1b2e; border-color: rgba(139, 107, 255, 0.55); color: #fff; }
+.sh-ai-entry svg { color: #b9a6ff; }
+.sh-ai-entry:active { transform: scale(var(--press-scale, 0.97)); }
+.sh-ai-entry:focus-visible { outline: 2px solid var(--focus-color, #b9a6ff); outline-offset: 2px; }
+
+/* 合并后的项目卡片：「工作台 / 画布」两个入口，上次用的那个稍亮 */
+.sh-card-entry { display: flex; gap: 6px; margin-top: 10px; }
+.sh-card-entry button {
+  flex: 1 1 0; min-width: 0; height: 28px; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  border: 1px solid #2a2a31; border-radius: 7px; background: #141418; color: #9a9aa5; font-size: 12px; cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.sh-card-entry button.on { color: #ececf1; border-color: #3a3a44; }
+.sh-card-entry button:hover { background: #202027; color: #fff; border-color: #4a4a55; }
+.sh-card-entry button:active { transform: scale(var(--press-scale, 0.97)); }
+.sh-card-entry button:focus-visible { outline: 2px solid var(--focus-color, #b9a6ff); outline-offset: 1px; }
+.sh-card.sh-new:disabled { cursor: progress; opacity: 0.6; }
+
+/* 快捷键提示：原 #7d7d88 在深色底上对比度约 4.3，提到 4.5 以上（约 6.3:1） */
+body .sh-kbd-hint { color: #9a9aa6; }
+/* 上传区「也可以把文件直接拖到这里」：原 #7d7d88 对比度 4.35，同样提到 4.5 以上 */
+body .sh-up-tip { color: #9a9aa6; }
+
+/* 顶栏中间列一直是空的：原来 1fr auto 1fr 让左右各占一半，画布页标签栏只能用左半边，
+   6 个标签时每个只剩约 70px、标题只剩一两个字。改成左侧吃掉剩余宽度，右侧按内容宽度 */
+.sh-header { grid-template-columns: minmax(0, 1fr) auto auto; column-gap: 12px; }
+.sh-left { min-width: 0; }
+
+/* ===== q1125：顶栏按钮统一的悬停 / 按下态（项目菜单原来悬停色 #16161b 几乎看不出来） ===== */
+.sh-center-btn, .sh-member, .sh-pts > button, .sh-pts a { position: relative; transition: background-color .12s ease, border-color .12s ease, color .12s ease; }
+.sh-center-btn:hover { background: #1c1c22; }
+.sh-center-btn:active, .sh-member:active, .sh-bell:active, .sh-pts > button:active, .sh-pts a:active { background: #24242b; }
+.sh-pts > button:hover { background: #1c1c22; }

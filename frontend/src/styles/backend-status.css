@@ -1,0 +1,19 @@
+/* 连不上后端时的全局提示条（BackendStatusBanner） */
+.sf-backend-down {
+  position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 3000;
+  display: flex; align-items: center; gap: 10px; max-width: min(680px, 94vw);
+  padding: 7px 8px 7px 14px; border-radius: 999px;
+  background: #3a2a12; border: 1px solid #7a5418; color: #ffd9a0;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4); font-size: 13px; animation: sf-backend-in 0.2s ease-out;
+}
+.sf-backend-down-dot { width: 8px; height: 8px; border-radius: 50%; background: #f5a524; animation: sf-backend-pulse 1.2s ease-in-out infinite; flex: none; }
+.sf-backend-down-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sf-backend-down-help { color: #d9b77e; text-decoration: underline dotted; cursor: help; white-space: nowrap; }
+.sf-backend-down-retry {
+  height: 26px; padding: 0 12px; border-radius: 999px; border: 1px solid #9a6b22; background: transparent;
+  color: #ffd9a0; font-size: 12.5px; cursor: pointer; white-space: nowrap;
+}
+.sf-backend-down-retry:hover:not(:disabled) { background: #5a3f17; }
+.sf-backend-down-retry:disabled { opacity: 0.6; cursor: default; }
+@keyframes sf-backend-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+@keyframes sf-backend-in { from { opacity: 0; transform: translate(-50%, -6px); } to { opacity: 1; transform: translate(-50%, 0); } }

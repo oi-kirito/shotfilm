@@ -1,0 +1,89 @@
+.page {
+  padding: 8rpx 0 80rpx;
+}
+
+.filter {
+  margin-top: 16rpx;
+}
+
+/* 按钮下面一行小字：告诉用户点格子能做什么 */
+.list-hint {
+  display: block;
+  margin: -4rpx 32rpx 4rpx;
+  font-size: 22rpx;
+  color: #5d6678;
+}
+
+/* ---------- 素材格子 ---------- */
+
+.grid {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 0 18rpx;
+}
+
+.cell {
+  width: 33.333%;
+  padding: 6rpx;
+  box-sizing: border-box;
+}
+
+.cell-img {
+  width: 100%;
+  height: 200rpx;
+  border-radius: 14rpx;
+  background: #1a2030;
+}
+
+.cell-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #1b2436 0%, #232b45 100%);
+}
+
+.cell-initial {
+  font-size: 56rpx;
+  font-weight: 700;
+  color: #4c6fa8;
+}
+
+.cell-status {
+  display: block;
+  margin-top: 10rpx;
+  font-size: 21rpx;
+  color: #626b7d;
+}
+
+.status-ok {
+  color: #5fbf8f;
+}
+
+.status-busy {
+  color: #d8a44a;
+}
+
+.status-bad {
+  color: #e0687c;
+}
+
+.cell-name {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 24rpx;
+  color: #cfd6e4;
+}
+
+.cell-audio {
+  display: block;
+  font-size: 20rpx;
+  color: #4c8dff;
+}
+
+/* ---------- picker ---------- */
+
+.picker-value {
+  line-height: 1.6;
+}

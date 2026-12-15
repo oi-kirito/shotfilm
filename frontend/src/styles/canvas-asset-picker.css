@@ -1,0 +1,115 @@
+/* ================= 画布 · 从素材库添加（CanvasAssetPicker） ================= */
+.sh-alp { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+.sh-alp-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.sh-alp-scope { display: inline-flex; padding: 3px; border-radius: 10px; background: #16161b; border: 1px solid #2a2a31; }
+.sh-alp-scope button { height: 28px; padding: 0 14px; border: 0; border-radius: 7px; background: transparent; color: #a8a8b3; font-size: 12.5px; cursor: pointer; }
+.sh-alp-scope button:hover { color: #fff; }
+.sh-alp-scope button.on { background: rgba(139, 107, 255, 0.18); color: #fff; font-weight: 600; }
+.sh-alp-search { flex: 1 1 220px; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; border-radius: 10px; border: 1px solid #2a2a31; background: #16161b; color: #8a8a95; }
+.sh-alp-search:focus-within { border-color: #8b6bff; box-shadow: 0 0 0 3px rgba(139, 107, 255, 0.18); }
+.sh-alp-search input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: #f0f0f4; font-size: 13px; }
+.sh-alp-search input::placeholder { color: #6c6c76; }
+.sh-alp-clear { width: 20px; height: 20px; border: 0; border-radius: 50%; background: #2a2a31; color: #c8c8d0; font-size: 14px; line-height: 1; cursor: pointer; }
+.sh-alp-clear:hover { background: #3a3a44; color: #fff; }
+.sh-alp-count { font-size: 12px; color: #8a8a95; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sh-alp-types { display: flex; gap: 6px; flex-wrap: wrap; }
+.sh-alp-types button { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 12px; border-radius: 999px; border: 1px solid #2a2a31; background: #1c1c22; color: #d0d0d8; font-size: 12.5px; cursor: pointer; }
+.sh-alp-types button:hover:not(:disabled) { border-color: #4a4a56; color: #fff; }
+.sh-alp-types button.on { border-color: #8b6bff; background: rgba(139, 107, 255, 0.16); color: #fff; }
+.sh-alp-types button.is-setting:first-of-type,
+.sh-alp-types button:not(.is-setting) + .is-setting { margin-left: 10px; }
+.sh-alp-types button:disabled { opacity: 0.4; cursor: not-allowed; }
+.sh-alp-types small { min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: #2a2a31; color: #b9b9c4; font-size: 10.5px; line-height: 16px; text-align: center; }
+.sh-alp-body { min-height: 320px; max-height: min(56vh, 560px); overflow: auto; margin: 0 -4px; padding: 2px 4px 4px; overscroll-behavior: contain; }
+.sh-alp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.sh-alp-card { position: relative; display: flex; flex-direction: column; min-width: 0; padding: 0; border-radius: 12px; border: 1px solid #2a2a31; background: #17171c; color: inherit; text-align: left; cursor: pointer; overflow: hidden; transition: border-color 0.12s ease, transform 0.12s ease; }
+.sh-alp-card:hover { border-color: #4a4a56; }
+.sh-alp-card:focus-visible { outline: 2px solid #8b6bff; outline-offset: 2px; }
+.sh-alp-card.on { border-color: #8b6bff; box-shadow: 0 0 0 1px #8b6bff inset; }
+.sh-alp-thumb { position: relative; aspect-ratio: 4 / 3; display: grid; place-items: center; background: #101014; color: #6c6c76; overflow: hidden; }
+.sh-alp-thumb img, .sh-alp-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+.sh-alp-thumb.is-audio { background: linear-gradient(135deg, #1d1a2b, #121218); color: #a58bff; }
+.sh-alp-kind { position: absolute; left: 6px; bottom: 6px; display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 6px; border-radius: 5px; background: rgba(0, 0, 0, 0.62); color: #e6e6ec; font-size: 10.5px; }
+.sh-alp-used { position: absolute; right: 6px; bottom: 6px; height: 18px; padding: 0 6px; border-radius: 5px; background: rgba(0, 0, 0, 0.62); color: #9fe3bf; font-size: 10.5px; line-height: 18px; }
+.sh-alp-check { position: absolute; right: 7px; top: 7px; width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid rgba(255, 255, 255, 0.75); background: rgba(0, 0, 0, 0.35); display: grid; place-items: center; color: #fff; opacity: 0; transition: opacity 0.12s ease; }
+.sh-alp-card:hover .sh-alp-check, .sh-alp-card:focus-visible .sh-alp-check { opacity: 1; }
+.sh-alp-card.on .sh-alp-check { opacity: 1; border-color: #8b6bff; background: #8b6bff; }
+.sh-alp-meta { display: flex; flex-direction: column; gap: 2px; padding: 7px 9px 8px; min-width: 0; }
+.sh-alp-meta b { font-size: 12.5px; font-weight: 600; color: #ececf1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sh-alp-meta span { font-size: 11px; color: #8a8a95; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sh-alp-card.is-skeleton { cursor: default; pointer-events: none; }
+.sh-alp-card.is-skeleton .sh-alp-thumb, .sh-alp-card.is-skeleton .sh-alp-meta i { background: linear-gradient(90deg, #17171c 0%, #23232a 50%, #17171c 100%); background-size: 200% 100%; animation: sh-alp-shimmer 1.2s ease-in-out infinite; }
+.sh-alp-card.is-skeleton .sh-alp-meta i { display: block; height: 10px; border-radius: 4px; }
+.sh-alp-card.is-skeleton .sh-alp-meta i + i { width: 60%; }
+@keyframes sh-alp-shimmer { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .sh-alp-card.is-skeleton .sh-alp-thumb, .sh-alp-card.is-skeleton .sh-alp-meta i { animation: none; } }
+.sh-alp-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; min-height: 300px; padding: 24px; text-align: center; color: #6c6c76; }
+.sh-alp-empty-title { font-size: 14px; font-weight: 600; color: #e0e0e6; }
+.sh-alp-empty-sub { max-width: 420px; font-size: 12.5px; line-height: 1.6; color: #8a8a95; }
+.sh-alp-empty-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 6px; }
+.sh-alp-empty-actions .sf-btn { display: inline-flex; align-items: center; gap: 6px; }
+.sh-alp-more { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 14px 0 4px; }
+.sh-alp-more-err { font-size: 12px; color: #f19c9c; }
+.sh-alp-foot { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; }
+.sh-alp-foot-info { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-right: auto; font-size: 12.5px; color: #a8a8b3; }
+.sh-alp-foot > .sf-btn { flex: none; }
+.sh-alp-picked {
+  display: flex; flex: 1 1 0; min-width: 0; gap: 6px; overflow-x: auto; overscroll-behavior-x: contain;
+  padding: 3px; scrollbar-width: thin; scrollbar-color: #3a3a44 transparent;
+}
+.sh-alp-picked button {
+  flex: none; display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 3px 8px 3px 4px;
+  border-radius: 8px; border: 1px solid #383842; background: #1c1c22; color: #ececf1; font-size: 12px; cursor: pointer;
+}
+.sh-alp-picked img { width: 24px; height: 24px; object-fit: cover; border-radius: 4px; }
+.sh-alp-picked span:not([aria-hidden]) { max-width: 9em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sh-alp-picked span[aria-hidden] { color: #a8a8b3; font-size: 16px; }
+.sh-alp-picked button:hover { border-color: #8b6bff; background: #2a263a; }
+.sh-alp-picked button:focus-visible { outline: 2px solid #8b6bff; outline-offset: 1px; }
+.sh-alp-foot-info em { font-style: normal; color: #f0c674; }
+.sh-alp-link { border: 0; background: transparent; padding: 0; color: #a58bff; font-size: 12.5px; cursor: pointer; }
+.sh-alp-link:hover { color: #c4b2ff; text-decoration: underline; }
+@media (max-width: 640px) {
+  .sh-alp-foot { flex-wrap: wrap; }
+  .sh-alp-picked { order: -1; flex-basis: 100%; }
+  .sh-alp-grid { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); }
+  .sh-alp-types button.is-setting:first-of-type, .sh-alp-types button:not(.is-setting) + .is-setting { margin-left: 0; }
+}
+
+/* ================= 画布 · 合并视频（CanvasMergeVideosDialog） ================= */
+.sh-mvd { display: flex; flex-direction: column; gap: 10px; }
+.sh-mvd-hint { margin: 0; font-size: 12.5px; line-height: 1.6; color: #a8a8b3; }
+.sh-mvd-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: min(52vh, 460px); overflow: auto; }
+.sh-mvd-row { position: relative; display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 10px; border: 1px solid #2a2a31; background: #17171c; cursor: grab; transition: opacity 0.12s ease, transform 0.12s ease; }
+.sh-mvd-row:hover { border-color: #3a3a44; }
+.sh-mvd-row.is-dragging { opacity: 0.45; cursor: grabbing; }
+.sh-mvd-row.drop-before::before, .sh-mvd-row.drop-after::after { content: ''; position: absolute; left: 8px; right: 8px; height: 2px; border-radius: 2px; background: #8b6bff; pointer-events: none; }
+.sh-mvd-row.drop-before::before { top: -5px; }
+.sh-mvd-row.drop-after::after { bottom: -5px; }
+.sh-mvd-grip { color: #6c6c76; display: grid; place-items: center; }
+.sh-mvd-index { width: 20px; height: 20px; border-radius: 6px; background: #2a2a31; color: #e6e6ec; font-size: 11.5px; font-weight: 600; display: grid; place-items: center; flex: none; font-variant-numeric: tabular-nums; }
+.sh-mvd-thumb { position: relative; width: 88px; height: 50px; flex: none; border-radius: 6px; overflow: hidden; background: #000; }
+.sh-mvd-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+.sh-mvd-thumb-icon { position: absolute; left: 4px; bottom: 4px; color: #fff; opacity: 0.8; }
+.sh-mvd-name { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.sh-mvd-name b { font-size: 13px; font-weight: 600; color: #ececf1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sh-mvd-name small { font-size: 11.5px; color: #8a8a95; font-variant-numeric: tabular-nums; }
+.sh-mvd-actions { display: flex; gap: 2px; flex: none; }
+.sh-mvd-actions button { width: 28px; height: 28px; border: 0; border-radius: 7px; background: transparent; color: #c8c8d0; display: grid; place-items: center; cursor: pointer; }
+.sh-mvd-actions button:hover:not(:disabled) { background: #2a2a31; color: #fff; }
+.sh-mvd-actions button:focus-visible { outline: 2px solid #8b6bff; outline-offset: 1px; }
+.sh-mvd-actions button:disabled { opacity: 0.35; cursor: not-allowed; }
+.sh-mvd-foot { display: flex; align-items: center; gap: 8px; width: 100%; }
+.sh-mvd-total { font-size: 12.5px; color: #a8a8b3; }
+.sh-mvd-total b { color: #fff; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* ===== q1126u 打磨16（备份 .bak_q1126u）===== */
+/* 深色弹窗里的滚动条跟着深色走（原来是系统浅色滚动条，很刺眼） */
+.sh-alp-body, .sh-mvd-list { scrollbar-width: thin; scrollbar-color: #3a3a44 transparent; }
+.sh-alp-body::-webkit-scrollbar, .sh-mvd-list::-webkit-scrollbar { width: 8px; height: 8px; }
+.sh-alp-body::-webkit-scrollbar-thumb, .sh-mvd-list::-webkit-scrollbar-thumb { border-radius: 8px; background: #3a3a44; }
+.sh-alp-body::-webkit-scrollbar-track, .sh-mvd-list::-webkit-scrollbar-track { background: transparent; }
+/* 「一次最多添加 30 个」是提醒：按全站规则用橙色（原来是黄色） */
+.sh-alp-foot-info em { color: #f5b25a; }
+/* 「全部项目」下角色 / 场景 / 道具灰掉的原因（可见小字） */
+.sh-alp-types-note { align-self: center; margin-left: 4px; font-size: 11.5px; color: #8a8a95; }

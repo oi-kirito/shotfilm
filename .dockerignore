@@ -1,0 +1,35 @@
+# 依赖与产物（镜像里重新装 / 重新构建）
+**/node_modules
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.mypy_cache
+
+# 本地数据与私密文件
+backend/.env
+**/ark_key.txt
+backend/static/*
+!backend/static/.gitkeep
+backend/*.db
+*.log
+
+# 工具与文档
+tools/
+docs/
+.git/
+.gitignore
+.github/
+*.md
+!deploy/README.md
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 本地验收产物
+/output/
+/_*.png
+**/test-results/

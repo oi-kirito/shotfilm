@@ -1,0 +1,407 @@
+/* ============================================================
+   ShotFilm · 统一动效规范
+   原则：只做有信息量的动效（状态变化、出现/消失、按下反馈），不做装饰性动画。
+   时长与曲线沿用 app.css :root 里已有的变量（不重复定义）：
+     --dur-fast 120ms  悬停、按下、小控件、下拉
+     --dur      200ms  弹窗、提示条、卡片进出、页签内容（下面的 --dur-base 是它的别名）
+     --dur-slow 320ms  大面板、进度条推进、完成勾选
+     --ease-out        进入（快起慢停）
+     --ease-in         离开
+     --ease-in-out     状态切换、往返、呼吸
+     --ease-emph       弹窗 / 浮层放大
+   约束：动画只用 transform / opacity；阴影、高亮描边放在伪元素上做 opacity 渐变；
+         新增伪元素一律 pointer-events:none。
+   新增的只有别名和少量专用值。
+   ============================================================ */
+
+:root {
+  --dur-base: var(--dur, 200ms);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  /* 只给「完成勾选」这类一次性弹出用，别的地方不要用回弹 */
+  --ease-pop: cubic-bezier(0.34, 1.5, 0.64, 1);
+  --press-scale: 0.98;
+  --skel-base: rgba(255, 255, 255, 0.05);
+  --skel-hi: rgba(255, 255, 255, 0.09);
+  --lift-y: -2px;
+  --stagger: 40ms;
+  --shadow-lift: 0 14px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+  --ring-run: rgba(155, 128, 255, 0.95);
+  --ring-ok: rgba(52, 211, 153, 0.95);
+  --ring-err: rgba(255, 107, 107, 0.95);
+}
+
+/* ---------- 通用 keyframes（sf-m- 前缀，避免和页面内旧名冲突） ---------- */
+@keyframes sf-m-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes sf-m-fade-out { from { opacity: 1; } to { opacity: 0; } }
+/* 上浮淡入：卡片、列表项、提示条 */
+@keyframes sf-m-rise-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+/* 弹层：弹窗、下拉、面板（轻微缩放 + 上浮），关闭时用 pop-out 反向 */
+@keyframes sf-m-pop-in { from { opacity: 0; transform: translateY(4px) scale(0.985); } to { opacity: 1; transform: none; } }
+@keyframes sf-m-pop-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(4px) scale(0.985); } }
+/* 下拉从上方展开 */
+@keyframes sf-m-drop-in { from { opacity: 0; transform: translateY(-4px) scale(0.985); } to { opacity: 1; transform: none; } }
+/* 骨架屏流光：伪元素上一条亮带横扫（只动 transform）。sf-m-shimmer 是旧名，保留给页面里已有的引用 */
+@keyframes sf-m-sheen { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+@keyframes sf-m-shimmer { 0%, 100% { opacity: 1; } 50% { opacity: 0.6; } }
+/* 进度条流动条纹：条纹铺在伪元素上平移一个周期（16px） */
+@keyframes sf-m-stripes { from { transform: translateX(-16px); } to { transform: translateX(0); } }
+/* 完成勾选弹出 */
+@keyframes sf-m-check-pop { 0% { opacity: 0; transform: scale(0.4); } 60% { opacity: 1; transform: scale(1.12); } 100% { opacity: 1; transform: scale(1); } }
+/* 失败：轻微左右抖一次 */
+@keyframes sf-m-shake { 0%, 100% { transform: none; } 20% { transform: translateX(-3px); } 40% { transform: translateX(3px); } 60% { transform: translateX(-2px); } 80% { transform: translateX(1px); } }
+/* 一次性高亮：描边画在伪元素上，只渐变 opacity（成功绿 / 失败红共用） */
+@keyframes sf-m-flash-once { 0% { opacity: 0; } 18% { opacity: 1; } 100% { opacity: 0; } }
+/* 进行中：外圈扩散（伪元素 scale + opacity，周期长、幅度小） */
+@keyframes sf-m-ring-pulse { 0% { opacity: 0.6; transform: scale(1); } 70%, 100% { opacity: 0; transform: scale(1.32); } }
+/* 进行中：描边呼吸 */
+@keyframes sf-m-breathe { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+/* 弹窗：淡入 + 0.96 放大到 1 */
+@keyframes sf-m-modal-in { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: none; } }
+/* 朝上弹出的下拉：从下方 4px 浮上来 */
+@keyframes sf-m-drop-up { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+/* 水平居中（translateX(-50%)）的下拉，动画里要带上原有的居中位移 */
+@keyframes sf-m-drop-in-cx { from { opacity: 0; transform: translateX(-50%) translateY(-4px); } to { opacity: 1; transform: translateX(-50%); } }
+/* 不定进度条：一段亮条从左扫到右（只动 transform） */
+@keyframes sf-m-slide-x { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+/* 进行中的整条进度：亮度轻微起伏 */
+@keyframes sf-m-soft-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.7; } }
+/* 提示条：从右侧滑入 / 滑出 */
+@keyframes sf-m-toast-in { from { opacity: 0; transform: translateX(28px); } to { opacity: 1; transform: none; } }
+@keyframes sf-m-toast-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateX(28px); } }
+/* 完成角标：弹出 → 停留 → 淡出 */
+@keyframes sf-m-check-flash { 0% { opacity: 0; transform: scale(0.4); } 14% { opacity: 1; transform: scale(1.12); } 24% { transform: scale(1); } 72% { opacity: 1; transform: scale(1); } 100% { opacity: 0; transform: scale(1); } }
+/* 角标数字变化时轻弹一下 */
+@keyframes sf-m-badge-bump { 0% { transform: scale(1); } 40% { transform: scale(1.22); } 100% { transform: scale(1); } }
+/* 删除：淡出并收起 */
+@keyframes sf-m-collapse-out { to { opacity: 0; transform: scale(0.96); } }
+
+/* ---------- 工具类 ---------- */
+.sf-m-enter { animation: sf-m-rise-in var(--dur-base) var(--ease-out) both; }
+.sf-m-pop { animation: sf-m-pop-in var(--dur-base) var(--ease-out) both; }
+/* 一次性高亮：描边在 ::after 上渐隐；元素自身补 position:relative（:where 不覆盖原有定位） */
+:where(.sf-m-flash-ok, .sf-m-flash-err) { position: relative; }
+.sf-m-flash-ok::after,
+.sf-m-flash-err::after {
+  content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; opacity: 0;
+  box-shadow: 0 0 0 2px var(--ring-ok); animation: sf-m-flash-once 900ms var(--ease-out) 1;
+}
+.sf-m-flash-err::after { box-shadow: 0 0 0 2px var(--ring-err); }
+.sf-m-flash-err { animation: sf-m-shake 360ms var(--ease-in-out) 1; }
+.sf-m-check { display: inline-grid; place-items: center; animation: sf-m-check-pop var(--dur-slow) var(--ease-pop) both; }
+.sf-m-leaving { animation: sf-m-collapse-out var(--dur-base) var(--ease-in) forwards; pointer-events: none; }
+
+/* 骨架屏：块 / 行。用在列表首屏加载，替代「正在加载…」。流光在 ::after 上（见文末「等待状态」） */
+.sf-skel,
+.sf-skel-line {
+  display: block;
+  background: var(--skel-base);
+  border-radius: var(--radius-md, 8px);
+}
+.sf-skel-line { height: 10px; border-radius: 5px; }
+.sf-skel-line + .sf-skel-line { margin-top: 8px; }
+.sf-skel-line.w40 { width: 40%; }
+.sf-skel-line.w60 { width: 60%; }
+.sf-skel-line.w80 { width: 80%; }
+
+/* 进度条填充：.sf-m-fill 是 transform 版（<i> 宽 100%，translateX(进度-100%)，组件里已改好）；
+   .sf-m-bar-fill 是旧的 width 版，保留兼容。.is-striped 加流动条纹（条纹在 ::after 上平移） */
+.sf-m-bar-fill { transition: width var(--dur-slow) var(--ease-out); }
+/* html body 提一级：要压过 .sf-bar > i / .sf-genp-bar > i / .tb-bar i 里写死的 width 过渡 */
+html body .sf-m-fill { transition: transform var(--dur-slow) var(--ease-out); will-change: transform; }
+
+/* ---------- 统一悬停 / 按下反馈（外壳里各家按钮，画布编辑器不受影响） ---------- */
+/* .sf-btn / .sf-iconbtn 已在 shuo-dark-overrides.css 里有按下反馈，这里补齐其余按钮 */
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(
+  .sh-pts > button, .sh-member, .sh-bell, .sh-center-btn,
+  .tb-btn, .tb-tab, .sh-set-btn, .sf-cs-btn
+) {
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+:is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(
+  .sh-pts > button, .sh-member, .sh-bell, .sh-center-btn,
+  .tb-btn, .sh-set-btn, .sf-cs-btn
+):active:not(:disabled) { transform: scale(var(--press-scale)); }
+
+/* =====================================================================
+   11-24 动效与视觉打磨（第二轮，handoff 见 _run_logs/handoff_q_motion.md）
+   - 只动 transform / opacity；阴影、描边高亮都在伪元素上做 opacity 渐变；
+   - 新增伪元素一律 pointer-events:none；需要定位的宿主用 :where() 补 position:relative，
+     优先级为 0，不覆盖原有的 absolute / fixed；
+   - 选择器前加 html：工作台 / 资产 / 任务 / 设置 / 画布是懒加载页面，它们的 css 在本文件之后才插入，
+     同优先级会被盖掉；进场动画一律 fill-mode backwards，播完后不锁住元素自己的 transform / opacity。
+   ===================================================================== */
+
+/* ---------- 1. 弹窗：淡入 + 0.96 → 1 ---------- */
+html :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-modal,
+html .sf-ask,
+html .sh-set {
+  animation: sf-m-modal-in var(--dur) var(--ease-emph) backwards;
+  transform-origin: 50% 50%;
+}
+html :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-mask { animation: sf-m-fade-in var(--dur) var(--ease-out) backwards; }
+
+/* ---------- 2. 下拉菜单 / 模型选择器 / 任务中心面板：淡入 + 轻微位移 ---------- */
+html .sf-menu { animation: sf-m-drop-in var(--dur-fast) var(--ease-out) backwards; transform-origin: 100% 0; }
+html .sf-cs-menu-portal { animation: sf-m-drop-in var(--dur-fast) var(--ease-out) backwards; }
+html .sf-cs-menu-portal.is-up { animation-name: sf-m-drop-up; }
+/* 原来用 sf-m-drop-in（终点 transform:none）会把 translateX(-50%) 的居中冲掉，展开瞬间跳一下 */
+html .sh-center-menu { animation: sf-m-drop-in-cx var(--dur-fast) var(--ease-out) backwards; }
+html .mp-layer { animation-duration: var(--dur-fast); animation-timing-function: var(--ease-out); animation-fill-mode: backwards; }
+html .mp-layer.is-down:not(.is-sub) { animation-name: sf-m-drop-in; }
+html .tb-panel { animation: sf-m-drop-in var(--dur-fast) var(--ease-out) backwards; transform-origin: 100% 0; }
+/* 浮层统一圆角 12px */
+html :is(.sf-menu, .sf-cs-menu-portal, .sh-center-menu, .tb-panel, .mp-layer) { border-radius: 12px; }
+
+/* ---------- 3. 卡片：悬停上浮 2px，阴影在 ::after 上渐显；按下 0.98 ---------- */
+html :is(.sh-card, .pc-card, .al-card, .sh-acard, .sh-sb-card, .sf-project-card, .sf-ep-card, .tk-card) {
+  /* 去掉 box-shadow 过渡：选中 / 聚焦描边瞬时切换，不做阴影逐帧动画 */
+  transition: transform var(--dur) var(--ease-out), border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+html :is(.sh-card, .pc-card, .al-card, .sh-acard, .sh-sb-card, .sf-project-card, .sf-ep-card):hover:not(.skeleton):not(.is-skeleton) {
+  transform: translateY(var(--lift-y));
+}
+html :is(.sh-card, .pc-card, .al-card, .sh-acard, .sh-sb-card, .sf-project-card, .sf-ep-card):active:not(.skeleton):not(.is-skeleton) {
+  transform: translateY(0) scale(var(--press-scale));
+}
+/* 首页卡片 overflow:visible，阴影画在卡片外 */
+html .sh-card::after {
+  content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  box-shadow: var(--shadow-lift); opacity: 0; transition: opacity var(--dur) var(--ease-out);
+}
+html .sh-card:hover::after { opacity: 1; }
+/* 其余卡片 overflow:hidden，外阴影会被裁掉：改成卡片内一层顶部微光，同样只渐变 opacity */
+html :is(.pc-card, .al-card, .sh-sb-card)::after {
+  content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 1;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.06), transparent 42%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  opacity: 0; transition: opacity var(--dur) var(--ease-out);
+}
+html :is(.pc-card, .al-card, .sh-sb-card):hover::after { opacity: 1; }
+:where(.sh-sb-card, .pc-card, .al-card) { position: relative; }
+
+/* ---------- 3b. 按钮：悬停上浮 1px，按下 0.98，状态切换都有过渡 ---------- */
+html :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-btn {
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+html :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-btn:hover:not(:disabled):not(.ghost):not(.link) { transform: translateY(-1px); }
+html :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-btn, .sf-iconbtn):active:not(:disabled) { transform: scale(var(--press-scale)); }
+html :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-tab, .tb-tab, .sh-ctab, .sf-menu-item, .sf-cs-opt, .mp-row) {
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+
+/* ---------- 4. 等待状态 ---------- */
+/* 4a 骨架屏流光：所有骨架块统一底色，亮带在 ::after 上横扫 */
+html :is(.sf-skel, .sf-skel-line, .tk-sk, .al-ph, .al-card.skeleton .al-media, .al-sk-line, .pc-skeleton .pc-cover, .pc-sk-line,
+  .sh-skel .sh-cover, .sh-skel .sh-card-body i, .sh-analyzing-skel span, .mp-trigger .mp-trigger-skel, .mp-skel-row .mp-sk,
+  .sh-alp-card.is-skeleton .sh-alp-thumb, .sh-alp-card.is-skeleton .sh-alp-meta i) {
+  background: var(--skel-base); animation: none; overflow: hidden;
+}
+:where(.sf-skel, .sf-skel-line, .tk-sk, .al-sk-line, .pc-sk-line, .sh-skel .sh-card-body i, .sh-analyzing-skel span,
+  .mp-trigger-skel, .mp-sk, .sh-alp-meta i, .sh-skel .sh-cover, .pc-skeleton .pc-cover, .al-card.skeleton .al-media) { position: relative; }
+html :is(.sf-skel, .sf-skel-line, .tk-sk, .al-ph, .al-card.skeleton .al-media, .al-sk-line, .pc-skeleton .pc-cover, .pc-sk-line,
+  .sh-skel .sh-cover, .sh-skel .sh-card-body i, .sh-analyzing-skel span, .mp-trigger .mp-trigger-skel, .mp-skel-row .mp-sk,
+  .sh-alp-card.is-skeleton .sh-alp-thumb, .sh-alp-card.is-skeleton .sh-alp-meta i)::after {
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, var(--skel-hi) 50%, transparent 100%);
+  transform: translateX(-100%); animation: sf-m-sheen 1.4s var(--ease-in-out) infinite;
+}
+
+/* 4b 进度条：推进用 transform 平滑过渡；生成中加流动条纹；不定进度改成 transform 扫光 */
+html .sf-m-fill.is-striped { overflow: hidden; }
+:where(.sf-m-fill.is-striped) { position: relative; }
+html .sf-m-fill.is-striped::after {
+  content: ''; position: absolute; top: 0; bottom: 0; left: -16px; right: 0; pointer-events: none;
+  background-image: linear-gradient(-45deg, rgba(255, 255, 255, 0.2) 25%, transparent 25%, transparent 50%,
+    rgba(255, 255, 255, 0.2) 50%, rgba(255, 255, 255, 0.2) 75%, transparent 75%);
+  background-size: 16px 16px;
+  animation: sf-m-stripes 0.8s linear infinite;
+}
+html .tb-bar.indeterminate i { animation: sf-m-slide-x 1.3s var(--ease-in-out) infinite; }
+html .sf-genp-bar.is-indeterminate > i { animation: sf-m-slide-x 1.4s var(--ease-in-out) infinite; }
+html .sf-live-tasks-meter.active i { animation: sf-m-soft-pulse 1.8s var(--ease-in-out) infinite; }
+
+/* 4c 生成中的片段卡 / 素材卡：呼吸光边框（::before，盖在画面上但不挡点击） */
+html .sf-clip:has(> .sf-clip-feedback.run)::before,
+html .sh-acard[data-state='running']::before {
+  content: ''; position: absolute; inset: 0; z-index: 4; border-radius: inherit; pointer-events: none;
+  box-shadow: inset 0 0 0 1.5px var(--ring-run), inset 0 0 14px rgba(139, 107, 255, 0.28);
+  animation: sf-m-breathe 1.8s var(--ease-in-out) infinite;
+}
+html .sh-acard[data-state='queued']::before {
+  content: ''; position: absolute; inset: 0; z-index: 4; border-radius: inherit; pointer-events: none;
+  box-shadow: inset 0 0 0 1px rgba(155, 128, 255, 0.45);
+}
+
+/* 4d 完成：只在「刚变成完成」的那一刻播（不再按 succeeded / ready 这类状态类直接播，打开页面时已完成的卡片不闪）。
+   约定类名 .sf-just-done：组件里 useJustBecame(status, 'ready' | 'succeeded' | 'done') 为 true 时加上，约 700ms 后自动去掉。
+   效果：::before 闪一次绿色内描边 + ::after 中间弹出 ✓ 后淡出，都在 700ms 内播完，只动 opacity / transform。
+   .sf-task / .sf-genp 只弹一下状态圆点，不铺描边和对勾。
+   .sf-clip.just-done / .sh-acard.just-done 是工作台旧类名（justDoneIds，约 1.8s），保留兼容，节奏照旧 1.6s。 */
+html .sf-clip.just-done,
+html .sh-acard.just-done { animation: none; }
+:where(.sf-just-done) { position: relative; }
+html .sf-just-done:not(:is(.sf-task, .sf-genp))::before,
+html .sf-clip.just-done::before,
+html .sh-acard.just-done::before {
+  content: ''; position: absolute; inset: 0; z-index: 4; border-radius: inherit; pointer-events: none;
+  box-shadow: inset 0 0 0 2px var(--ring-ok), inset 0 0 18px rgba(52, 211, 153, 0.3);
+  opacity: 0; animation: sf-m-flash-once 1.6s var(--ease-out) 1;
+}
+html .sf-just-done:not(:is(.sf-task, .sf-genp, .playing))::after,
+html .sf-clip.just-done:not(.playing)::after,
+html .sh-acard.just-done::after {
+  content: '\2713'; position: absolute; z-index: 5; top: 50%; left: 50%; width: 24px; height: 24px; margin: -12px 0 0 -12px;
+  display: grid; place-items: center; border-radius: 50%; pointer-events: none;
+  background: rgba(16, 185, 129, 0.92); color: #fff; font-size: 13px; font-weight: 700; line-height: 1;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  opacity: 0; animation: sf-m-check-flash 1.6s var(--ease-out) 1;
+}
+/* 新类名比旧类名短：700ms 内播完（hook 到点就摘类名，动画不能比它长） */
+html .sf-just-done:not(:is(.sf-task, .sf-genp))::before,
+html .sf-just-done:not(:is(.sf-task, .sf-genp, .playing))::after { animation-duration: 700ms; }
+html .sf-genp.sf-just-done .sf-genp-dot,
+html .sf-task.sf-just-done .sf-dot { animation: sf-m-check-pop var(--dur-slow) var(--ease-pop) 1; }
+
+/* 4e 失败：只在「刚变成失败」的那一刻轻微左右抖一次（.sf-just-failed，由 useJustBecame(status, 'failed' | 'error') 加上）。
+   不再按 .sf-clip-feedback.err / [data-state=failed] / .is-error / .status-failed 直接播：打开页面时已失败的卡片不会集体抖。
+   失败的静态样式（红字、红边等）仍由各自的状态类负责，这里不动。 */
+html body .sf-just-failed { animation: sf-m-shake 360ms var(--ease-in-out) 1; }
+
+/* 4f 其它「状态时」的逐帧阴影动画改成伪元素 opacity / transform */
+/* 画布节点：生成中的 box-shadow 呼吸（app.css 里金 / 蓝 / 灰三套）停掉，
+   画布页的呼吸外环由 canvas-polish.css 的 > .sf-node-preview::before opacity 呼吸负责 */
+html body .sf-node-card.active-run { animation: none; }
+/* 首页「定位到这部剧」闪两下（.sh-card.flash，原 sh-card-flash 是 box-shadow + border-color 逐帧） */
+html .sh-card.flash { animation: none; }
+html .sh-card.flash::before {
+  content: ''; position: absolute; inset: 0; z-index: 3; border-radius: inherit; pointer-events: none;
+  box-shadow: 0 0 0 3px rgba(139, 107, 255, 0.85), 0 0 28px rgba(139, 107, 255, 0.45);
+  opacity: 0; animation: sf-m-blink-2 2.4s var(--ease-in-out) 1;
+}
+/* 画布项目列表「刚打开过的项目」高亮（.pc-card.is-recent，卡片 overflow:hidden，用内描边） */
+html .pc-card.is-recent { animation: none; }
+html .pc-card.is-recent::before {
+  content: ''; position: absolute; inset: 0; z-index: 2; border-radius: inherit; pointer-events: none;
+  box-shadow: inset 0 0 0 2px #8b6bff, inset 0 0 0 5px rgba(139, 107, 255, 0.28);
+  opacity: 0; animation: sf-m-hold-fade 2.4s var(--ease-out) 1;
+}
+@keyframes sf-m-blink-2 { 0%, 50%, 100% { opacity: 0; } 20%, 70% { opacity: 1; } }
+@keyframes sf-m-hold-fade { 0%, 35% { opacity: 1; } 100% { opacity: 0; } }
+
+/* ---------- 5. 列表与切换 ---------- */
+/* 5a 列表项交错淡入（只在挂载时播一次；筛选 / 排序时已有项不重播） */
+html :is(.sh-grid, .sh-lib-grid, .pc-grid, .al-grid, .sh-asset-grid, .sh-sb-grid, .tk-list, .tb-list) > * {
+  animation: sf-m-rise-in var(--dur) var(--ease-out) backwards;
+}
+html :is(.sh-grid, .sh-lib-grid, .pc-grid, .al-grid, .sh-asset-grid, .sh-sb-grid, .tk-list, .tb-list) > :nth-child(2) { animation-delay: calc(var(--stagger) * 1); }
+html :is(.sh-grid, .sh-lib-grid, .pc-grid, .al-grid, .sh-asset-grid, .sh-sb-grid, .tk-list, .tb-list) > :nth-child(3) { animation-delay: calc(var(--stagger) * 2); }
+html :is(.sh-grid, .sh-lib-grid, .pc-grid, .al-grid, .sh-asset-grid, .sh-sb-grid, .tk-list, .tb-list) > :nth-child(4) { animation-delay: calc(var(--stagger) * 3); }
+html :is(.sh-grid, .sh-lib-grid, .pc-grid, .al-grid, .sh-asset-grid, .sh-sb-grid, .tk-list, .tb-list) > :nth-child(5) { animation-delay: calc(var(--stagger) * 4); }
+html :is(.sh-grid, .sh-lib-grid, .pc-grid, .al-grid, .sh-asset-grid, .sh-sb-grid, .tk-list, .tb-list) > :nth-child(6) { animation-delay: calc(var(--stagger) * 5); }
+html :is(.sh-grid, .sh-lib-grid, .pc-grid, .al-grid, .sh-asset-grid, .sh-sb-grid, .tk-list, .tb-list) > :nth-child(7) { animation-delay: calc(var(--stagger) * 6); }
+html :is(.sh-grid, .sh-lib-grid, .pc-grid, .al-grid, .sh-asset-grid, .sh-sb-grid, .tk-list, .tb-list) > :nth-child(8) { animation-delay: calc(var(--stagger) * 7); }
+html :is(.sh-grid, .sh-lib-grid, .pc-grid, .al-grid, .sh-asset-grid, .sh-sb-grid, .tk-list, .tb-list) > :nth-child(n + 9) { animation-delay: calc(var(--stagger) * 8); }
+/* 交错淡入列表里的卡片：状态动画要把 sf-m-rise-in 一起带上（同名动画不会重播），
+   否则状态类名一摘掉，animation 回到 sf-m-rise-in，卡片会从透明重新淡入一次 */
+html :is(.sh-grid, .sh-lib-grid, .pc-grid, .al-grid, .sh-asset-grid, .sh-sb-grid, .tk-list, .tb-list) > :is(.just-done, .flash, .is-recent) {
+  animation: sf-m-rise-in var(--dur) var(--ease-out) backwards;
+}
+html :is(.sh-grid, .sh-lib-grid, .pc-grid, .al-grid, .sh-asset-grid, .sh-sb-grid, .tk-list, .tb-list) > .sf-just-failed {
+  animation: sf-m-rise-in var(--dur) var(--ease-out) backwards, sf-m-shake 360ms var(--ease-in-out) 1;
+}
+/* 5b 页签 / 步骤切换：内容区淡入（只动 opacity，不影响内部定位） */
+html .sf-page.sf-comic > *,
+html .sh-script-scroll > *,
+html .sf-empty,
+html .sf-empty-card,
+html [role='tabpanel'] { animation: sf-m-fade-in var(--dur) var(--ease-out) backwards; }
+/* 5c 任务中心：有新任务 / 任务完成时铃铛轻摆（TaskBell 里 ring 计数 +1 会重挂按钮，播一次 tb-ring） */
+html .tb-bell[data-ring='1'] svg { animation: tb-ring 720ms var(--ease-in-out) 1; transform-origin: 50% 2px; }
+/* 有失败角标时的「还在跑」提示：原来是 box-shadow 扩散，改成 ::after 外圈 scale + opacity */
+html .tb-bell.is-busy:has(.tb-badge.err) { animation: none; }
+:where(.tb-bell) { position: relative; }
+html .tb-bell.is-busy:has(.tb-badge.err)::after {
+  content: ''; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none;
+  box-shadow: 0 0 0 2px rgba(139, 107, 255, 0.55);
+  animation: sf-m-ring-pulse 2.4s var(--ease-out) infinite;
+}
+
+/* ---------- 6. Toast：右上角滑入；倒计时由 store 管（悬停暂停），到时加 .is-leaving 再滑出 ---------- */
+html :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast {
+  animation: sf-m-toast-in var(--dur) var(--ease-emph) backwards;
+  pointer-events: auto;
+}
+html :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast.is-leaving {
+  animation: sf-m-toast-out var(--dur) var(--ease-in) forwards; pointer-events: none;
+}
+/* 不在主框架里的页面（容器同样是 pointer-events:none）：提示条本身也要能悬停、点 × */
+html .sf-toasts > .sf-toast:not(.is-leaving) { pointer-events: auto; display: flex; gap: 9px; }
+html .sf-toast .sf-toast-tx { flex: 1 1 auto; min-width: 0; }
+html .sf-toast :is(.sf-toast-act, .sf-toast-x) {
+  position: relative; flex: none; border: 0; cursor: pointer; font-family: inherit; line-height: 1;
+  transition: background-color var(--dur-fast, .12s) ease, color var(--dur-fast, .12s) ease;
+}
+html .sf-toast .sf-toast-act {
+  height: 24px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: 600;
+  background: rgba(139, 107, 255, 0.18); color: #c3b2ff;
+}
+html .sf-toast .sf-toast-act:hover { background: rgba(139, 107, 255, 0.3); color: #e2d9ff; }
+html .sf-toast .sf-toast-act:active { background: rgba(139, 107, 255, 0.38); }
+html .sf-toast .sf-toast-x {
+  width: 22px; height: 22px; margin: 0 -6px 0 0; border-radius: 6px; font-size: 16px;
+  background: transparent; color: #8a8a96; display: grid; place-items: center;
+}
+html .sf-toast .sf-toast-x:hover { background: rgba(255, 255, 255, 0.08); color: #ececf1; }
+html .sf-toast .sf-toast-x:active { background: rgba(255, 255, 255, 0.14); }
+
+/* ---------- 7. 视觉细节 ---------- */
+/* 7a 对比度：.sh-kbd-hint 原 #9a9aa6 / #7d7d88，在浅一档的面板上只有约 4.35:1；#b4b4be 在 #303038 上也有 6.3:1 */
+html body .sh-kbd-hint { color: #b4b4be; }
+/* 7b 统一焦点环：只给没写过焦点样式的可交互元素兜底（:where 优先级为 0，各组件自己的样式优先） */
+:where(body:has(.sf-app.sh-shell), body:has(.sh-auth), html.sf-canvas-route body)
+  :where(a[href], button, summary, [role='button'], [role='tab'], [role='menuitem'], [role='option'], [role='switch'],
+    [tabindex]:not([tabindex='-1']), input[type='checkbox'], input[type='radio']):focus-visible {
+  outline: 2px solid var(--focus-color, #b9a6ff); outline-offset: 2px;
+}
+/* 7c 滚动条：全站深色（登录页、画布页之前还是浅色主题的米灰色） */
+html body ::-webkit-scrollbar-track,
+html body ::-webkit-scrollbar-corner { background: transparent; }
+html body ::-webkit-scrollbar-thumb { background-color: #34343d; border: 2px solid transparent; background-clip: padding-box; border-radius: 999px; }
+html body ::-webkit-scrollbar-thumb:hover { background-color: #4a4a55; border-width: 1px; }
+html body ::-webkit-scrollbar-thumb:active { background-color: #5a5a66; border-width: 1px; }
+
+/* ---------- 减少动态效果（第二轮补充） ---------- */
+@media (prefers-reduced-motion: reduce) {
+  /* 提示条不播滑入滑出（到时直接移除） */
+  html :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) .sf-toast { animation: none !important; }
+  /* 悬停上浮 / 按下缩放 / 抖动都去掉，只保留颜色变化 */
+  html :is(.sh-card, .pc-card, .al-card, .sh-acard, .sh-sb-card, .sf-project-card, .sf-ep-card):is(:hover, :active),
+  html :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-btn, .sf-iconbtn):is(:hover, :active) { transform: none !important; }
+  /* 呼吸边框改成常亮，骨架流光、条纹去掉 */
+  html .sf-clip:has(> .sf-clip-feedback.run)::before,
+  html .sh-acard[data-state='running']::before { animation: none !important; opacity: 1; }
+  /* 刚完成：描边直接常亮（类名约 700ms 后摘掉），不弹对勾；刚失败：不抖 */
+  html .sf-just-done:not(:is(.sf-task, .sf-genp))::before { animation: none !important; opacity: 1; }
+  html .sf-just-done::after, html body .sf-just-failed { animation: none !important; }
+  html .sh-card.flash::before, html .pc-card.is-recent::before { animation: none !important; opacity: 0; }
+  html .sf-m-fill.is-striped::after,
+  html :is(.sf-skel, .sf-skel-line, .tk-sk, .al-ph, .al-sk-line, .pc-sk-line, .mp-sk, .mp-trigger-skel)::after { display: none; }
+}
+
+/* ---------- 减少动态效果：全部降为瞬变 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+}

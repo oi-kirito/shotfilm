@@ -1,0 +1,84 @@
+<view class="page">
+  <view class="header">
+    <view class="brand">
+      <text class="brand-name">ShotFilm</text>
+      <text class="brand-sub">AI 漫剧工作台</text>
+    </view>
+    <view class="account" bindtap="handleLogout">
+      <text class="account-email">{{userEmail}}</text>
+      <text class="account-action">退出</text>
+    </view>
+  </view>
+
+  <!-- 未完成任务：每 8 秒轮询一次 /tasks/active -->
+  <view class="task-banner" wx:for="{{tasks}}" wx:key="id">
+    <view class="task-head">
+      <text class="task-name">{{item.title}}</text>
+      <text class="task-percent">{{item.percentText}}</text>
+    </view>
+    <text class="task-stage" wx:if="{{item.stage}}">{{item.stage}}</text>
+    <view class="task-track">
+      <view class="task-fill" style="{{item.progressStyle}}"></view>
+    </view>
+  </view>
+
+  <view wx:if="{{viewState === 'loading'}}">
+    <view class="skeleton" wx:for="{{[1, 2, 3]}}" wx:key="*this">
+      <view class="skeleton-line"></view>
+      <view class="skeleton-line"></view>
+      <view class="skeleton-line short"></view>
+    </view>
+  </view>
+
+  <view class="state" wx:elif="{{viewState === 'empty'}}">
+    <text class="state-title">这个账号下还没有项目</text>
+    <text class="state-desc">项目跟着创建者走。用创建它的那个账号登录，或者直接新建一部。</text>
+    <view class="state-action" bindtap="handleCreate">新建漫剧</view>
+  </view>
+
+  <view class="state" wx:elif="{{viewState === 'error'}}">
+    <text class="state-title">加载失败</text>
+    <text class="state-desc">{{errorMessage}}</text>
+    <view class="state-action" bindtap="handleRetry">重新加载</view>
+  </view>
+
+  <view wx:else>
+    <view
+      class="card"
+      wx:for="{{projects}}"
+      wx:key="id"
+      data-id="{{item.id}}"
+      bindtap="handleOpen"
+    >
+      <image class="card-cover" wx:if="{{item.cover}}" src="{{item.cover}}" mode="aspectFill"></image>
+      <view class="card-cover card-cover-fallback" wx:else>
+        <text class="card-initial">{{item.initial}}</text>
+      </view>
+
+      <view class="card-body">
+        <view class="card-top">
+          <text class="card-title">{{item.title}}</text>
+          <text class="card-stage">{{item.stageText}}</text>
+        </view>
+        <text class="card-desc" wx:if="{{item.description}}">{{item.description}}</text>
+
+        <view class="card-progress">
+          <view class="card-track">
+            <view class="card-fill" style="{{item.progressStyle}}"></view>
+          </view>
+          <text class="card-percent">{{item.progressText}}</text>
+        </view>
+
+        <view class="card-foot">
+          <text class="card-meta">{{item.meta}}</text>
+          <text class="card-time">{{item.updatedText}}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+
+  <!-- 右下角新建：列表底部不再塞按钮，滚多长都能点到 -->
+  <view class="fab" bindtap="handleCreate">
+    <text class="fab-plus">＋</text>
+  </view>
+</view>

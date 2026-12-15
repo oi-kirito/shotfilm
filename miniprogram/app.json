@@ -1,0 +1,21 @@
+{
+  "pages": [
+    "pages/index/index",
+    "pages/login/login",
+    "pages/detail/detail",
+    "pages/episode/episode",
+    "pages/create/create",
+    "pages/script/script",
+    "pages/assets/assets"
+  ],
+  "window": {
+    "navigationBarTitleText": "ShotFilm",
+    "navigationBarBackgroundColor": "#0b0d12",
+    "navigationBarTextStyle": "white",
+    "backgroundColor": "#0b0d12",
+    "backgroundTextStyle": "dark"
+  },
+  "style": "v2",
+  "sitemapLocation": "sitemap.json",
+  "lazyCodeLoading": "requiredComponents"
+}

@@ -1,0 +1,103 @@
+.page {
+  min-height: 100vh;
+  padding: 140rpx 56rpx 80rpx;
+}
+
+.head {
+  margin-bottom: 80rpx;
+}
+
+.logo {
+  display: block;
+  font-size: 60rpx;
+  font-weight: 700;
+  letter-spacing: 2rpx;
+  color: #f2f5fb;
+}
+
+.tagline {
+  display: block;
+  margin-top: 16rpx;
+  font-size: 26rpx;
+  color: #6b7488;
+}
+
+.field {
+  margin-bottom: 32rpx;
+}
+
+.label {
+  display: block;
+  margin-bottom: 14rpx;
+  font-size: 24rpx;
+  color: #8b95a8;
+}
+
+.input {
+  height: 96rpx;
+  padding: 0 28rpx;
+  border: 1rpx solid #232a3a;
+  border-radius: 18rpx;
+  background: #11151f;
+  font-size: 30rpx;
+  color: #e8ebf2;
+}
+
+.placeholder {
+  color: #4a5262;
+}
+
+.error {
+  margin-bottom: 24rpx;
+  padding: 20rpx 24rpx;
+  border: 1rpx solid #4a2230;
+  border-radius: 14rpx;
+  background: #1e1219;
+  font-size: 25rpx;
+  color: #ff8b9a;
+}
+
+/* 微信原生 button 自带左右 padding、margin:auto 和 ::after 边框，
+   不重置的话宽度会比输入框窄一截、看起来"歪"。这里全部压掉。 */
+.submit {
+  width: 100%;
+  margin: 16rpx 0 0;
+  padding: 0;
+  height: 96rpx;
+  line-height: 96rpx;
+  border: none;
+  border-radius: 18rpx;
+  background: #3a6fd8;
+  font-size: 31rpx;
+  font-weight: 500;
+  color: #ffffff;
+  text-align: center;
+}
+
+.submit::after {
+  border: none;
+}
+
+.submit.is-loading {
+  background: #2a3550;
+  color: #8b95a8;
+}
+
+.switch {
+  margin-top: 32rpx;
+  text-align: center;
+  font-size: 25rpx;
+  color: #6b7488;
+}
+
+.switch-link {
+  color: #4c8dff;
+}
+
+.foot {
+  display: block;
+  margin-top: 56rpx;
+  font-size: 23rpx;
+  line-height: 1.7;
+  color: #4e5666;
+}

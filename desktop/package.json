@@ -1,0 +1,84 @@
+{
+  "name": "shotfilm-desktop",
+  "version": "0.7.4",
+  "private": true,
+  "description": "ShotFilm desktop canvas",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "build:backend": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-backend.ps1",
+    "package": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-all.ps1",
+    "test:update": "node --test test/update.test.cjs",
+    "test:agent": "node --test test/agent.test.cjs"
+  },
+  "devDependencies": {
+    "electron": "^37.2.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.shotfilm.desktop",
+    "productName": "ShotFilm",
+    "directories": {
+      "output": "release"
+    },
+    "electronDist": "node_modules/electron/dist",
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "agent.cjs",
+      "updater.cjs",
+      "downloads.cjs",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../frontend/dist",
+        "to": "app"
+      },
+      {
+        "from": "../backend/dist/ShotFilmBackend",
+        "to": "backend"
+      },
+      {
+        "from": "../backend/static/sounds",
+        "to": "default-static/sounds"
+      },
+      {
+        "from": "resources/bin",
+        "to": "bin"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "ShotFilm-Setup.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "include": "build/installer.nsh",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
+      "artifactName": "ShotFilm-Setup.${ext}"
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  }
+}

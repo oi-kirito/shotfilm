@@ -1,0 +1,217 @@
+/* 顶栏「任务中心」：铃铛角标 + 下拉面板 + 完成提示（深色外壳） */
+/* 顶栏平时 z-index 只有 40（让设置弹窗能盖住它）；但剧本工作台右侧的 AI 助手是 fixed z=900，
+   会把顶栏的下拉（工作室菜单 / 任务面板 / 完成提示）压在下面。只在下拉打开时临时抬高顶栏。 */
+.sh-header:has(.sh-center-menu),
+.sh-header:has(.tb-panel),
+.sh-header:has(.tb-notices) { z-index: 960; }
+
+.tb { position: relative; display: inline-flex; }
+.tb-bell.on { background: #1c1c22; border-color: #3a3a44; }
+.tb-bell[data-ring='1'] svg { animation: tb-ring 0.9s ease-in-out 1; transform-origin: 50% 2px; }
+@keyframes tb-ring {
+  0%, 100% { transform: rotate(0); }
+  15% { transform: rotate(16deg); }
+  30% { transform: rotate(-13deg); }
+  45% { transform: rotate(9deg); }
+  60% { transform: rotate(-6deg); }
+  75% { transform: rotate(3deg); }
+}
+
+.tb-badge.err {
+  position: absolute; top: -6px; right: -7px; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 9px;
+  background: #e03131; color: #fff; font-size: 10.5px; font-weight: 700; line-height: 17px; text-align: center;
+  box-shadow: 0 0 0 2px #050506; font-variant-numeric: tabular-nums;
+}
+.tb-badge.busy {
+  position: absolute; top: 3px; right: 3px; width: 9px; height: 9px; border-radius: 50%;
+  border: 2px solid rgba(139, 107, 255, 0.35); border-top-color: #b9a6ff; box-shadow: 0 0 0 2px #111115;
+  animation: tb-rot 0.9s linear infinite;
+}
+@keyframes tb-rot { to { transform: rotate(360deg); } }
+
+/* ---------- 面板 ---------- */
+.tb-panel {
+  position: fixed; z-index: 1200; display: flex; flex-direction: column; overflow: hidden;
+  background: #16161b; border: 1px solid #2e2e36; border-radius: 12px; box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  color: #ececf1; font-size: 13px; animation: tb-in 0.14s ease-out;
+}
+@keyframes tb-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+.tb-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 12px 8px 16px; }
+.tb-head b { font-size: 15px; font-weight: 700; color: #fff; }
+
+.tb-tabs { display: flex; gap: 4px; margin: 0 12px 8px; padding: 3px; border-radius: 9px; background: #0f0f13; border: 1px solid #24242b; }
+.tb-tab {
+  flex: 1; height: 28px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 7px;
+  background: transparent; color: #a8a8b3; font-size: 12.5px; cursor: pointer;
+}
+.tb-tab:hover { color: #fff; background: rgba(255, 255, 255, 0.05); }
+.tb-tab.on { background: #26262e; color: #fff; font-weight: 600; }
+.tb-count {
+  min-width: 18px; height: 17px; padding: 0 5px; border-radius: 9px; background: rgba(255, 255, 255, 0.08);
+  font-size: 11px; line-height: 17px; color: #c9c9d2; font-variant-numeric: tabular-nums;
+}
+.tb-tab.has-err .tb-count { background: rgba(255, 77, 79, 0.18); color: #ff8a8c; }
+.tb-tab.on .tb-count { background: rgba(255, 255, 255, 0.14); color: #fff; }
+.tb-tab.on.has-err .tb-count { background: #ff4d4f; color: #fff; }
+
+.tb-tools, .tb-banner {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 12px 8px; font-size: 12px; color: #c9c9d2;
+}
+.tb-tools > span, .tb-banner > span { flex: 1; min-width: 0; }
+.tb-tools { justify-content: flex-end; }
+.tb-banner { padding: 7px 10px; border-radius: 8px; background: rgba(245, 176, 65, 0.1); border: 1px solid rgba(245, 176, 65, 0.3); color: #f5d79a; }
+
+.tb-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid #222229; }
+.tb-scroll::-webkit-scrollbar { width: 8px; }
+.tb-scroll::-webkit-scrollbar-thumb { background: #2e2e36; border-radius: 4px; border: 2px solid #16161b; }
+.tb-list { list-style: none; margin: 0; padding: 4px 0; }
+
+.tb-row { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px 10px 14px; border-bottom: 1px solid #1f1f25; }
+.tb-row:last-child { border-bottom: 0; }
+.tb-row:hover { background: rgba(255, 255, 255, 0.025); }
+.tb-ic {
+  width: 28px; height: 28px; flex: none; margin-top: 1px; border-radius: 8px; display: grid; place-items: center;
+  font-size: 13px; border: 1px solid;
+}
+.tb-ic.blue { color: #8fb4ff; border-color: rgba(96, 140, 255, 0.5); background: rgba(96, 140, 255, 0.14); }
+.tb-ic.violet { color: #c3b2ff; border-color: rgba(139, 107, 255, 0.5); background: rgba(139, 107, 255, 0.14); }
+.tb-ic.teal { color: #6fe0cf; border-color: rgba(63, 179, 160, 0.5); background: rgba(63, 179, 160, 0.13); }
+.tb-ic.amber { color: #f5c26b; border-color: rgba(245, 176, 65, 0.45); background: rgba(245, 176, 65, 0.11); }
+.tb-ic.gray { color: #d0d0d8; border-color: #3a3a44; background: #1c1c22; }
+.tb-row.s-failed .tb-ic { box-shadow: inset 0 0 0 1px rgba(255, 77, 79, 0.0); }
+
+.tb-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.tb-name { font-size: 13px; font-weight: 600; line-height: 1.4; color: #f2f2f5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-all; }
+.tb-meta { font-size: 11.5px; color: #9a9aa5; font-variant-numeric: tabular-nums; }
+.tb-row.s-failed .tb-meta { color: #ff8a8c; }
+.tb-prog { display: flex; align-items: center; gap: 8px; margin-top: 3px; }
+.tb-bar { position: relative; flex: 1; height: 4px; border-radius: 2px; background: #26262e; overflow: hidden; }
+.tb-bar i { position: absolute; inset: 0 auto 0 0; border-radius: 2px; background: linear-gradient(90deg, #8b6bff, #b9a6ff); transition: width 0.4s ease; }
+.tb-bar.indeterminate i { animation: tb-slide 1.3s ease-in-out infinite; }
+/* 已被 motion.css 的 sf-m-slide-x（transform）覆盖，保留旧名以防别处引用 */
+@keyframes tb-slide { from { left: -34%; } to { left: 100%; } }
+.tb-pct { flex: none; min-width: 34px; text-align: right; font-size: 11.5px; color: #c9b8ff; font-variant-numeric: tabular-nums; }
+.tb-stage { font-size: 11.5px; color: #8a8a95; white-space: normal; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; word-break: break-all; } /* 阶段说明最多两行，不再只差几个字就被省略 */
+.tb-err {
+  font-size: 12px; line-height: 1.45; color: #ffb4b5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; word-break: break-all; cursor: help;
+}
+.tb-rowerr { font-size: 11.5px; color: #ff8a8c; }
+.tb-confirm {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; padding: 8px; border-radius: 8px;
+  background: rgba(255, 77, 79, 0.08); border: 1px solid rgba(255, 77, 79, 0.3);
+}
+.tb-confirm > span { flex: 1 1 100%; font-size: 12px; color: #ffd0d1; }
+
+.tb-acts { flex: none; display: flex; align-items: center; gap: 6px; margin-top: 1px; }
+
+/* ---------- 按钮 ---------- */
+.tb-btn {
+  height: 26px; padding: 0 10px; border-radius: 7px; border: 1px solid #3a3a44; background: #1f1f26; color: #ececf1;
+  font-size: 12px; white-space: nowrap; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+}
+.tb-btn:hover:not(:disabled) { background: #2a2a33; border-color: #4a4a55; color: #fff; }
+.tb-btn:focus-visible, .tb-tab:focus-visible, .tb-link:focus-visible, .tb-notice-main:focus-visible, .tb-notice-x:focus-visible {
+  outline: 2px solid #8b6bff; outline-offset: 1px;
+}
+.tb-btn:disabled { cursor: not-allowed; opacity: 0.55; }
+.tb-btn.primary { background: #7c5cff; border-color: #8b6bff; color: #fff; font-weight: 600; }
+.tb-btn.primary:hover:not(:disabled) { background: #8d70ff; border-color: #a088ff; }
+.tb-btn.danger { background: #d9363e; border-color: #ff4d4f; color: #fff; font-weight: 600; }
+.tb-btn.danger:hover:not(:disabled) { background: #e8474f; }
+.tb-btn.icon { width: 26px; padding: 0; font-size: 15px; line-height: 1; }
+.tb-btn.ghost { border-color: transparent; background: transparent; color: #b4b4bf; }
+.tb-btn.ghost:hover:not(:disabled) { background: #22222a; color: #fff; }
+.tb-btn.spinning { animation: tb-rot 0.8s linear infinite; opacity: 1; }
+
+.tb-spin { display: inline-block; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: tb-rot 0.8s linear infinite; }
+.tb-spin.lg { width: 18px; height: 18px; color: #b9a6ff; }
+
+/* ---------- 空状态 ---------- */
+.tb-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 34px 20px 30px; text-align: center; color: #9a9aa5; font-size: 12.5px; }
+.tb-empty b { color: #ececf1; font-size: 13.5px; font-weight: 600; }
+.tb-empty .tb-btn { margin-top: 8px; }
+.tb-empty-ic { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; color: #c3b2ff; background: rgba(139, 107, 255, 0.12); border: 1px solid rgba(139, 107, 255, 0.35); margin-bottom: 4px; }
+.tb-empty-ic svg { width: 20px; height: 20px; }
+
+/* ---------- 底部 ---------- */
+.tb-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px 10px 16px; border-top: 1px solid #222229; background: #131318; }
+.tb-foot-note { font-size: 11px; color: #8e8e99; /* 原 #6f6f7a 对比度 3.7 */ white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tb-link { flex: none; border: 0; background: transparent; color: #c3b2ff; font-size: 12.5px; cursor: pointer; padding: 4px 2px; border-radius: 5px; }
+.tb-link:hover { color: #fff; text-decoration: underline; }
+
+/* ---------- 任务结束提示（铃铛下方） ---------- */
+.tb-notices { position: absolute; top: calc(100% + 8px); right: 0; z-index: 1150; display: flex; flex-direction: column; gap: 6px; width: max-content; max-width: min(340px, calc(100vw - 24px)); }
+.tb-notice {
+  display: flex; align-items: center; background: #1b1b21; border: 1px solid #33333c; border-radius: 10px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5); animation: tb-in 0.18s ease-out; overflow: hidden;
+}
+.tb-notice.ok { border-left: 3px solid #34d399; }
+.tb-notice.err { border-left: 3px solid #ff4d4f; }
+.tb-notice-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 9px 4px 9px 11px; border: 0; background: transparent; color: #ececf1; font-size: 12.5px; cursor: pointer; text-align: left; }
+.tb-notice-main:hover .tb-notice-go { text-decoration: underline; color: #fff; }
+.tb-notice-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.tb-notice.ok .tb-notice-dot { background: #34d399; }
+.tb-notice.err .tb-notice-dot { background: #ff4d4f; }
+.tb-notice-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tb-notice-go { flex: none; color: #c3b2ff; font-weight: 600; }
+.tb-notice-go::before { content: '·'; margin-right: 6px; color: #6f6f7a; font-weight: 400; }
+.tb-notice-x { flex: none; width: 28px; align-self: stretch; border: 0; background: transparent; color: #8a8a95; font-size: 15px; cursor: pointer; }
+.tb-notice-x:hover { color: #fff; background: rgba(255, 255, 255, 0.05); }
+
+@media (prefers-reduced-motion: reduce) {
+  .tb-bell[data-ring='1'] svg, .tb-badge.busy, .tb-bar.indeterminate i, .tb-panel, .tb-notice { animation: none; }
+}
+
+/* ---------- 实时状态动效（变量与 keyframes 见 styles/motion.css） ---------- */
+/* 有失败角标时旋转小圈让位给红色数字，此时用外圈慢呼吸表示「还有任务在跑」 */
+.tb-bell.is-busy:has(.tb-badge.err) { animation: sf-m-ring-pulse 2.4s var(--ease-out) infinite; }
+/* 失败数变化时角标轻弹一下 */
+.tb-badge.err { animation: sf-m-badge-bump var(--dur-slow) var(--ease-out) 1; }
+/* 进度条：推进走 transform（lib/taskProgress.progressGlideStyle），这里只给不走 lib 的情况兜底 */
+.tb-bar i { transition: transform var(--dur-slow) var(--ease-out); }
+/* 刚完成：图标勾选弹出 + 底色闪一下；刚失败：整行抖一下 + 红色描边一次 */
+.tb-row.fresh.s-succeeded .tb-ic { animation: sf-m-check-pop var(--dur-slow) var(--ease-pop) 1; }
+/* 底色闪一下：色块画在 ::before 上只渐隐 opacity（原来逐帧改 background） */
+.tb-row.fresh { position: relative; }
+.tb-row.fresh::before {
+  content: ''; position: absolute; inset: 0; pointer-events: none; opacity: 0;
+  background: rgba(52, 211, 153, 0.12); animation: tb-fresh-fade 1.4s var(--ease-out) 1;
+}
+.tb-row.fresh.s-failed::before { background: rgba(255, 77, 79, 0.12); }
+.tb-row.fresh:not(.s-succeeded):not(.s-failed)::before { content: none; }
+.tb-row.fresh.s-failed { animation: sf-m-shake 360ms var(--ease-in-out) 1; }
+@keyframes tb-fresh-fade { from { opacity: 1; } to { opacity: 0; } }
+/* 结束提示条：失败的那条进场后抖一下 */
+.tb-notice.err { animation: tb-in 0.18s ease-out, sf-m-shake 360ms var(--ease-in-out) 180ms 1; }
+/* 首次加载骨架 */
+.tb-skel .tb-ic { border: 0; }
+.tb-skel .tb-body { padding-top: 4px; }
+
+/* 「全部重试」旁的说明：有几个失败是配置问题 */
+.tb-tools-note { margin-right: auto; font-size: 11.5px; color: #b4b4c0; }
+
+/* 11-24b：工作台顶栏下面还有一排导航（导出 / 一键成片），任务完成提示挪到导航下面，不再挡住按钮 */
+body:has(.sh-ws-nav) .tb-notices { top: calc(100% + 62px); }
+
+/* 11-25 q1125：按钮按下态、点击区；面板拿到焦点时不画整框描边 */
+.tb-btn, .tb-notice-x, .tb-tab { position: relative; transition: background-color .12s ease, border-color .12s ease, color .12s ease; }
+.tb-btn:active:not(:disabled) { background: #33333d; border-color: #55555f; }
+.tb-btn.primary:active:not(:disabled) { background: #6a4ce6; }
+.tb-btn.danger:active:not(:disabled) { filter: brightness(0.92); }
+.tb-tab:active { background: rgba(255, 255, 255, 0.08); }
+.tb-panel:focus { outline: none; }
+
+/* ===== q1126u（打磨16）===== */
+/* 状态字颜色按全站规则：排队中橙、进行中紫、失败红（上面已有）、已完成 / 已取消灰 */
+.tb-row:is(.s-pending, .s-requeued) .tb-meta { color: #f5b041; }
+.tb-row:is(.s-running, .s-leased, .s-awaiting_poll) .tb-meta { color: #c3b2ff; }
+/* 失败行同时有「定位」「去设置」「重试」三个按钮时：按钮换行靠右，不把任务名挤成一条缝 */
+.tb-acts { flex-wrap: wrap; justify-content: flex-end; row-gap: 4px; max-width: 136px; }
+/* 铃铛下方的「任务完成」提示和全站提示条都在右上角，会叠在一起：有完成提示时，全站提示条往下让 */
+html body:has(.tb-notices) .sf-toasts { top: 100px; }
+html body:has(.tb-notice:nth-child(2)) .sf-toasts { top: 146px; }
+html body:has(.tb-notice:nth-child(3)) .sf-toasts { top: 192px; }
+html body:has(.sh-ws-nav):has(.tb-notices) .sf-toasts { top: 154px; }
+html body:has(.sh-ws-nav):has(.tb-notice:nth-child(2)) .sf-toasts { top: 200px; }
+html body:has(.sh-ws-nav):has(.tb-notice:nth-child(3)) .sf-toasts { top: 246px; }

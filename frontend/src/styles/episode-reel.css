@@ -1,0 +1,296 @@
+/* 整集粗剪预览 / 导出弹窗（EpisodeReelModal）。
+   颜色、圆角、动效全部取 app.css / motion.css 的变量，深色工作台下跟随覆盖。 */
+
+.sf-reel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3, 12px);
+}
+
+/* ---------- 顶部统计 ---------- */
+.sf-reel-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2, 8px);
+  font-size: var(--fs-xs, 12px);
+  color: var(--muted);
+}
+.sf-reel-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--panel-2);
+  border: 1px solid var(--border-soft);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.sf-reel-chip b {
+  color: var(--text);
+  font-weight: 600;
+}
+.sf-reel-chip.warn {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: transparent;
+}
+
+/* ---------- 画面 ---------- */
+.sf-reel-stage {
+  position: relative;
+  margin: 0 auto;
+  max-width: 100%;
+  background: #000;
+  border-radius: var(--radius-lg, 14px);
+  overflow: hidden;
+  outline: none;
+}
+.sf-reel-stage:focus-visible {
+  box-shadow: var(--focus-ring);
+}
+/* 预览要看全画面：不裁切（工作台小播放器用 cover） */
+.sf-reel-stage .sf-vlayer {
+  object-fit: contain;
+}
+.sf-reel-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.sf-reel-hit:disabled {
+  cursor: default;
+}
+.sf-reel-bigplay {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 3;
+  width: 56px;
+  height: 56px;
+  margin: -28px 0 0 -28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  animation: sf-m-fade-in var(--dur-base, 180ms) var(--ease-out) both;
+}
+
+/* 未出片的空档 / 空状态 / 播完：盖在画面上 */
+.sf-reel-cover {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.86);
+  font-size: var(--fs-sm, 13px);
+  animation: sf-m-fade-in var(--dur-base, 180ms) var(--ease-out) both;
+}
+.sf-reel-cover.is-gap {
+  background:
+    repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.04) 0 10px, rgba(255, 255, 255, 0.08) 10px 20px),
+    #26262b;
+}
+.sf-reel-cover.is-empty,
+.sf-reel-cover.is-end {
+  background: rgba(10, 10, 12, 0.72);
+}
+.sf-reel-cover h4 {
+  margin: 0;
+  font-size: var(--fs-lg, 16px);
+  font-weight: 600;
+  color: #fff;
+}
+.sf-reel-cover p {
+  margin: 0;
+  max-width: 34em;
+  color: rgba(255, 255, 255, 0.66);
+  line-height: 1.6;
+}
+.sf-reel-cover .sf-reel-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+/* ---------- 走带 ---------- */
+.sf-reel-track {
+  position: relative;
+  display: flex;
+  gap: 3px;
+  height: 22px;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+.sf-reel-seg {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 6px;
+  height: 8px;
+  border-radius: 3px;
+  background: var(--panel-3);
+  overflow: hidden;
+  transition: height var(--dur-fast, 120ms) var(--ease-out);
+}
+.sf-reel-track:hover .sf-reel-seg,
+.sf-reel-track.drag .sf-reel-seg {
+  height: 12px;
+}
+.sf-reel-seg.is-ready {
+  background: color-mix(in srgb, var(--text) 22%, transparent);
+}
+/* 未出片：灰色斜纹空档 */
+.sf-reel-seg.is-gap {
+  background: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--muted) 22%, transparent) 0 4px,
+    color-mix(in srgb, var(--muted) 10%, transparent) 4px 8px
+  );
+}
+.sf-reel-seg.on {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 50%, transparent);
+}
+.sf-reel-seg-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--text);
+  opacity: 0.85;
+}
+.sf-reel-head {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+  border-radius: 50%;
+  background: var(--text);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--panel) 70%, transparent);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* ---------- 控制条 ---------- */
+.sf-reel-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sf-reel-btn {
+  position: relative; /* 全局 ::before 扩大点击区时必须有定位，见交接文档协作规则 8 */
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-md, 8px);
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), opacity var(--dur-fast);
+}
+.sf-reel-btn:hover:not(:disabled) {
+  background: var(--panel-3);
+}
+.sf-reel-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale, 0.97));
+}
+.sf-reel-btn:disabled {
+  opacity: var(--disabled-opacity, 0.45);
+  cursor: not-allowed;
+}
+.sf-reel-time {
+  font-family: var(--mono);
+  font-size: var(--fs-xs, 12px);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.sf-reel-now {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-xs, 12px);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sf-reel-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs, 12px);
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+/* ---------- 导出区（弹窗底部） ---------- */
+.sf-reel-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+.sf-reel-foot .sf-grow {
+  flex: 1;
+}
+.sf-reel-hint {
+  font-size: var(--fs-xs, 12px);
+  color: var(--muted);
+  line-height: 1.5;
+}
+.sf-reel-hint.err {
+  color: var(--err);
+}
+.sf-reel-hint.warn {
+  color: var(--warn);
+}
+.sf-reel-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 220px;
+  font-size: var(--fs-xs, 12px);
+  color: var(--text-2);
+}
+.sf-reel-progress .sf-reel-pbar {
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--panel-3);
+  overflow: hidden;
+}
+.sf-reel-progress .sf-reel-pbar i {
+  display: block;
+  height: 100%;
+  background: var(--text);
+  transition: width var(--dur-slow, 260ms) var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-reel-seg,
+  .sf-reel-progress .sf-reel-pbar i {
+    transition: none;
+  }
+}
+
+/* 11-26 打磨16：全站颜色规则——导出进行中紫色、排队中橙色 */
+.sf-reel-progress .sf-reel-pbar i { background: var(--accent, #8b7bff); }
+.sf-reel-progress .is-queued { color: var(--warn, #f5b041); }

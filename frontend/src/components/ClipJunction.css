@@ -1,0 +1,151 @@
+/* 上下镜衔接标记（ClipJunction.tsx）。按钮必须 position:relative，见交接第二节第 8 条。 */
+.sf-junction {
+  position: relative;
+  flex: none;
+  align-self: center;
+  width: 18px;
+  height: 18px;
+  margin: 0 2px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  background: rgba(16, 18, 24, 0.9);
+  color: #8a8f98;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 2;
+  transition: transform var(--dur-fast, 160ms) var(--ease-out, ease-out), box-shadow var(--dur-fast, 160ms) var(--ease-out, ease-out);
+}
+.sf-junction:hover,
+.sf-junction.is-open { transform: scale(1.15); box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.08); }
+.sf-junction:focus-visible { outline: 2px solid #8b7cff; outline-offset: 2px; }
+.sf-junction.is-green { color: #5fd39a; }
+.sf-junction.is-yellow { color: #f2c46d; }
+.sf-junction.is-red { color: #ff7a70; }
+.sf-junction.is-gray { color: #6b707a; }
+.sf-junction-icon { font-size: 10px; line-height: 1; }
+
+.sf-junction-pop {
+  position: fixed;
+  z-index: 4200;
+  width: 340px;
+  max-height: min(70vh, 560px);
+  overflow: auto;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #1c1e25;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 12px;
+  line-height: 1.55;
+  animation: sf-m-pop-in var(--dur-fast, 160ms) var(--ease-out, ease-out);
+}
+.sf-junction-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sf-junction-head b { font-size: 13px; }
+.sf-junction-dot { width: 8px; height: 8px; border-radius: 50%; background: #6b707a; }
+.sf-junction-dot.is-green { background: #5fd39a; }
+.sf-junction-dot.is-yellow { background: #f2c46d; }
+.sf-junction-dot.is-red { background: #ff7a70; }
+.sf-junction-src { color: rgba(255, 255, 255, 0.45); }
+.sf-junction-status { margin-left: auto; color: rgba(255, 255, 255, 0.7); }
+.sf-junction-reason,
+.sf-junction-plan { margin: 6px 0 0; color: rgba(255, 255, 255, 0.6); }
+.sf-junction-frames { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+.sf-junction-frames figure { margin: 0; }
+.sf-junction-frames img,
+.sf-junction-frames video,
+.sf-junction-empty {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: 6px;
+  background: #111318;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.4);
+}
+.sf-junction-frames figcaption { margin-top: 3px; text-align: center; color: rgba(255, 255, 255, 0.5); }
+.sf-junction-list { margin: 10px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.sf-junction-list li { padding: 6px 8px; border-radius: 6px; background: rgba(255, 255, 255, 0.04); border-left: 3px solid #6b707a; }
+.sf-junction-list li span { display: block; color: rgba(255, 255, 255, 0.55); }
+.sf-junction-list li.is-red { border-left-color: #ff7a70; }
+.sf-junction-list li.is-yellow { border-left-color: #f2c46d; }
+.sf-junction-line { margin: 8px 0 0; padding: 6px 8px; border-radius: 6px; background: rgba(255, 255, 255, 0.04); }
+.sf-junction-line.is-red { color: #ff9b93; }
+.sf-junction-line.is-yellow { color: #f2c46d; }
+.sf-junction-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.sf-junction-actions label { display: flex; align-items: center; gap: 6px; width: 100%; }
+/* 11-26：衔接类型改成一排选项按钮（原来是原生 select，深色弹窗里弹出浅色系统菜单） */
+.sf-junction-kind { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.sf-junction-kind-label { font-size: 12px; color: #9a9aa6; }
+.sf-junction-kind-opts { display: flex; flex-wrap: wrap; gap: 6px; }
+.sf-junction-kind-opt {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: #c9c9d2;
+  font: inherit;
+  font-size: 12px;
+  line-height: 24px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.sf-junction-kind-opt:hover:not(:disabled):not(.is-on) { background: rgba(255, 255, 255, 0.09); color: #fff; }
+.sf-junction-kind-opt.is-on {
+  border-color: rgba(139, 107, 255, 0.7);
+  background: rgba(139, 107, 255, 0.18);
+  color: #e4dcff;
+  font-weight: 600;
+  cursor: default;
+}
+.sf-junction-kind-opt:focus-visible { outline: 2px solid rgba(139, 107, 255, 0.8); outline-offset: 1px; }
+.sf-junction-kind-opt:disabled:not(.is-on) { opacity: 0.5; cursor: not-allowed; }
+.sf-junction-btn {
+  position: relative;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: transparent;
+  color: inherit;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+.sf-junction-btn.primary { background: #7c6cff; border-color: #7c6cff; color: #fff; }
+.sf-junction-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.sf-junction-hint { color: rgba(255, 255, 255, 0.45); }
+@media (prefers-reduced-motion: reduce) {
+  .sf-junction, .sf-junction-pop { transition: none; animation: none; }
+}
+
+/* p12 长链拆分 C：手动断点。时间轴上的圆点换成虚线圈 + 剪刀，浮层里一行开关 */
+.sf-junction.is-break { border-style: dashed; color: #c9a7ff; }
+.sf-junction-break {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(255, 255, 255, 0.6);
+}
+.sf-junction-break span { flex: 1; min-width: 0; }
+.sf-junction-break button { position: relative; flex: none; }
+.sf-junction-break.is-on { background: rgba(201, 167, 255, 0.1); color: #dcc7ff; }
+
+/* 11-26 打磨16：提醒统一用工作台的橙色 #f5b041（原来是偏黄的 #f2c46d，工作台里另有覆盖、别处没有）；
+   弹窗能被键盘聚焦（不画框）、窄窗口不出屏、滚动条细一点；衔接类型按钮太长时省略号 */
+.sf-junction.is-yellow { color: #f5b041; }
+.sf-junction-dot.is-yellow { background: #f5b041; }
+.sf-junction-list li.is-yellow { border-left-color: #f5b041; }
+.sf-junction-line.is-yellow { color: #f5b041; }
+.sf-junction-pop { max-width: calc(100vw - 16px); scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.22) transparent; }
+.sf-junction-pop:focus { outline: none; }
+.sf-junction-kind-opt { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }

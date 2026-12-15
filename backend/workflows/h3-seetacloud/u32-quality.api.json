@@ -1,0 +1,538 @@
+{
+  "1": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_fp16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "视频 VAE / Video VAE"
+    }
+  },
+  "2": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "音频 VAE / Audio VAE"
+    }
+  },
+  "3": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "H3 CLIP / Text Encoder"
+    }
+  },
+  "4": {
+    "inputs": {
+      "unet_name": "minimax/minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "H3 FL2VA 主模型 / Base Model"
+    }
+  },
+  "5": {
+    "inputs": {
+      "lora_name": "minimax/minimax_h3_turbo_v4_step600_ema_pruned_comfyui.safetensors",
+      "strength_model": 0.7000000000000002,
+      "model": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderBypassModelOnly",
+    "_meta": {
+      "title": "H3 Turbo 加速 LoRA / Acceleration LoRA"
+    }
+  },
+  "20": {
+    "inputs": {
+      "av_latent": [
+        "79",
+        0
+      ],
+      "video_vae": [
+        "1",
+        0
+      ],
+      "audio_vae": [
+        "2",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3AVDecodeT8",
+    "_meta": {
+      "title": "SelfLift AV 解码 / Final Decode"
+    }
+  },
+  "27": {
+    "inputs": {
+      "value": 10
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "视频时长（秒）/ Duration (Seconds)"
+    }
+  },
+  "29": {
+    "inputs": {
+      "aspect_ratio": "16:9 (Widescreen)",
+      "megapixels": 2,
+      "multiple": 32
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": {
+      "title": "SelfLift 目标分辨率 / Target Resolution"
+    },
+    "t": {
+      "title": "分辨率"
+    }
+  },
+  "30": {
+    "inputs": {
+      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+      "values.a": [
+        "27",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "帧数自动换算 / Auto Frame Count"
+    }
+  },
+  "45": {
+    "inputs": {
+      "lora_name": "minimax/Motion_Repair.safetensors",
+      "strength_model": 0,
+      "model": [
+        "83",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "SelfLift · Motion Repair（当前旁路）"
+    }
+  },
+  "47": {
+    "inputs": {
+      "lora_name": "minimax/Bunny_weapon_combatV1.safetensors",
+      "strength_model": 0,
+      "model": [
+        "85",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "SelfLift · LORA"
+    }
+  },
+  "74": {
+    "inputs": {
+      "offload_model": true,
+      "offload_cache": true,
+      "anything": [
+        "20",
+        0
+      ]
+    },
+    "class_type": "VRAMCleanup",
+    "_meta": {
+      "title": "🎈VRAM-Cleanup"
+    }
+  },
+  "75": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "Standard Euler · SelfLift required"
+    }
+  },
+  "76": {
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 8,
+      "denoise": 1,
+      "model": [
+        "45",
+        0
+      ]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "8-step simple base schedule"
+    }
+  },
+  "77": {
+    "inputs": {
+      "extra_steps": 1,
+      "start_at_sigma": 0.7,
+      "end_at_sigma": 0,
+      "spacing": "cosine",
+      "sigmas": [
+        "76",
+        0
+      ]
+    },
+    "class_type": "H3SigmaRefiner",
+    "_meta": {
+      "title": "H3 refine +1 · total 9 NFE"
+    }
+  },
+  "78": {
+    "inputs": {
+      "conditioning": [
+        "90",
+        0
+      ]
+    },
+    "class_type": "ConditioningZeroOut",
+    "_meta": {
+      "title": "CFG 1 negative placeholder"
+    }
+  },
+  "79": {
+    "inputs": {
+      "seed": 683072603085675,
+      "cfg": 1,
+      "transition_step": 6,
+      "lowres_scale": 0.5,
+      "rho": 0,
+      "w_min": 0.5,
+      "w_max": 1,
+      "upscaler_model": "minimax_h3_latent_upscaler_3d_bf16.safetensors",
+      "highres_tiling": true,
+      "upscaler_unload": 2,
+      "model": [
+        "45",
+        0
+      ],
+      "positive": [
+        "90",
+        0
+      ],
+      "negative": [
+        "78",
+        0
+      ],
+      "vae": [
+        "1",
+        0
+      ],
+      "latent_image": [
+        "90",
+        1
+      ],
+      "sampler": [
+        "75",
+        0
+      ],
+      "sigmas": [
+        "77",
+        0
+      ]
+    },
+    "class_type": "SelfLiftH3Sampler",
+    "_meta": {
+      "title": "SelfLift"
+    }
+  },
+  "82": {
+    "inputs": {
+      "tau": 0.2,
+      "log_diagnostics": false,
+      "model": [
+        "5",
+        0
+      ]
+    },
+    "class_type": "SelfLiftH3TST",
+    "_meta": {
+      "title": "SelfLift TST · Sol稠密回退路径 · 0.20"
+    }
+  },
+  "83": {
+    "inputs": {
+      "lora_name": "minimax/H3_Combat_V2.safetensors",
+      "strength_model": 0,
+      "model": [
+        "47",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "SelfLift · LORA"
+    }
+  },
+  "85": {
+    "inputs": {
+      "tau": 1.3,
+      "start_percent": 0.2,
+      "end_percent": 0.9,
+      "min_tokens": 12288,
+      "sink_conditioning": "exact_kv_and_rows",
+      "morton": false,
+      "morton_curve": "2d_frame",
+      "centroid_tail": true,
+      "routed_cap_percent": 0,
+      "reuse_qkv_memory": false,
+      "verbose": false,
+      "dense_blocks": "",
+      "model": [
+        "82",
+        0
+      ]
+    },
+    "class_type": "SolAttnMiniMax",
+    "_meta": {
+      "title": "Patch Sol-Attn (MiniMax)"
+    }
+  },
+  "88": {
+    "inputs": {
+      "value": ""
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "提示词"
+    }
+  },
+  "89": {
+    "inputs": {
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "ShotFilm/H3-U32",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 16,
+      "save_metadata": false,
+      "trim_to_audio": false,
+      "pingpong": false,
+      "save_output": true,
+      "images": [
+        "502",
+        0
+      ],
+      "audio": [
+        "503",
+        0
+      ]
+    },
+    "class_type": "VHS_VideoCombine",
+    "_meta": {
+      "title": "Video Combine 🎥🅥🅗🅢"
+    }
+  },
+  "90": {
+    "inputs": {
+      "prompt": [
+        "88",
+        0
+      ],
+      "width": [
+        "29",
+        0
+      ],
+      "height": [
+        "29",
+        1
+      ],
+      "length": [
+        "30",
+        1
+      ],
+      "task_type": "auto",
+      "audio_mode": "native",
+      "audio_denoise_strength": 1,
+      "add_source_as_reference": false,
+      "prompt_primary_audio_ordinal": 0,
+      "strict_prompt_tags": true,
+      "ref_image_size": "match",
+      "reference_video_policy": "official_2_to_15s",
+      "allow_above_reference_area": false,
+      "clip": [
+        "3",
+        0
+      ],
+      "video_vae": [
+        "1",
+        0
+      ],
+      "audio_vae": [
+        "2",
+        0
+      ],
+      "ref_images.ref_image_0": [
+        "86",
+        0
+      ],
+      "ref_images.ref_image_1": [
+        "87",
+        0
+      ],
+      "ref_images.ref_image_2": [
+        "97",
+        0
+      ],
+      "ref_images.ref_image_3": [
+        "98",
+        0
+      ],
+      "ref_images.ref_image_4": [
+        "100",
+        0
+      ],
+      "ref_images.ref_image_5": [
+        "99",
+        0
+      ],
+      "ref_images.ref_image_6": [
+        "102",
+        0
+      ],
+      "ref_images.ref_image_7": [
+        "101",
+        0
+      ],
+      "ref_images.ref_image_8": [
+        "103",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3AudioConditioningT8",
+    "_meta": {
+      "title": "SelfLift Conditioning / AUTO"
+    }
+  },
+  "501": {
+    "class_type": "ComfyMathExpression",
+    "inputs": {
+      "expression": "round(a * 24)",
+      "values.a": [
+        "27",
+        0
+      ]
+    }
+  },
+  "502": {
+    "class_type": "ImageFromBatch",
+    "inputs": {
+      "image": [
+        "74",
+        0
+      ],
+      "batch_index": 0,
+      "length": [
+        "501",
+        1
+      ]
+    }
+  },
+  "503": {
+    "class_type": "TrimAudioDuration",
+    "inputs": {
+      "audio": [
+        "20",
+        1
+      ],
+      "start_index": 0,
+      "duration": [
+        "27",
+        0
+      ]
+    }
+  },
+  "86": {
+    "inputs": {
+      "image": "reference.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "87": {
+    "inputs": {
+      "image": "reference.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "97": {
+    "inputs": {
+      "image": "reference.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "98": {
+    "inputs": {
+      "image": "reference.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "99": {
+    "inputs": {
+      "image": "reference.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "100": {
+    "inputs": {
+      "image": "reference.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "101": {
+    "inputs": {
+      "image": "reference.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "102": {
+    "inputs": {
+      "image": "reference.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "103": {
+    "inputs": {
+      "image": "reference.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  }
+}

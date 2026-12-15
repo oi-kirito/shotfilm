@@ -1,0 +1,173 @@
+/* q1125 全局兜底：页面出错兜底页（AppErrorBoundary）+ 顶部「正在重连后端」细条（BackendReconnectBar） */
+
+/* ---------- 兜底页 ---------- */
+.sf-crash {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 48px 20px;
+  box-sizing: border-box;
+}
+.sf-crash-card {
+  width: min(520px, 100%);
+  padding: 26px 26px 22px;
+  border-radius: 16px;
+  background: rgba(28, 28, 36, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+  color: #e9e9f1;
+  animation: sf-crash-in 0.18s ease-out;
+}
+.sf-crash-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  font-size: 20px;
+  font-weight: 700;
+  color: #ffb648;
+  background: rgba(255, 182, 72, 0.12);
+  margin-bottom: 14px;
+}
+.sf-crash-title {
+  margin: 0 0 6px;
+  font-size: 17px;
+  font-weight: 600;
+}
+.sf-crash-sub {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #a3a3b3;
+}
+.sf-crash-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 18px;
+}
+.sf-crash-btn {
+  position: relative;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #e9e9f1;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.sf-crash-btn:hover { background: rgba(255, 255, 255, 0.09); }
+.sf-crash-btn.primary {
+  background: #7c5cff;
+  border-color: #7c5cff;
+  color: #fff;
+}
+.sf-crash-btn.primary:hover { background: #8d71ff; }
+.sf-crash-copied {
+  align-self: center;
+  font-size: 12px;
+  color: #7bd88f;
+}
+.sf-crash-copied.bad { color: #ff9a8a; }
+.sf-crash-detail {
+  margin-top: 16px;
+  font-size: 12px;
+  color: #8d8d9c;
+}
+.sf-crash-detail summary { cursor: pointer; user-select: none; }
+.sf-crash-detail pre {
+  margin: 8px 0 0;
+  max-height: 180px;
+  overflow: auto;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.3);
+  color: #c9c9d6;
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+}
+@keyframes sf-crash-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.99); }
+  to { opacity: 1; transform: none; }
+}
+
+/* ---------- 顶部重连细条 ---------- */
+.sf-reconnect-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 4000;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 0 12px;
+  font-size: 12px;
+  line-height: 24px;
+  color: #ffdca6;
+  background: rgba(70, 48, 14, 0.96);
+  border-bottom: 1px solid rgba(245, 165, 36, 0.45);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  animation: sf-reconnect-in 0.18s ease-out;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.sf-reconnect-bar.is-back {
+  color: #c9f5d3;
+  background: rgba(18, 64, 36, 0.96);
+  border-bottom-color: rgba(87, 204, 125, 0.45);
+}
+.sf-reconnect-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f5a524;
+  animation: sf-reconnect-pulse 1.1s ease-in-out infinite;
+}
+.sf-reconnect-sub {
+  color: rgba(255, 220, 166, 0.72);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sf-reconnect-btn {
+  position: relative;
+  flex: none;
+  height: 18px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 165, 36, 0.6);
+  background: transparent;
+  color: #ffdca6;
+  font-size: 11.5px;
+  line-height: 16px;
+  cursor: pointer;
+}
+.sf-reconnect-btn:hover:not(:disabled) { background: rgba(245, 165, 36, 0.18); }
+.sf-reconnect-btn:disabled { opacity: 0.6; cursor: default; }
+@keyframes sf-reconnect-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+@keyframes sf-reconnect-in { from { transform: translateY(-100%); } to { transform: none; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-crash-card, .sf-reconnect-bar, .sf-reconnect-dot { animation: none; }
+}
+
+/* q1126u：重连细条固定在最上面，原来会盖住顶栏上半截（铃铛、「◎ 模型服务」被挡一半）。
+   细条在的时候整页往下让 24px，右上角提示条也跟着往下挪 */
+body:has(.sf-reconnect-bar) .sf-app.sh-shell { padding-top: 24px; box-sizing: border-box; }
+body:has(.sf-reconnect-bar) .sf-toasts { margin-top: 24px; }
+/* q1126u：兜底页、重连条的按钮用 Tab 走到时要看得见焦点框（原来没写，深色底上几乎看不出来） */
+.sf-crash-btn:focus-visible, .sf-crash-detail summary:focus-visible { outline: 2px solid #8b6bff; outline-offset: 2px; }
+.sf-reconnect-btn:focus-visible { outline: 2px solid #ffdca6; outline-offset: 1px; }
+
+/* q1126z：断开 20 秒后细条里会多一句「一直连不上：请重启后端（双击…）」，1366 宽时整条放不下，
+   原来文字不肯缩，右边的「立即重试」会被挤出屏幕；现在说明文字可以缩成省略号（整句在细条的悬停提示里），按钮始终露出来 */
+.sf-reconnect-bar > span:not(.sf-reconnect-dot) { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }

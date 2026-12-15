@@ -1,0 +1,173 @@
+/* 任务记录（/tasks）页面样式。类名统一 tk- 前缀。 */
+
+/* 和素材库一致：左对齐通栏，不再限宽居中（1920 宽时页头和内容左边差 300 多像素） */
+.tk-page { max-width: none; margin-left: 0; margin-right: 0; padding-bottom: 40px; }
+
+.tk-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 18px; }
+.tk-grow { flex: 1 1 0; min-width: 0; }
+.tk-seg {
+  display: inline-flex; align-items: center; gap: 2px; padding: 3px;
+  background: var(--panel); border: 1px solid var(--border-soft); border-radius: 10px;
+}
+.tk-seg > button {
+  height: 30px; padding: 0 12px; border: 0; border-radius: 7px; background: transparent; cursor: pointer;
+  color: var(--text-2); font-size: 13px; font-weight: 500; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px; transition: background .15s, color .15s;
+}
+.tk-seg > button:hover { background: var(--panel-2); color: var(--text); }
+.tk-seg > button.on { background: var(--panel-3); color: var(--text); box-shadow: inset 0 0 0 1px var(--border); }
+.tk-seg > button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tk-seg .tk-n { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.tk-seg .tk-n.err { color: var(--err); font-weight: 600; }
+.tk-project-select { flex: 0 0 auto; min-width: 0; width: auto; max-width: 260px; }
+.tk-project-select .sf-cs-btn { height: 36px; border-radius: 10px; }
+
+.tk-live {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap;
+}
+.tk-live i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); animation: tk-pulse 1.6s ease-in-out infinite; }
+.tk-live.idle i { background: var(--faint); animation: none; }
+@keyframes tk-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+
+.tk-section { margin-top: 22px; }
+.tk-section:first-of-type { margin-top: 0; }
+.tk-section-head {
+  display: flex; align-items: center; gap: 8px; margin-bottom: 10px;
+  font-size: 13px; font-weight: 600; color: var(--text-2);
+}
+.tk-section-head .tk-n { font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; }
+.tk-section-head .tk-grow { flex: 1; }
+.tk-list { display: flex; flex-direction: column; gap: 8px; }
+
+/* ---------- 卡片（进行中 / 失败） ---------- */
+.tk-card {
+  border-radius: 12px; background: var(--panel); border: 1px solid var(--border-soft);
+  padding: 12px 14px; min-width: 0;
+}
+.tk-card.live { border-color: rgba(139, 107, 255, .45); }
+.tk-card.failed { border-color: rgba(255, 107, 107, .38); box-shadow: inset 3px 0 0 var(--err); }
+.tk-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.tk-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.tk-dot.run { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); animation: tk-pulse 1.4s ease-in-out infinite; }
+.tk-dot.warn { background: var(--warn); }
+.tk-dot.ok { background: var(--ok); }
+.tk-dot.err { background: var(--err); }
+.tk-name {
+  min-width: 0; flex: 0 1 auto; font-size: 14px; font-weight: 600; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.tk-proj {
+  min-width: 0; flex: 0 1 auto; max-width: 260px; height: 22px; padding: 0 8px; border-radius: 6px;
+  border: 1px solid var(--border-soft); background: var(--panel-2); color: var(--text-2); font-size: 12px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
+}
+.tk-proj:hover:not(:disabled) { color: var(--text); border-color: var(--border); }
+.tk-proj:disabled { cursor: default; opacity: .7; }
+.tk-tag {
+  flex: none; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 12px; line-height: 22px; white-space: nowrap;
+  background: var(--panel-3); color: var(--text-2);
+}
+.tk-tag.ok { background: var(--ok-soft); color: var(--ok); }
+.tk-tag.warn { background: var(--warn-soft); color: var(--warn); }
+.tk-tag.err { background: var(--err-soft); color: #ff8a8a; }
+.tk-tag.accent { background: var(--accent-soft); color: var(--accent-2); }
+.tk-head .tk-grow { flex: 1 1 0; min-width: 8px; }
+.tk-time { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tk-pct { flex: none; min-width: 38px; text-align: right; font-size: 13px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+
+.tk-bar { margin-top: 10px; height: 6px; border-radius: 99px; background: var(--panel-3); overflow: hidden; position: relative; }
+.tk-bar > i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .4s ease; }
+.tk-bar.indeterminate > i { width: 32% !important; animation: tk-indet 1.3s ease-in-out infinite; }
+@keyframes tk-indet { from { transform: translateX(-110%); } to { transform: translateX(330%); } }
+
+.tk-sub { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 12.5px; color: var(--text-2); min-width: 0; }
+.tk-sub > span { min-width: 0; }
+.tk-model { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.tk-partial { color: var(--warn); }
+
+.tk-actions { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.tk-actions .tk-grow { flex: 1; }
+
+/* 失败原因 */
+.tk-err {
+  margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+  background: var(--err-soft); border: 1px solid rgba(255, 107, 107, .22);
+}
+.tk-err-title { font-size: 13px; font-weight: 600; color: #ff9a9a; }
+.tk-err-hint { margin-top: 3px; font-size: 12.5px; color: var(--text-2); line-height: 1.6; }
+.tk-err-raw {
+  margin-top: 6px; font-size: 12px; line-height: 1.6; color: var(--muted); word-break: break-all; white-space: pre-wrap;
+  overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+.tk-err-raw.open { display: block; -webkit-line-clamp: unset; max-height: 220px; overflow: auto; }
+.tk-link {
+  border: 0; background: transparent; padding: 0; cursor: pointer; font-size: 12px;
+  color: var(--accent-2); text-decoration: underline; text-underline-offset: 3px; white-space: nowrap;
+}
+.tk-link:hover:not(:disabled) { color: var(--text); }
+.tk-link:disabled { opacity: .45; cursor: not-allowed; }
+
+/* ---------- 紧凑行（已完成 / 已取消） ---------- */
+.tk-rows { border-radius: 12px; border: 1px solid var(--border-soft); background: var(--panel); overflow: hidden; }
+.tk-row {
+  display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 44px; padding: 6px 12px;
+  border-top: 1px solid var(--border-soft); font-size: 13px; color: var(--text-2);
+}
+.tk-rows > .tk-row:first-child, .tk-rows > .tk-group:first-child > .tk-row { border-top: 0; }
+.tk-row:hover { background: var(--panel-2); }
+.tk-row .tk-name { font-size: 13px; font-weight: 500; flex: 0 1 auto; }
+.tk-row .tk-summary { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.tk-row .tk-model { flex: 0 1 180px; font-size: 12px; }
+.tk-row .tk-dur { flex: none; width: 74px; text-align: right; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tk-row .tk-time { width: 84px; text-align: right; }
+.tk-row-acts { flex: none; display: flex; gap: 6px; }
+.tk-row-acts .sf-btn { height: 26px; padding: 0 9px; font-size: 12px; }
+.tk-group-toggle {
+  flex: none; height: 20px; padding: 0 7px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--panel-3); color: var(--text); font-size: 11.5px; cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 3px;
+}
+.tk-group-toggle:hover { border-color: var(--accent); }
+.tk-group-toggle svg { transition: transform .15s; }
+.tk-group-toggle.open svg { transform: rotate(180deg); }
+.tk-group-children { background: var(--bg-soft); }
+.tk-group-children .tk-row { padding-left: 32px; min-height: 38px; }
+
+.tk-more { display: flex; justify-content: center; padding: 16px 0 4px; min-height: 52px; align-items: center; }
+.tk-more-text { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.tk-empty-inline {
+  padding: 14px 16px; border-radius: 12px; border: 1px dashed var(--border); color: var(--muted); font-size: 13px;
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+}
+
+.tk-sk { height: 64px; border-radius: 12px; border: 1px solid var(--border-soft);
+  background: linear-gradient(100deg, var(--panel) 30%, var(--panel-2) 50%, var(--panel) 70%);
+  background-size: 200% 100%; animation: tk-shimmer 1.4s linear infinite; }
+@keyframes tk-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+
+@media (max-width: 1440px) {
+  .tk-row .tk-model { display: none; }
+}
+
+/* ---------- 审查后调整（动效变量见 styles/motion.css） ---------- */
+/* 失败卡：只留左侧红条 + 红色标题，外框和原因框不再整块发红，4 张失败卡不会满屏红 */
+.tk-card.failed { border-color: var(--border-soft); }
+.tk-err { background: rgba(255, 107, 107, 0.06); border-color: transparent; }
+/* 卡片 / 行：统一的悬停与进场 */
+.tk-card { transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out); }
+.tk-card:hover { border-color: var(--border); }
+.tk-card.failed:hover { border-color: rgba(255, 107, 107, 0.3); }
+.tk-list > .tk-card { animation: sf-m-rise-in var(--dur-base) var(--ease-out) both; }
+.tk-seg > button:active, .tk-proj:active:not(:disabled), .tk-group-toggle:active { transform: scale(var(--press-scale)); }
+.tk-bar > i { transition: width var(--dur-slow) var(--ease-out); }
+/* 骨架：统一用规范里的扫光 */
+.tk-sk { animation: sf-m-shimmer 1.4s linear infinite; }
+
+
+/* p4ui：视频采样预计剩余 */
+.tk-eta {
+  color: var(--sf-text-2, #b4b4be);
+}
+
+/* p12ui2：行尾按钮区给固定最小宽度并靠右，有「重试」两个按钮的行，时长 / 时间两列不再往左错位 */
+.tk-row-acts { min-width: 100px; justify-content: flex-end; }

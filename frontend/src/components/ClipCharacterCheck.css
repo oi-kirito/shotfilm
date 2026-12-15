@@ -1,0 +1,98 @@
+/* 人物一致性标记（ClipCharacterCheck.tsx）。片段卡底部居中的小圆点，样式和衔接圆点一致。
+   按钮必须 position:absolute/relative（同衔接交接第二节第 8 条）；动效只用 transform / opacity / box-shadow。 */
+.sf-charcheck {
+  position: absolute;
+  z-index: 3;
+  left: 50%;
+  bottom: 6px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin: 0;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  background: rgba(16, 18, 24, 0.88);
+  color: #6b707a;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transform: translateX(-50%);
+  transition: transform var(--dur-fast, 160ms) var(--ease-out, ease-out), opacity var(--dur-fast, 160ms) var(--ease-out, ease-out),
+    box-shadow var(--dur-fast, 160ms) var(--ease-out, ease-out);
+}
+.sf-charcheck-icon { font-size: 9px; line-height: 1; font-weight: 700; }
+.sf-charcheck.is-green { color: #5fd39a; opacity: 0.7; }
+.sf-charcheck.is-yellow { color: #f2c46d; }
+.sf-charcheck.is-gray { color: #8a8f98; opacity: 0.75; }
+.sf-charcheck:hover,
+.sf-charcheck.is-open { opacity: 1; transform: translateX(-50%) scale(1.15); box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.08); }
+.sf-charcheck:focus-visible { outline: 2px solid #8b7cff; outline-offset: 2px; opacity: 1; }
+.sf-charcheck.is-warn { box-shadow: 0 0 0 2px rgba(242, 196, 109, 0.22); }
+.sf-charcheck.is-checking { animation: sf-junction-pulse 1.2s var(--ease-out, ease-out) infinite; }
+
+.sf-charcheck-pop { width: 380px; }
+.sf-charcheck-msg { margin: 6px 0 0; color: rgba(255, 255, 255, 0.72); }
+.sf-charcheck-msg.is-warn { color: #f2c46d; }
+.sf-charcheck-msg.is-error,
+.sf-charcheck-msg.is-unavailable { color: #f2c46d; }
+
+.sf-charcheck-list { margin: 10px 0 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.sf-charcheck-list li {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 8px;
+  padding: 6px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border-left: 3px solid #6b707a;
+}
+.sf-charcheck-list li.is-passed { border-left-color: #5fd39a; }
+.sf-charcheck-list li.is-warn { border-left-color: #f2c46d; }
+.sf-charcheck-list img,
+.sf-charcheck-noimg { width: 64px; height: 36px; object-fit: cover; border-radius: 4px; background: #f4f4f6; }
+.sf-charcheck-body { min-width: 0; }
+.sf-charcheck-name { display: flex; align-items: center; gap: 6px; }
+.sf-charcheck-name b { font-size: 12px; }
+.sf-charcheck-chip { padding: 0 6px; border-radius: 999px; font-size: 10px; line-height: 16px; background: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.6); }
+.sf-charcheck-chip.is-passed { background: rgba(95, 211, 154, 0.15); color: #5fd39a; }
+.sf-charcheck-chip.is-warn { background: rgba(242, 196, 109, 0.15); color: #f2c46d; }
+.sf-charcheck-band { display: flex; align-items: baseline; gap: 6px; margin: 3px 0 0; font-size: 11px; color: rgba(255, 255, 255, 0.7); }
+.sf-charcheck-band i { flex: none; width: 10px; height: 10px; border-radius: 3px; border: 1px solid rgba(255, 255, 255, 0.25); transform: translateY(1px); }
+.sf-charcheck-band span { flex: none; }
+.sf-charcheck-band em { font-style: normal; color: rgba(255, 255, 255, 0.45); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sf-charcheck-band em.is-warn { color: #f2c46d; }
+.sf-charcheck-band em.is-passed { color: #5fd39a; }
+
+.sf-charcheck-frames { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; margin-top: 10px; }
+.sf-charcheck-frames figure { margin: 0; }
+.sf-charcheck-frames img { width: 100%; aspect-ratio: 9 / 16; object-fit: cover; border-radius: 4px; background: #111318; display: block; }
+.sf-charcheck-frames figure.is-off img { opacity: 0.35; }
+.sf-charcheck-frames figcaption { margin-top: 2px; text-align: center; font-size: 10px; color: rgba(255, 255, 255, 0.45); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sf-charcheck-note { margin: 8px 0 0; font-size: 11px; color: rgba(255, 255, 255, 0.4); }
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-charcheck { transition: none; }
+  .sf-charcheck.is-checking { animation: none; }
+}
+
+/* 11-26 打磨16：①提醒统一橙色 #f5b041；②没有定妆图的占位原来是浅灰白块（#f4f4f6），深色弹窗里很刺眼，改成暗底虚线框；
+   ③检查中原来是整颗圆点在 0↔1 之间闪（一半时间看不见），改成和衔接圆点一样外圈呼吸，进行中用紫色 */
+.sf-charcheck.is-yellow { color: #f5b041; }
+.sf-charcheck.is-warn { box-shadow: 0 0 0 2px rgba(245, 176, 65, 0.22); }
+.sf-charcheck-msg.is-warn,
+.sf-charcheck-msg.is-error,
+.sf-charcheck-msg.is-unavailable { color: #f5b041; }
+.sf-charcheck-list li.is-warn { border-left-color: #f5b041; }
+.sf-charcheck-chip.is-warn { background: rgba(245, 176, 65, 0.15); color: #f5b041; }
+.sf-charcheck-band em.is-warn { color: #f5b041; }
+.sf-charcheck-list img,
+.sf-charcheck-noimg { background: #111318; }
+.sf-charcheck-noimg { display: block; box-sizing: border-box; border: 1px dashed rgba(255, 255, 255, 0.18); }
+.sf-charcheck.is-checking { animation: none; }
+.sf-charcheck.is-checking::after {
+  content: ''; position: absolute; inset: -1.5px; border-radius: 50%; pointer-events: none;
+  box-shadow: 0 0 0 3px rgba(139, 124, 255, 0.35);
+  opacity: 0; animation: sf-junction-pulse 1.2s var(--ease-out, ease-out) infinite;
+}
+@media (prefers-reduced-motion: reduce) { .sf-charcheck.is-checking::after { animation: none; opacity: 0.6; } }

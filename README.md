@@ -1,0 +1,71 @@
+# ShotFilm
+
+一款由 [oi-kirito](https://github.com/oi-kirito) 独立开发的 AI 影像创作工作台。创作者可以从一段故事开始，拆分剧本和分镜，复用角色、场景与道具设定，逐镜生成视频，最后合成整集短片。
+
+## 从一次改镜头看项目实现
+
+| 创作中的问题 | 处理方式 | 相关源码 |
+| --- | --- | --- |
+| 多个镜头共用一个角色，改动后要全部重做吗？ | 画布合并各输出节点的上游依赖，按拓扑顺序检查输入签名，复用仍然有效的结果。 | [画布界面](frontend/src/pages/ProjectCanvas.tsx) · [任务调度](backend/app/services/canvas_graph.py) |
+| 前一镜换版后，下一镜还在用旧画面吗？ | 核对相邻镜头的尾帧与参考图引用，标记需要复核的衔接位置。 | [分镜连续性](backend/app/services/continuity.py) |
+| 不同画幅与帧率的素材怎样导出？ | 预检分镜素材，用 FFprobe 读取参数，再用 FFmpeg 统一规格并按顺序合成 MP4。 | [视频合成](backend/app/services/video_concat.py) |
+
+## 项目结构
+
+| 目录 | 用途 |
+| --- | --- |
+| [frontend](frontend) | React 19、TypeScript、React Flow 和 Vite 构建的创作界面 |
+| [backend](backend) | FastAPI、SQLAlchemy、模型服务、任务执行和媒体处理 |
+| [admin](admin) | 模型、任务、用户与系统配置管理界面 |
+| [desktop](desktop) | Electron 桌面客户端 |
+| [miniprogram](miniprogram) | 微信小程序客户端 |
+| [docs](docs) | 生成流程、镜头衔接和项目包格式说明 |
+
+## 在本机启动 Web 版
+
+以下命令适用于 Windows PowerShell，本次后端验证使用 Python 3.13，前端构建使用 Node.js 24。视频处理需要 FFmpeg 和 FFprobe。首次试用可以用 SQLite，生成图片或视频需要自行配置对应的模型服务。
+
+### 1. 启动后端
+
+在仓库根目录执行以下命令。
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8100
+```
+
+打开 [健康检查](http://127.0.0.1:8100/api/v1/health) 确认服务可用。开发环境未设置 `SECRET_KEY` 时，进程重启后需要重新登录。长期运行时应在本地 `.env` 配置独立的随机密钥。
+
+### 2. 启动创作界面
+
+在仓库根目录再打开一个终端。
+
+```powershell
+cd frontend
+npm.cmd ci
+npm.cmd run dev -- --host 127.0.0.1
+```
+
+访问 [创作工作台](http://127.0.0.1:5173)，首次使用请注册。在「模型服务」中配置需要的渠道和模型。使用外部模型时，素材可能发送至所选服务商并产生费用。
+
+### 3. 可选组件
+
+- 管理端在 `admin` 目录下运行同样的 npm 命令，默认使用 [5174 端口](http://127.0.0.1:5174)。在后端本地环境配置 `ADMIN_BOOTSTRAP_EMAILS` 指定管理员邮箱，重启后端使其生效。
+- 桌面版可通过进程环境变量 `AGNES_API_KEY` 和 `MUSIC_API_KEY` 启用对应渠道的预置配置。留空时跳过。若要使用本地管理员登录，请在首次启动前设置 `DESKTOP_ADMIN_PASSWORD`。
+- 使用微信小程序前请在 `miniprogram/utils/config.js` 设置自己的 HTTPS 后端地址。
+- 运行端到端测试前请准备独立测试账号并配置 `SHOTFILM_E2E_USER` 和 `SHOTFILM_E2E_PASSWORD`。
+
+## 验证
+
+前端和管理端分别在各自目录执行 `npm.cmd run build`。后端可以在 `backend` 目录运行以下测试。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_desktop_defaults.py tests/test_canvas_batch_run.py tests/test_episode_export_continuity.py tests/test_video_concat.py
+```
+
+## 公开版本说明
+
+仓库包含应用源码、测试和通用配置示例。运行数据、真实凭据、私有部署脚本、自动更新源、在线案例库和额外语音素材包没有随源码分发。语音试听与复刻等依赖这些素材的功能需要自行提供获授权的资源。第三方组件的版权与许可说明保留在对应目录中。

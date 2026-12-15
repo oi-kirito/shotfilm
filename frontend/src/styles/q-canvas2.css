@@ -1,0 +1,39 @@
+/*
+ * q-canvas2.css —— 项目画布流畅度（11-24 画布优化子任务）
+ * 只放本任务新增的样式；q-canvas.css / shuo-canvas.css 归别的任务，不在这里覆盖它们。
+ */
+
+/* 框选框：拖动时由 BeefCanvas 直接改 left/top/width/height，提示浏览器单独合成，不挡点击 */
+.beef-canvas-selection {
+  will-change: left, top, width, height;
+  pointer-events: none;
+}
+
+/* 平移 / 拖节点 / 滚轮缩放过程中，节点里的视频和图片不响应悬停，避免划过时触发视频加载 */
+.beef-canvas.is-panning .sf-node-preview,
+.beef-canvas.is-node-dragging .beef-canvas-node:not(.is-dragging) .sf-node-preview,
+.beef-canvas.is-wheel-moving .sf-node-preview {
+  pointer-events: none;
+}
+
+.beef-canvas-world.is-overview .beef-canvas-edges .is-overview-detail {
+  display: none;
+}
+
+/* 远看时只保留缩略图或卡片内的名称，避免外部标题盖住相邻节点。 */
+.beef-canvas-world.is-distant .beef-canvas-node:not(.is-selected) > .beef-node-caption {
+  display: none;
+}
+.beef-canvas-world.is-distant .beef-canvas-node.is-lod .beef-node-lod span {
+  font-size: 0;
+}
+.beef-canvas-world.is-distant .beef-node-lod span::before {
+  content: attr(data-short);
+  font-size: calc(11px * var(--canvas-inverse-scale, 1));
+}
+
+@media (max-width: 760px) {
+  .sf-canvas-editor .beef-canvas .sf-node-composer.is-text-expanded .sf-node-prompt-shell :is(.sf-node-prompt-input, .sf-node-prompt-rich) {
+    font-size: 16px !important;
+  }
+}

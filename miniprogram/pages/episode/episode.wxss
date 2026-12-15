@@ -1,0 +1,255 @@
+.page {
+  padding: 8rpx 0 60rpx;
+}
+
+.hero {
+  margin: 24rpx;
+  padding: 30rpx;
+  border: 1rpx solid #1c2230;
+  border-radius: 24rpx;
+  background: #11151f;
+}
+
+.hero-index {
+  display: inline-block;
+  padding: 4rpx 16rpx;
+  border-radius: 999rpx;
+  background: #1b2438;
+  font-size: 22rpx;
+  color: #7fa6e8;
+}
+
+.hero-title {
+  display: block;
+  margin-top: 14rpx;
+  font-size: 36rpx;
+  font-weight: 700;
+  color: #f2f5fb;
+}
+
+.hero-desc {
+  display: block;
+  margin-top: 14rpx;
+  font-size: 24rpx;
+  line-height: 1.7;
+  color: #7f8899;
+}
+
+.section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 16rpx 32rpx;
+}
+
+.section-title {
+  font-size: 30rpx;
+  font-weight: 600;
+  color: #dfe4ee;
+}
+
+.section-count {
+  font-size: 23rpx;
+  color: #626b7d;
+}
+
+/* ---------- 片段卡片 ---------- */
+
+.clip {
+  display: flex;
+  margin: 16rpx 24rpx;
+  padding: 18rpx;
+  border: 1rpx solid #1a1f2c;
+  border-radius: 20rpx;
+  background: #10141d;
+}
+
+.clip-media {
+  position: relative;
+  flex-shrink: 0;
+  margin-right: 20rpx;
+}
+
+.clip-poster {
+  display: block;
+  width: 200rpx;
+  height: 124rpx;
+  border-radius: 14rpx;
+  background: #1a2030;
+}
+
+.clip-poster-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #1b2233;
+}
+
+.clip-num {
+  font-size: 52rpx;
+  font-weight: 700;
+  color: #3f5e91;
+}
+
+.clip-badge {
+  position: absolute;
+  right: 10rpx;
+  bottom: 10rpx;
+  width: 44rpx;
+  height: 44rpx;
+  line-height: 44rpx;
+  text-align: center;
+  border-radius: 50%;
+  background: rgba(11, 13, 18, 0.72);
+  font-size: 22rpx;
+  color: #dce6ff;
+}
+
+.clip-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.clip-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.clip-title {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 28rpx;
+  font-weight: 600;
+  color: #e8ebf2;
+}
+
+.clip-status {
+  margin-left: 12rpx;
+  font-size: 21rpx;
+  color: #5f6879;
+}
+
+.clip-status.is-ready {
+  color: #6ad19a;
+}
+
+.clip-status.is-warn {
+  color: #d8a44a;
+}
+
+.clip-status.is-bad {
+  color: #e0687c;
+}
+
+.clip-meta {
+  display: block;
+  margin-top: 10rpx;
+  font-size: 22rpx;
+  color: #626b7d;
+}
+
+.clip-sizes {
+  display: block;
+  margin-top: 6rpx;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 21rpx;
+  color: #4e5666;
+}
+
+/* ---------- 播放器 ---------- */
+
+.player {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  padding: 20rpx 20rpx 40rpx;
+  border-top: 1rpx solid #232a3a;
+  background: #0e1219;
+  box-shadow: 0 -12rpx 40rpx rgba(0, 0, 0, 0.5);
+}
+
+.player-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4rpx 6rpx 18rpx;
+}
+
+.player-title {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 26rpx;
+  color: #cfd6e4;
+}
+
+.player-close {
+  margin-left: 20rpx;
+  padding: 8rpx 22rpx;
+  border: 1rpx solid #2a3142;
+  border-radius: 999rpx;
+  font-size: 23rpx;
+  color: #9aa4b8;
+}
+
+.player-video {
+  width: 100%;
+  height: 420rpx;
+  border-radius: 16rpx;
+  background: #000000;
+}
+
+/* ---------- 导出进度卡片 ---------- */
+
+.export-card {
+  position: absolute;
+  left: 48rpx;
+  right: 48rpx;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 40rpx 36rpx;
+  border: 1rpx solid #24304a;
+  border-radius: 24rpx;
+  background: #101a2c;
+}
+
+.export-title {
+  display: block;
+  font-size: 30rpx;
+  font-weight: 600;
+  color: #9fc1ff;
+}
+
+.export-desc {
+  display: block;
+  margin-top: 16rpx;
+  font-size: 26rpx;
+  line-height: 1.7;
+  color: #cfd6e4;
+}
+
+.export-hint {
+  display: block;
+  margin-top: 20rpx;
+  font-size: 22rpx;
+  line-height: 1.6;
+  color: #6b7488;
+}
+
+.export-close {
+  margin-top: 26rpx;
+  padding: 16rpx 0;
+  border: 1rpx solid #2a3142;
+  border-radius: 14rpx;
+  text-align: center;
+  font-size: 26rpx;
+  color: #cfd6e4;
+}

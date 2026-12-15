@@ -1,0 +1,173 @@
+{
+  "1": {
+    "inputs": {
+      "image": ""
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "2": {
+    "inputs": {
+      "image": ""
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "3": {
+    "inputs": {
+      "image": ""
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "4": {
+    "inputs": {
+      "image": ""
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "5": {
+    "inputs": {
+      "image": ""
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "6": {
+    "inputs": {
+      "image": ""
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "7": {
+    "inputs": {
+      "image": ""
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "8": {
+    "inputs": {
+      "image": ""
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "9": {
+    "inputs": {
+      "image": ""
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "13": {
+    "inputs": {
+      "text": [
+        "15",
+        0
+      ]
+    },
+    "class_type": "ShowText|pysssss",
+    "_meta": {
+      "title": "Show Text 🐍"
+    }
+  },
+  "14": {
+    "inputs": {
+      "模型系列": "Qwen3.8-VL",
+      "主模型": "Qwen3.8-27B-Q4_K_M.gguf",
+      "视觉投影mmproj": "Qwen3.8-mmproj-BF16.gguf",
+      "启用思考": false,
+      "保留历史think": false,
+      "上下文长度": 32768,
+      "GPU层数": -1,
+      "KV缓存K类型": "默认(F16)",
+      "KV缓存V类型": "默认(F16)",
+      "Qwen3.8推理强度": "xhigh",
+      "MoE专家上CPU": false,
+      "前N层专家上CPU": 0
+    },
+    "class_type": "ZealmanLLM_ModelLoader",
+    "_meta": {
+      "title": "Zealman LLM 模型加载器"
+    }
+  },
+  "15": {
+    "inputs": {
+      "提示词": "",
+      "系统提示词": "",
+      "最大边长": 1024,
+      "最大生成token": 6000,
+      "温度": 0.2,
+      "top_p": 0.9,
+      "top_k": 20,
+      "seed": 551320301107837,
+      "输出think块": false,
+      "生成后自动卸载": true,
+      "zealman模型": [
+        "14",
+        0
+      ],
+      "图片": [
+        "1",
+        0
+      ],
+      "图片2": [
+        "2",
+        0
+      ],
+      "图片3": [
+        "3",
+        0
+      ],
+      "图片4": [
+        "4",
+        0
+      ],
+      "图片5": [
+        "5",
+        0
+      ],
+      "图片6": [
+        "6",
+        0
+      ],
+      "图片7": [
+        "7",
+        0
+      ],
+      "图片8": [
+        "8",
+        0
+      ],
+      "图片9": [
+        "9",
+        0
+      ]
+    },
+    "class_type": "ZealmanLLM_Generate",
+    "_meta": {
+      "title": "Zealman LLM"
+    }
+  }
+}

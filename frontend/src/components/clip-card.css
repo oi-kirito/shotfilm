@@ -1,0 +1,23 @@
+/* 时间轴片段卡：勾选框只在悬停 / 键盘聚焦 / 已进入多选（有勾选）时出现，
+   避免选片段、拖时间轴时误点。删除入口已移到右键菜单、Delete 键和「片段管理」。
+   触屏（没有悬停）保持常显，否则没法开始多选。 */
+@media (hover: hover) {
+  .sf-timeline:not(.sh-picking) .sf-clip-slot .sf-clip-pickmark {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease-out;
+  }
+  .sf-timeline:not(.sh-picking) .sf-clip-slot:hover .sf-clip-pickmark,
+  .sf-timeline:not(.sh-picking) .sf-clip-slot:focus-within .sf-clip-pickmark {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  /* 分镜编辑页原来在未多选时直接 display:none（无法开始多选），这里改成悬停可见 */
+  .sh-ed-page .sf-timeline:not(.sh-picking) .sf-clip-slot:hover .sf-clip-pickmark,
+  .sh-ed-page .sf-timeline:not(.sh-picking) .sf-clip-slot:focus-within .sf-clip-pickmark {
+    display: block;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sf-timeline .sf-clip-slot .sf-clip-pickmark { transition: none; }
+}

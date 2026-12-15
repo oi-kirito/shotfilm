@@ -1,0 +1,92 @@
+<view class="page">
+  <view class="task-banner" wx:for="{{tasks}}" wx:key="id">
+    <view class="task-head">
+      <text class="task-name">{{item.title}}</text>
+      <text class="task-percent">{{item.percentText}}</text>
+    </view>
+    <text class="task-stage" wx:if="{{item.stage}}">{{item.stage}}</text>
+    <view class="task-track">
+      <view class="task-fill" style="{{item.progressStyle}}"></view>
+    </view>
+  </view>
+
+  <view class="skeleton" wx:if="{{viewState === 'loading'}}">
+    <view class="skeleton-line"></view>
+    <view class="skeleton-line"></view>
+    <view class="skeleton-line short"></view>
+  </view>
+
+  <view class="state" wx:elif="{{viewState === 'error'}}">
+    <text class="state-title">加载失败</text>
+    <text class="state-desc">{{errorMessage}}</text>
+    <view class="state-action" bindtap="handleRetry">重新加载</view>
+  </view>
+
+  <block wx:else>
+    <view class="hero" wx:if="{{project}}">
+      <text class="hero-title">{{project.title}}</text>
+      <text class="hero-desc" wx:if="{{project.description}}">{{project.description}}</text>
+      <view class="hero-stats">
+        <view class="stat">
+          <text class="stat-num">{{episodes.length}}</text>
+          <text class="stat-label">集</text>
+        </view>
+        <view class="stat">
+          <text class="stat-num">{{statReady}}</text>
+          <text class="stat-label">已出镜头</text>
+        </view>
+        <view class="stat">
+          <text class="stat-num">{{statProgress}}%</text>
+          <text class="stat-label">总进度</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="quick">
+      <view class="quick-item" bindtap="handleOpenScript">
+        <text class="quick-name">剧本</text>
+        <text class="quick-desc">改标题 / 梗概 / 正文</text>
+      </view>
+      <view class="quick-item" bindtap="handleOpenAssets">
+        <text class="quick-name">素材库</text>
+        <text class="quick-desc">出图 / 配音</text>
+      </view>
+    </view>
+
+    <view class="section-head">
+      <text class="section-title">分集</text>
+      <text class="section-count">{{episodes.length}} 集</text>
+    </view>
+
+    <view class="state" wx:if="{{!episodes.length}}">
+      <text class="state-title">还没有分集</text>
+      <text class="state-desc">进「剧本」贴原文跑一次分析，分集才会出现。</text>
+    </view>
+
+    <view
+      class="ep"
+      wx:for="{{episodes}}"
+      wx:key="id"
+      data-id="{{item.id}}"
+      data-title="{{item.title}}"
+      bindtap="handleOpenEpisode"
+    >
+      <image class="ep-thumb" wx:if="{{item.thumb}}" src="{{item.thumb}}" mode="aspectFill"></image>
+      <view class="ep-thumb ep-thumb-fallback" wx:else>
+        <text class="ep-index">{{item.index}}</text>
+      </view>
+
+      <view class="ep-body">
+        <view class="ep-top">
+          <text class="ep-title">{{item.title}}</text>
+          <text class="ep-percent">{{item.percentText}}</text>
+        </view>
+        <text class="ep-synopsis" wx:if="{{item.synopsis}}">{{item.synopsis}}</text>
+        <view class="ep-track">
+          <view class="ep-fill" style="{{item.progressStyle}}"></view>
+        </view>
+        <text class="ep-meta">{{item.progressText}}</text>
+      </view>
+    </view>
+  </block>
+</view>

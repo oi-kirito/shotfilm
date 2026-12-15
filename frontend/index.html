@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b0d12" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>ShotFilm</title>
+    <script>
+      var route = location.hash.indexOf('#/') === 0
+        ? location.hash.slice(1)
+        : location.pathname;
+      if (/^\/projects\/[^/]+\/canvas/.test(route)) {
+        document.documentElement.classList.add('sf-canvas-route')
+      }
+    </script>
+    <style>
+      html.sf-canvas-route,
+      html.sf-canvas-route body,
+      html.sf-canvas-route #root {
+        min-height: 100%;
+        margin: 0;
+        background: #0a0c10;
+        color-scheme: dark;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

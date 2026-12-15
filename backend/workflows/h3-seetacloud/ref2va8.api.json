@@ -1,0 +1,284 @@
+{
+  "285": {
+    "_meta": {
+      "title": "保存视频"
+    },
+    "class_type": "SaveVideo",
+    "inputs": {
+      "codec": "auto",
+      "filename_prefix": "ShotFilm/H3-quality-8step",
+      "format": "auto",
+      "video": [
+        "296",
+        0
+      ]
+    }
+  },
+  "287": {
+    "_meta": {
+      "title": "自定义采样器（高级）"
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "guider": [
+        "299",
+        0
+      ],
+      "latent_image": [
+        "316",
+        1
+      ],
+      "noise": [
+        "301",
+        0
+      ],
+      "sampler": [
+        "291",
+        0
+      ],
+      "sigmas": [
+        "288",
+        0
+      ]
+    }
+  },
+  "288": {
+    "_meta": {
+      "title": "基本调度器"
+    },
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "denoise": 1,
+      "model": [
+        "305",
+        0
+      ],
+      "scheduler": "simple",
+      "steps": 8
+    }
+  },
+  "289": {
+    "_meta": {
+      "title": "数学表达式"
+    },
+    "class_type": "ComfyMathExpression",
+    "inputs": {
+      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+      "values": {
+        "a": [
+          "292",
+          0
+        ]
+      }
+    }
+  },
+  "290": {
+    "_meta": {
+      "title": "分辨率选择器"
+    },
+    "class_type": "ResolutionSelector",
+    "inputs": {
+      "aspect_ratio": "16:9 (Widescreen)",
+      "megapixels": 0.4,
+      "multiple": 32
+    }
+  },
+  "291": {
+    "_meta": {
+      "title": "K采样器选择"
+    },
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "res_multistep"
+    }
+  },
+  "292": {
+    "_meta": {
+      "title": "Float (duration)"
+    },
+    "class_type": "PrimitiveFloat",
+    "inputs": {
+      "value": 5
+    }
+  },
+  "296": {
+    "_meta": {
+      "title": "创建视频"
+    },
+    "class_type": "CreateVideo",
+    "inputs": {
+      "audio": [
+        "302",
+        0
+      ],
+      "bit_depth": 8,
+      "codec": "none",
+      "color_space": "sRGB",
+      "fps": 24,
+      "images": [
+        "304",
+        0
+      ]
+    }
+  },
+  "297": {
+    "_meta": {
+      "title": "加载VAE(音频)"
+    },
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    }
+  },
+  "298": {
+    "_meta": {
+      "title": "加载CLIP"
+    },
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "device": "default",
+      "type": "minimax"
+    }
+  },
+  "299": {
+    "_meta": {
+      "title": "基本引导器"
+    },
+    "class_type": "BasicGuider",
+    "inputs": {
+      "conditioning": [
+        "316",
+        0
+      ],
+      "model": [
+        "300",
+        0
+      ]
+    }
+  },
+  "300": {
+    "_meta": {
+      "title": "LoRA加载器（仅模型）"
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "lora_name": "minimax/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
+      "model": [
+        "307",
+        0
+      ],
+      "strength_model": 0.75
+    }
+  },
+  "301": {
+    "_meta": {
+      "title": "随机噪波"
+    },
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 795140483442838
+    }
+  },
+  "302": {
+    "_meta": {
+      "title": "VAE解码(音频)"
+    },
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "287",
+        0
+      ],
+      "vae": [
+        "297",
+        0
+      ]
+    }
+  },
+  "304": {
+    "_meta": {
+      "title": "VAE解码"
+    },
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "287",
+        0
+      ],
+      "vae": [
+        "306",
+        0
+      ]
+    }
+  },
+  "305": {
+    "_meta": {
+      "title": "UNet加载器"
+    },
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "minimax/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "306": {
+    "_meta": {
+      "title": "加载VAE(视频)"
+    },
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_fp16.safetensors"
+    }
+  },
+  "307": {
+    "_meta": {
+      "title": "SageAttention 加速补丁"
+    },
+    "class_type": "MiniMaxH3MemoryEfficientSageAttentionPatch",
+    "inputs": {
+      "model": [
+        "305",
+        0
+      ]
+    }
+  },
+  "316": {
+    "_meta": {
+      "title": "MiniMax H3 参考转视频"
+    },
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "inputs": {
+      "audio_vae": [
+        "297",
+        0
+      ],
+      "clip": [
+        "298",
+        0
+      ],
+      "height": [
+        "290",
+        1
+      ],
+      "length": [
+        "289",
+        1
+      ],
+      "prompt": "",
+      "ref_audios": {},
+      "ref_image_size": "match",
+      "ref_images": {},
+      "ref_video_audios": {},
+      "ref_videos": {},
+      "vae": [
+        "306",
+        0
+      ],
+      "width": [
+        "290",
+        0
+      ]
+    }
+  }
+}

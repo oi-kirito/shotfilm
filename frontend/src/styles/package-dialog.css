@@ -1,0 +1,51 @@
+/* 项目包进度弹窗的补充样式（基础 .sh-pkg-* 在 comic-home.css） */
+.sh-pkg-card.sh-pkg-card-wide { width: min(520px, calc(100vw - 48px)); }
+.sh-pkg-ico.ok { background: rgba(80, 200, 120, 0.16); color: #6fdc95; }
+.sh-pkg-ico.warn { background: rgba(255, 190, 80, 0.16); color: #ffc76a; }
+.sh-pkg-main .msg.wrap { white-space: normal; line-height: 1.6; }
+
+.sh-pkg-phases {
+  display: flex; gap: 4px; margin: 6px 0 2px; padding: 0; list-style: none;
+  font-size: 12px; color: #7d7d88;
+}
+.sh-pkg-phases li {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px;
+  padding: 5px 6px; border-radius: 8px; background: #1b1b21; white-space: nowrap;
+}
+.sh-pkg-phases li i {
+  flex: none; width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center;
+  font-style: normal; font-size: 10px; background: #2a2a31; color: #9a9aa5;
+}
+.sh-pkg-phases li.on { color: #ececf1; background: #23232b; }
+.sh-pkg-phases li.on i { background: #ececf1; color: #141418; }
+.sh-pkg-phases li.done { color: #a9d9b8; }
+.sh-pkg-phases li.done i { background: rgba(80, 200, 120, 0.22); color: #6fdc95; }
+
+.sh-pkg-hint { font-size: 12.5px; color: #c9c9d2; line-height: 1.6; }
+
+.sh-pkg-stats { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.sh-pkg-stats span {
+  display: inline-flex; align-items: baseline; gap: 3px; padding: 6px 10px;
+  border-radius: 9px; background: #1d1d24; font-size: 12px; color: #a6a6b0;
+}
+.sh-pkg-stats b { font-size: 16px; color: #fff; font-variant-numeric: tabular-nums; }
+.sh-pkg-sub { font-size: 12px; color: #8d8d98; }
+
+.sh-pkg-warns {
+  margin: 4px 0 0; padding: 8px 10px 8px 24px; border-radius: 9px; background: #1b1b21;
+  font-size: 12px; line-height: 1.6; color: #d8c79a; max-height: 120px; overflow: auto;
+}
+.sh-pkg-fails { border: 1px solid #2c2c33; border-radius: 9px; background: #17171c; }
+.sh-pkg-fails summary { cursor: pointer; padding: 7px 10px; font-size: 12.5px; color: #ffb3b3; list-style: none; }
+.sh-pkg-fails summary::-webkit-details-marker { display: none; }
+.sh-pkg-fails summary::after { content: ' ▾'; color: #7d7d88; }
+.sh-pkg-fails[open] summary::after { content: ' ▴'; }
+.sh-pkg-fails ul { margin: 0; padding: 0 10px 8px; list-style: none; max-height: 180px; overflow: auto; }
+.sh-pkg-fails li {
+  display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 2px 8px;
+  padding: 5px 0; border-top: 1px solid #24242b; font-size: 12px;
+}
+.sh-pkg-fails .k { color: #8d8d98; }
+.sh-pkg-fails .n { color: #ececf1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh-pkg-fails .r { grid-column: 2; color: #a6a6b0; line-height: 1.5; }
+.sh-pkg-main .acts { flex-wrap: wrap; gap: 8px; }

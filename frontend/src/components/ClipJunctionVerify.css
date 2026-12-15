@@ -1,0 +1,59 @@
+/* 衔接抽帧核验 / AI 复核（ClipJunction.tsx 浮层里的新增部分）。小按钮都 position:relative，见交接第二节第 8 条。 */
+/* 核验中：外圈呼吸画在 ::after 上，只动 opacity（原来逐帧改 box-shadow）。.sf-junction 本身已是 position:relative */
+.sf-junction.is-checking::after {
+  content: ''; position: absolute; inset: -1.5px; border-radius: 50%; pointer-events: none;
+  box-shadow: 0 0 0 3px rgba(242, 196, 109, 0.25);
+  opacity: 0; animation: sf-junction-pulse 1.2s var(--ease-out, ease-out) infinite;
+}
+@keyframes sf-junction-pulse { 0%, 100% { opacity: 0; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .sf-junction.is-checking::after { animation: none; opacity: 0.6; } }
+
+.sf-junction-verify {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border-left: 3px solid #6b707a;
+}
+.sf-junction-verify.is-passed { border-left-color: #5fd39a; }
+.sf-junction-verify.is-warn,
+.sf-junction-verify.is-unavailable,
+.sf-junction-verify.is-error,
+.sf-junction-verify.is-unverified { border-left-color: #f2c46d; }
+.sf-junction-verify.is-failed { border-left-color: #ff7a70; }
+.sf-junction-verify-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sf-junction-verify-head b { font-size: 12px; }
+.sf-junction-verify-time { margin-left: auto; color: rgba(255, 255, 255, 0.45); font-size: 11px; }
+.sf-junction-verify-msg { margin: 4px 0 0; color: rgba(255, 255, 255, 0.78); }
+.sf-junction-verify.is-failed .sf-junction-verify-msg { color: #ff9b93; }
+.sf-junction-verify.is-warn .sf-junction-verify-msg,
+.sf-junction-verify.is-unavailable .sf-junction-verify-msg,
+.sf-junction-verify.is-error .sf-junction-verify-msg { color: #f2c46d; }
+.sf-junction-verify-metrics { margin: 4px 0 0; color: rgba(255, 255, 255, 0.4); font-size: 11px; }
+.sf-junction-verify-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.sf-junction-verify-actions .sf-junction-btn { position: relative; }
+.sf-junction-review-reason { color: rgba(255, 255, 255, 0.45); font-size: 11px; width: 100%; }
+
+.sf-junction-review { margin-top: 8px; }
+.sf-junction-review-head { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; color: rgba(255, 255, 255, 0.7); }
+.sf-junction-review-head b { flex: none; }
+.sf-junction-review-head span { margin-left: auto; color: rgba(255, 255, 255, 0.45); font-size: 11px; }
+.sf-junction-review .sf-junction-list { margin-top: 6px; }
+.sf-junction-review.is-ok .sf-junction-review-head b { color: #5fd39a; }
+.sf-junction-review.is-conflicts .sf-junction-review-head b { color: #ff9b93; }
+.sf-junction-review.is-error .sf-junction-review-head b { color: #f2c46d; }
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-junction.is-checking { animation: none; }
+}
+
+/* 11-26 打磨16：提醒统一橙色 #f5b041；「还没核验（正在自动核验）」和核验中的外圈是进行中，用紫色 */
+.sf-junction-verify.is-warn,
+.sf-junction-verify.is-unavailable,
+.sf-junction-verify.is-error { border-left-color: #f5b041; }
+.sf-junction-verify.is-unverified { border-left-color: #8b7cff; }
+.sf-junction-verify.is-warn .sf-junction-verify-msg,
+.sf-junction-verify.is-unavailable .sf-junction-verify-msg,
+.sf-junction-verify.is-error .sf-junction-verify-msg { color: #f5b041; }
+.sf-junction-review.is-error .sf-junction-review-head b { color: #f5b041; }
+.sf-junction.is-checking::after { box-shadow: 0 0 0 3px rgba(139, 124, 255, 0.35); }

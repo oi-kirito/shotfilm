@@ -1,0 +1,114 @@
+<view class="page">
+  <view class="chips filter">
+    <view
+      class="chip {{kind === item.key ? 'chip-on' : ''}}"
+      wx:for="{{kinds}}"
+      wx:key="key"
+      data-key="{{item.key}}"
+      bindtap="handleKind"
+    >{{item.label}}</view>
+  </view>
+
+  <view class="btn-row">
+    <button
+      class="btn btn-ghost btn-half {{busy === 'extract' ? 'btn-off' : ''}}"
+      disabled="{{busy !== ''}}"
+      bindtap="handleExtract"
+    >{{busy === 'extract' ? '提取中…' : '重新提取'}}</button>
+    <view class="btn-row-gap"></view>
+    <button
+      class="btn btn-half {{busy === 'all' ? 'btn-off' : ''}}"
+      disabled="{{busy !== ''}}"
+      bindtap="handleGenerateAll"
+    >{{busy === 'all' ? '排队中…' : '一键出全部图'}}</button>
+  </view>
+  <text class="list-hint" wx:if="{{viewState === 'ready'}}">点一张素材可以看大图、重新生成或配音。</text>
+
+  <view class="skeleton" wx:if="{{viewState === 'loading'}}">
+    <view class="skeleton-line"></view>
+    <view class="skeleton-line"></view>
+    <view class="skeleton-line short"></view>
+  </view>
+
+  <view class="state" wx:elif="{{viewState === 'error'}}">
+    <text class="state-title">加载失败</text>
+    <text class="state-desc">{{errorMessage}}</text>
+    <view class="state-action" bindtap="handleRetry">重新加载</view>
+  </view>
+
+  <view class="state" wx:elif="{{viewState === 'empty' && kind}}">
+    <text class="state-title">还没有{{kindLabel}}素材</text>
+    <text class="state-desc">切到「全部」看看别的分类，或者点上面的「重新提取」按剧本再扫一遍。</text>
+  </view>
+
+  <view class="state" wx:elif="{{viewState === 'empty'}}">
+    <text class="state-title">还没有素材</text>
+    <text class="state-desc">先在剧本页跑一次分析，或者点上面的「重新提取」。</text>
+  </view>
+
+  <block wx:else>
+    <block wx:for="{{groups}}" wx:for-item="group" wx:key="key">
+      <view class="sec-head">
+        <text class="sec-title">{{group.label}}</text>
+        <text class="sec-count">{{group.count}} 个</text>
+      </view>
+
+      <view class="grid">
+        <view
+          class="cell"
+          wx:for="{{group.items}}"
+          wx:key="id"
+          data-id="{{item.id}}"
+          bindtap="handleAsset"
+        >
+          <image class="cell-img" wx:if="{{item.thumb}}" src="{{item.thumb}}" mode="aspectFill"></image>
+          <view class="cell-img cell-fallback" wx:else>
+            <text class="cell-initial">{{item.initial}}</text>
+          </view>
+
+          <text class="cell-status status-{{item.statusClass}}">{{item.statusText}}</text>
+          <text class="cell-name">{{item.name}}</text>
+          <text class="cell-audio" wx:if="{{item.hasAudio}}">已配音</text>
+        </view>
+      </view>
+    </block>
+  </block>
+
+  <!-- 配音弹层 -->
+  <view class="sheet" wx:if="{{voice}}">
+    <view class="sheet-mask" bindtap="handleCloseVoice"></view>
+    <view class="sheet-body">
+      <view class="sheet-head">
+        <text class="sheet-title">给「{{voice.name}}」配音</text>
+        <text class="sheet-close" bindtap="handleCloseVoice">关闭</text>
+      </view>
+
+      <view class="field">
+        <text class="field-label">台词</text>
+        <textarea
+          class="field-area"
+          value="{{voice.text}}"
+          placeholder="这个角色要念的内容，单条最多 600 字"
+          placeholder-class="ph"
+          maxlength="600"
+          auto-height
+          bindinput="onVoiceText"
+        ></textarea>
+      </view>
+
+      <view class="field">
+        <text class="field-label">音色</text>
+        <picker mode="selector" range="{{voiceNames}}" value="{{voiceIndex}}" bindchange="onVoicePick">
+          <view class="field-input picker-value">{{voice.voiceName || '选一个音色'}}</view>
+        </picker>
+      </view>
+
+      <text class="cost-hint">合成会消耗配音额度；同一个素材再配一次会覆盖上一条。</text>
+      <button
+        class="btn {{voicing ? 'btn-off' : ''}}"
+        disabled="{{voicing}}"
+        bindtap="handleVoice"
+      >{{voicing ? '提交中…' : '开始合成'}}</button>
+    </view>
+  </view>
+</view>

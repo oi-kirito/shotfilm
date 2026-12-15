@@ -1,0 +1,185 @@
+# ============================================================================
+# ShotFilm 一键起栈：postgres + redis + api + worker + web(nginx)
+#
+#   1. cp backend/.env.example .env  （放在仓库根，compose 读这个）
+#   2. 改 SECRET_KEY / ARK_API_KEY / PUBLIC_BASE_URL / POSTGRES_PASSWORD
+#   3. docker compose up -d --build
+#   4. 打开 http://localhost/       用户端
+#      http://localhost/admin/      管理后台
+#
+# 设计要点：
+#   - api 与 worker **同一镜像**，只差命令和 TASK_RUNTIME_ENABLED
+#     → web 进程可以随便水平扩，任务执行者固定，靠 DB 的
+#       FOR UPDATE SKIP LOCKED 保证同一任务不会被领两次
+#   - 前端产物由 nginx 直接吐（api 侧 SERVE_FRONTEND/SERVE_ADMIN=false），
+#     想省掉 nginx 就把这两个改成 true、只暴露 api 的 8000 端口
+# ============================================================================
+
+name: shotfilm
+
+x-app-env: &app-env
+  # ---- 基础 ----
+  APP_NAME: ${APP_NAME:-ShotFilm}
+  APP_VERSION: ${APP_VERSION:-0.1.0}
+  DEBUG: "false"
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  SECRET_KEY: ${SECRET_KEY:?请先在 .env 里设置 SECRET_KEY（openssl rand -hex 32）}
+  BRAND_NAME: ${BRAND_NAME:-ShotFilm}
+  BRAND_NAME_CN: ${BRAND_NAME_CN:-镜造}
+  BRAND_SLOGAN: ${BRAND_SLOGAN:-让灵感，自然发生}
+
+  # ---- 数据层（主机名走 compose 服务名）----
+  DATABASE_URL: postgresql+asyncpg://shotfilm:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/shotfilm
+  REDIS_URL: redis://redis:6379/0
+  REDIS_REQUIRED: "false"
+
+  # ---- 上游：火山方舟 ----
+  ARK_API_KEY: ${ARK_API_KEY:-}
+  ARK_BASE_URL: ${ARK_BASE_URL:-https://ark.cn-beijing.volces.com/api/v3}
+  # 没有 Key 时保持 true，界面走本地 mock 完整可用
+  ARK_MOCK: ${ARK_MOCK:-true}
+  ARK_TIMEOUT_CONNECT: "30"
+  ARK_TIMEOUT_READ: "300"
+
+  # ---- 各场景默认模型 ----
+  MODEL_TEXT: ${MODEL_TEXT:-doubao-seed-1-6-250615}
+  MODEL_IMAGE: ${MODEL_IMAGE:-doubao-seedream-3-0-t2i-250415}
+  MODEL_VIDEO: ${MODEL_VIDEO:-doubao-seedance-1-0-pro-250528}
+
+  # ---- 存储与对外地址 ----
+  STATIC_DIR: /app/backend/static
+  # 上游拉参考图要用它，必须是**公网可达**的地址
+  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost}
+  UPLOAD_MAX_MB: ${UPLOAD_MAX_MB:-50}
+
+  # ---- 任务运行时参数（进程开关由各自服务单独覆盖）----
+  TASK_RUNTIME_MAX_CONCURRENCY: ${TASK_RUNTIME_MAX_CONCURRENCY:-4}
+  TASK_USER_MAX_CONCURRENCY: ${TASK_USER_MAX_CONCURRENCY:-4}
+  TASK_POLL_MAX_CONCURRENCY: ${TASK_POLL_MAX_CONCURRENCY:-8}
+  TASK_LEASE_SEC: ${TASK_LEASE_SEC:-900}
+  TASK_MAINTENANCE_ENABLED: ${TASK_MAINTENANCE_ENABLED:-true}
+
+  # ---- 前端托管：交给 nginx ----
+  SERVE_FRONTEND: "false"
+  SERVE_ADMIN: "false"
+
+  # ---- 跨域：同域部署不需要；分域名时填用户端域名 ----
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,http://127.0.0.1}
+
+  # ---- 后台 ----
+  ADMIN_BOOTSTRAP_EMAILS: ${ADMIN_BOOTSTRAP_EMAILS:-}
+  # 生产务必关掉演示免登录
+  DEMO_AUTOLOGIN: ${DEMO_AUTOLOGIN:-false}
+
+services:
+  # ---------------------------------------------------------------- 数据库
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: shotfilm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: shotfilm
+      # 中文排序/比较
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shotfilm -d shotfilm"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    # 只给宿主机排障用，不对公网开放
+    ports:
+      - "127.0.0.1:5432:5432"
+    networks: [shotfilm]
+
+  # ---------------------------------------------------------------- 缓存
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # 任务平台不依赖 Redis 强一致，够用即可
+    command: ["redis-server", "--appendonly", "yes", "--save", "900 1"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks: [shotfilm]
+
+  # ---------------------------------------------------------------- 接口
+  api:
+    build:
+      context: .
+      target: api
+    image: shotfilm-api:latest
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      # web 进程不跑任务循环
+      TASK_RUNTIME_ENABLED: "false"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      # 生成物与 worker 共享，nginx 不直接读（走 /api → /static）
+      - static:/app/backend/static
+    expose:
+      - "8000"
+    # 想跳过 nginx 单容器跑，就把下面两行打开、并把 SERVE_FRONTEND/SERVE_ADMIN 改 true
+    # ports:
+    #   - "8000:8000"
+    networks: [shotfilm]
+
+  # ---------------------------------------------------------------- 任务执行者
+  # 与 api 同镜像；**必须**开 TASK_RUNTIME_ENABLED
+  worker:
+    image: shotfilm-api:latest
+    build:
+      context: .
+      target: api
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    environment:
+      <<: *app-env
+      TASK_RUNTIME_ENABLED: "true"
+      # 后台能看出任务是哪个容器领的
+      TASK_RUNTIME_NAME: worker-1
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - static:/app/backend/static
+    # 长任务多、想加吞吐就再起一个 worker-2（并发上限是**全站**的，见 TASK_RUNTIME_MAX_CONCURRENCY）
+    deploy:
+      replicas: 1
+    networks: [shotfilm]
+
+  # ---------------------------------------------------------------- 静态层 / 入口
+  web:
+    build:
+      context: .
+      target: web
+    image: shotfilm-web:latest
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "${HTTP_PORT:-80}:80"
+    networks: [shotfilm]
+
+volumes:
+  pgdata:
+  redisdata:
+  static:
+
+networks:
+  shotfilm:
+    driver: bridge

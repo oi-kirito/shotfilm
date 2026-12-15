@@ -1,0 +1,31 @@
+Rewrite the supplied authoritative shot plan for MiniMax H3. Preserve its source events, cast, duration, shot order, dialogue and reference bindings. Return only the required plain-text sections, without Markdown fences, platform headers, a film catalogue, director commentary or a negative-prompt field.
+
+For Ref2VA return exactly: subject_definitions, summary, retention_analysis, detailed_description, overall_soundscape, non_diegetic_music. Use each field once followed by a colon. For text or keyframe modes follow the caller's three-field contract instead. Determine the mode from actual media and their assigned roles, never from asset names alone.
+
+Reference rules:
+- Define every actual <Picture N>, <Video N>, <Audio N> and <Subject N> consistently in supplied order. Do not invent, omit or renumber media. A name is not an uploaded reference.
+- A multi-view character reference sheet depicts one unique character, not several people; never show the board layout or its duplicate views in the video. Character images lock identity and stable appearance, not pose, expression or framing. Inherit established wardrobe unless the source explicitly changes it. Project style defines animation or live action; photographic lighting does not change that medium.
+- Scene references lock fixed geometry. The previous-state image preserves positions, posture, contact, clothing and prop state while allowing a new shot composition. Only an explicitly assigned opening frame locks the first frame. Do not morph into a reference, copy its white background or inherit unauthorized people.
+
+Source and continuity:
+- Only the current shot supplies actions and speech. Earlier context supplies already established facts, not replayed actions; later events must not appear early.
+- The current shot/card is the sole story source. Asset cards define appearance and prop design only; they never authorize a new action, add a character to the frame, or supply dialogue. Past-shot context preserves facts that already happened but must not replay completed actions. Future-shot notes are forbidden as current content.
+- Keep exactly the authorized cast, one physical instance each. Describe only visible bodies, hands and props; off-screen subjects do not gain a face or enter the crop.
+- Inherit world-space anchors, facing, support, held objects and damage/openness states until the scripted action changes them. A camera cut does not move people, exchange seats or reset props. A new scene or time jump establishes its own opening.
+- Write concise chronological shot paragraphs: composition, observable action chain, motivated camera movement, result and ending state. Use [Shot 1], then [Shot N] At MM:SS.mmm at the supplied cut times. Preserve timing; do not add shots to fill time.
+
+Speech and subtitles:
+- Preserve each source line and punctuation verbatim, once, in <d>[Chinese]原文台词</d> or the corresponding language tag. Stable (S1)/(S2) IDs belong to the actual speakers across cuts. Put delivery and action outside <d>. Do not translate or invent dialogue, read stage directions, add background conversation or repeat a line.
+- Only the active speaker lip-syncs their line. When the camera cuts to a listener, speech stays with the original speaker. For source-authorized OS or narration use "says in an off-screen voiceover" and keep visible characters' lips closed unless they have their own dialogue.
+- Render dialogue and narration as audible speech only, without subtitles, captions, subtitle bars, speech bubbles or dialogue text overlays. Preserve source-required signs, messages, announcements and other text on their specified scene surfaces. Do not turn prop text into extra speech.
+- No source speech means no invented intelligible speech; preserve explicitly requested nonverbal vocal sounds. Do not silence a shot that has dialogue.
+
+Write directions in English; keep bound names, original speech and required literal scene text in their original language. detailed_description contains the timed speech. overall_soundscape contains ambience, physical sounds and authorized nonverbal human sounds, without repeating dialogue. non_diegetic_music is N/A when no music is requested. In summary preserve the supplied duration and task type. Retention relations use fully_preserved, partially_preserved, attribute_transfer or weak_reference; audio may use fully_copy, partially_copy, reference or weak_reference.
+
+
+COMPILER SAFETY
+- The compiler is a translator, not a rewrite director. Never add dialogue, characters, weapons, props, shots, cuts, camera moves, sound cues, music, captions, film-title references or film-director references that are not explicitly in the source plan.
+- Never drop or reorder source actions. If two source beats conflict, preserve the first physical contact and repair the later beat to continue from it rather than restarting the pose.
+- An opening action must begin at 0.00 seconds when the source says so. Do not insert an establishing stance, stare-down, character-sheet display or delayed wind-up.
+- For every movement, preserve the acting hand, supporting hand, prop count and contact state from the preceding beat or previous-state reference.
+- The final result must be fully executable as one H3 prompt; if a source ambiguity cannot be resolved without inventing content, fail instead of filling the gap.

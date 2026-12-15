@@ -1,0 +1,150 @@
+/* r04 全站体验打磨（只改显示：尺寸 / 截断 / 可读性 / 过渡只用 opacity、transform）。
+   删掉 main.tsx 里 import './styles/polish-r04.css' 那一行即可整体回退。 */
+
+/* 1) 顶栏：「模型服务」内层按钮和「账号」「AI 助手」统一（之前内层 28px 高、圆角 0、12.5px） */
+.sh-pts > button {
+  height: 100%;
+  border-radius: 7px;
+  font-size: 12px;
+  padding: 0 10px;
+}
+.sh-ai-entry { font-size: 12px; padding: 0 10px; }
+
+/* 2) 首页卡片状态行：实测 .sh-meta 是 flex-wrap:wrap，窄卡片时「N 个素材没有图」整体换到第二行，不会被截成单个数字，不需要再改 */
+
+/* 3) 画布顶部标签页：标签多时（≥5 个）等宽分配，不再出现只剩 1 个字 / 一个竖点的标签；
+      当前标签至少 120px（约 5 个字） */
+.sh-ctabs > .sh-ctab { min-width: 0; }
+.sh-ctabs > .sh-ctab .sh-tab-main { min-width: 0; flex: 1 1 auto; }
+.sh-ctabs > .sh-ctab .sh-tab-main > span { min-width: 0; }
+.sh-ctabs:has(> .sh-ctab:nth-child(5)) > .sh-ctab { flex: 1 1 0; }
+.sh-ctabs > .sh-ctab[aria-selected='true'] { flex-shrink: 0; min-width: 120px; }
+/* 标签挤的时候，未选中标签的 × 平时隐藏、悬停或键盘聚焦时浮出（仍可点、可 Tab 到），把位置让给标题 */
+.sh-ctabs:has(> .sh-ctab:nth-child(5)) > .sh-ctab[aria-selected='false'] { position: relative; }
+.sh-ctabs:has(> .sh-ctab:nth-child(5)) > .sh-ctab[aria-selected='false'] .sh-tab-x {
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0;
+  background: rgb(28, 28, 34);
+  transition: opacity 0.12s ease;
+}
+.sh-ctabs:has(> .sh-ctab:nth-child(5)) > .sh-ctab[aria-selected='false'] .sh-tab-main { padding-right: 8px; }
+.sh-ctabs:has(> .sh-ctab:nth-child(5)) > .sh-ctab[aria-selected='false']:hover .sh-tab-x,
+.sh-ctabs:has(> .sh-ctab:nth-child(5)) > .sh-ctab[aria-selected='false']:focus-within .sh-tab-x { opacity: 1; }
+
+/* 4) 画布：没有图的项目素材节点用虚线框，和「有图但还在加载」区分开 */
+/*    （canvas-polish.css 用 !important 定了实线框，这里覆盖成虚线 + 稍亮一档的描边（原 0.08 在 25% 缩放下几乎看不见）） */
+html.sf-canvas-route .sf-canvas-editor .beef-canvas-node .sf-node-card.sf-node-project_asset:not(.has-media) > .sf-node-placeholder {
+  border-style: dashed !important;
+  border-color: rgba(255, 255, 255, 0.2) !important;
+}
+
+/* 5) 画布节点名（节点上方小字）压在上一行图片上时看不清：加暗色描边阴影 */
+.beef-node-caption {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9), 0 0 6px rgba(0, 0, 0, 0.55);
+}
+
+/* 6) 参考图条两端渐隐稍宽一点（18px → 24px，参考图 34px，渐隐太窄看不出来还有内容） */
+.sf-canvas-editor .sf-node-composer .sf-node-reference-tray.is-overflow-end {
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent);
+}
+.sf-canvas-editor .sf-node-composer .sf-node-reference-tray.is-overflow-start {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 24px);
+  mask-image: linear-gradient(90deg, transparent, #000 24px);
+}
+.sf-canvas-editor .sf-node-composer .sf-node-reference-tray.is-overflow-start.is-overflow-end {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+}
+
+/* 7) 禁用按钮：统一看得出是禁用（不改 hover 逻辑，只防止禁用态还有 hover 高亮 / 手型） */
+button:disabled, button[aria-disabled='true'] { cursor: not-allowed; }
+
+/* 8) 细节收口：统一首屏登录体验与工作台边界。
+   只补充显示层规则，保持现有组件结构和交互逻辑不变。 */
+body:has(.sh-auth) {
+  background: #050506;
+}
+
+.sh-auth {
+  padding: clamp(18px, 4vw, 40px);
+  isolation: isolate;
+}
+
+.sh-auth::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    linear-gradient(135deg, rgba(139, 107, 255, 0.08), transparent 36%),
+    linear-gradient(315deg, rgba(75, 123, 255, 0.06), transparent 32%);
+}
+
+.sh-auth-card {
+  width: min(420px, 100%);
+  padding: clamp(24px, 4vw, 34px) clamp(22px, 4vw, 30px) 24px;
+  border-color: #30303a;
+  box-shadow: 0 26px 80px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.02);
+}
+
+.sh-auth-brand b {
+  letter-spacing: -0.02em;
+}
+
+.sh-auth-sub {
+  max-width: 32ch;
+  line-height: 1.55;
+}
+
+.sh-auth-tabs {
+  margin-bottom: 22px;
+}
+
+.sh-auth .sf-field {
+  margin-bottom: 16px;
+}
+
+.sh-auth .sf-input {
+  border-color: #353540;
+  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.sh-auth .sf-input:hover:not(:focus) {
+  background: #15151a;
+}
+
+.sh-auth .sf-input:focus {
+  border-color: #8b6bff;
+  box-shadow: 0 0 0 3px rgba(139, 107, 255, 0.18);
+}
+
+.sh-auth .sf-btn.block {
+  margin-top: 10px;
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.22);
+}
+
+.sh-header {
+  height: 56px;
+  flex-basis: 56px;
+  border-bottom-color: #22222a;
+}
+
+.sh-shell .sf-scroll {
+  scrollbar-gutter: stable;
+}
+
+@media (max-width: 560px) {
+  .sh-auth {
+    align-items: start;
+    padding-top: 24px;
+  }
+
+  .sh-auth-card {
+    margin-top: 2vh;
+  }
+}
