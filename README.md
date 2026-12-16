@@ -4,6 +4,16 @@
 
 一款由 [oi-kirito](https://github.com/oi-kirito) 独立开发的 AI 影像创作工作台。创作者可以从一段故事开始，拆分剧本和分镜，复用角色、场景与道具设定，逐镜生成视频，最后合成整集短片。
 
+## 90 秒上手 ShotFilm
+
+跟着科幻短片《敲门》，从导入剧本、设定角色和拆分分镜，一路做到整集预览与导出。
+
+[![ShotFilm 操作预览，点击下载 90 秒中文教程](docs/shotfilm-quickstart.gif)](https://github.com/oi-kirito/shotfilm/releases/download/tutorial-90s/ShotFilm-90s.mp4)
+
+**[下载完整视频（1080p · 中文讲解）](https://github.com/oi-kirito/shotfilm/releases/download/tutorial-90s/ShotFilm-90s.mp4)** · **[下载《敲门》跟练包](https://github.com/oi-kirito/shotfilm/releases/download/tutorial-90s/Knock-practice.zip)**
+
+从视频 **00:33** 开始跟练。解压后，在首页选择「导入项目」→「导入项目包」，打开 `敲门.aicpkg`。示例已包含分镜、提示词和视频，无需调用模型即可预览和导出。
+
 ## 从一次改镜头看项目实现
 
 | 创作中的问题 | 处理方式 | 相关源码 |
