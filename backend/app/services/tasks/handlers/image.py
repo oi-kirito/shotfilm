@@ -1,11 +1,12 @@
 """图像生成任务（文生图 / 图生图）。
 
-一次 run() 只出一张，出完把任务退回 pending 再来一轮 ——
+Gemini Web 每轮最多生成配置的并发张数，其余模型每轮只出一张，出完把任务退回 pending 再来一轮 ——
 这样前端进度条是真实推进的（1/4、2/4…），而不是黑箱等到底。
 单张内部：同步出图期间上游不报进度，由 ProgressTicker 按「已等待 / 预计耗时」
 估算并节流写库（见 app/services/tasks/progress.py），不再 0% 一直停到完成。
 """
 
+import asyncio
 import logging
 
 from sqlalchemy import func, select
@@ -27,6 +28,7 @@ from app.services.tasks.handlers._shared import (
     size_mismatch_note,
 )
 from app.services.tasks.progress import (
+    GEMINI_WEB_CONCURRENCY,
     ProgressTicker,
     batch_progress,
     expected_image_seconds,
@@ -89,20 +91,37 @@ class ImageGenerate:
         # 出图可能要等几十秒到几分钟：先提交，不让本会话占着写锁，进度才能另开会话写进去
         await session.commit()
 
-        async with image_slot(model_, ctx.task.id, ctx.task.progress or 0), ProgressTicker(ctx.task.id, compute, floor=ctx.task.progress or 0) as ticker:
-            result = await generate_image(
-                client,
-                model=model_,
-                prompt=prompt,
-                size=size,
-                ratio=ratio,
-                tier=tier,
-                ref_images=refs or None,
-                image_protocol=protocol,
-                image_version=image_version_of(entry),
-                on_progress=ticker.report,
-                capabilities=entry.capabilities if isinstance(entry.capabilities, dict) else None,
-            )
+        async def generate_one():
+            async with image_slot(model_, ctx.task.id, ctx.task.progress or 0), ProgressTicker(ctx.task.id, compute, floor=ctx.task.progress or 0) as ticker:
+                result = await generate_image(
+                    client,
+                    model=model_,
+                    prompt=prompt,
+                    size=size,
+                    ratio=ratio,
+                    tier=tier,
+                    ref_images=refs or None,
+                    image_protocol=protocol,
+                    image_version=image_version_of(entry),
+                    on_progress=ticker.report,
+                    capabilities=entry.capabilities if isinstance(entry.capabilities, dict) else None,
+                )
+                return result, ticker
+
+        count = min(GEMINI_WEB_CONCURRENCY, total - done_count) if model_ == "gemini-web-image" else 1
+        if count > 1:
+            results = await asyncio.gather(*(generate_one() for _ in range(count)), return_exceptions=True)
+        else:
+            results = [await generate_one()]
+
+        # 并发仅限上游请求，按原顺序串行写入同一个数据库会话。
+        assets = []
+        failure = None
+        for item in results:
+            if isinstance(item, BaseException):
+                failure = item
+                continue
+            result, ticker = item
             # 方舟按长边换算后真正发出去的尺寸（B1-B）；别的渠道没有就还是 size_for 的值
             sent_size = getattr(result, "requested_size", None)
             if isinstance(sent_size, str) and sent_size:
@@ -117,19 +136,23 @@ class ImageGenerate:
                 from app.services.tasks.handlers._shared import download_to_local
 
                 path, url = await download_to_local(ctx, result.remote_url, ext=".png", prefix="img")
-        if live_upstream:
-            record_image_seconds(model_, ticker.elapsed)
+            if live_upstream:
+                record_image_seconds(model_, ticker.elapsed)
 
-        asset = await make_asset(
-            session,
-            ctx,
-            path=path,
-            url=url,
-            asset_type="image",
-            prompt=prompt,
-            model=entry,
-            params={"size": size, "ratio": ctx.param("ratio"), "index": done_count + 1},
-        )
+            asset = await make_asset(
+                session,
+                ctx,
+                path=path,
+                url=url,
+                asset_type="image",
+                prompt=prompt,
+                model=entry,
+                params={"size": size, "ratio": ctx.param("ratio"), "index": done_count + len(assets) + 1},
+            )
+
+            assets.append(asset)
+        if failure is not None:
+            raise failure
 
         # 会话封面用最新一张
         conversation_id = ctx.param("conversation_id")
@@ -138,7 +161,7 @@ class ImageGenerate:
             if conv is not None:
                 conv.cover_url = url
 
-        produced = done_count + 1
+        produced = done_count + len(assets)
         if produced < total:
             return TaskOutcome.progress_only(
                 # 只进不退：不低于中途写出的估算值
@@ -157,10 +180,10 @@ class ImageGenerate:
                 **({"size_actual": f"{width}x{height}"} if width and height else {}),
                 **({"size_note": size_note} if size_note else {}),
                 "count": produced,
-                "assets": [{"id": asset.id, "url": asset.cdn_url, "type": "image"}],
+                "assets": [{"id": a.id, "url": a.cdn_url, "type": "image"} for a in assets],
                 "conversation_id": conversation_id,
             },
-            asset_ids=[asset.id],
+            asset_ids=[a.id for a in assets],
             progress=100,
             stage=f"已生成 {produced} 张" + (f"；{size_note}" if size_note else ""),
         )

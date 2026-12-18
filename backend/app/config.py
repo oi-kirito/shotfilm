@@ -139,6 +139,7 @@ class Settings(BaseSettings):
     credits_enabled: bool = True
 
     # ---------------------------------------------------------------- 任务平台
+    gemini_web_concurrency: int = 2
     task_runtime_max_concurrency: int = 4        # 全站槽位
     task_user_max_concurrency: int = 4           # 单用户槽位
     task_poll_max_concurrency: int = 20          # Selector 每轮并发

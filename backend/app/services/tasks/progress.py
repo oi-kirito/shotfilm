@@ -21,6 +21,8 @@ import math
 import time
 from collections.abc import Callable
 
+from app.config import get_settings
+
 logger = logging.getLogger(__name__)
 
 # 提交上游时的起点：让用户一眼看到「已经在跑」而不是 0%
@@ -214,12 +216,15 @@ def image_progress_compute(
     return compute
 
 
-_gemini_image_slot = asyncio.Lock()
+GEMINI_WEB_CONCURRENCY = get_settings().gemini_web_concurrency
+if not 1 <= GEMINI_WEB_CONCURRENCY <= 4:
+    raise ValueError("GEMINI_WEB_CONCURRENCY must be 1..4")
+_gemini_image_slot = asyncio.Semaphore(GEMINI_WEB_CONCURRENCY)
 
 
 @contextlib.asynccontextmanager
 async def image_slot(model: str, task_id: str, floor: int):
-    """单个浏览器一次只生成一张。领取位置后才启动图片耗时估算。"""
+    """普通图片和素材共享 Gemini 网页并发上限。领取位置后才启动图片耗时估算。"""
     if model != "gemini-web-image":
         yield
         return

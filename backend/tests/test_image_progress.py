@@ -165,7 +165,7 @@ async def test_failed_outcome_keeps_last_progress():
 
 @pytest.mark.asyncio
 async def test_gemini_queue_reports_wait_and_releases(monkeypatch):
-    monkeypatch.setattr(prog, "_gemini_image_slot", asyncio.Lock())
+    monkeypatch.setattr(prog, "_gemini_image_slot", asyncio.Semaphore(2))
     waiting = asyncio.Event()
 
     async def write(self, progress, stage):
@@ -178,10 +178,52 @@ async def test_gemini_queue_reports_wait_and_releases(monkeypatch):
         async with prog.image_slot("gemini-web-image", "second", 12):
             return True
 
-    async with prog.image_slot("gemini-web-image", "first", 0):
+    async with (
+        prog.image_slot("gemini-web-image", "first", 0),
+        prog.image_slot("gemini-web-image", "parallel", 0),
+    ):
         task = asyncio.create_task(second())
         await asyncio.wait_for(waiting.wait(), 2)
         assert not task.done()
         async with prog.image_slot("other", "other", 0):
             assert not task.done()
     assert await asyncio.wait_for(task, 2)
+
+@pytest.mark.asyncio
+async def test_gemini_batch_parallel_order(monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.services.tasks.handlers import image
+
+    monkeypatch.setattr(image, "GEMINI_WEB_CONCURRENCY", 2)
+    monkeypatch.setattr(prog, "_gemini_image_slot", asyncio.Semaphore(2))
+    monkeypatch.setattr(ProgressTicker, "_write", AsyncMock())
+    session = AsyncMock()
+    session.execute.return_value = SimpleNamespace(scalar=lambda: 0)
+    ctx = SimpleNamespace(session=session, task=SimpleNamespace(id="t", user_id="u", progress=0),
+                          param={"count": 2, "prompt": "a cup"}.get)
+    entry = SimpleNamespace(upstream_model="gemini-web-image", provider_key="local", capabilities={})
+    monkeypatch.setattr(image, "pick_model", AsyncMock(return_value=entry))
+    monkeypatch.setattr(image, "ref_urls", AsyncMock(return_value=[]))
+    monkeypatch.setattr(image, "get_ark_client", lambda _: None)
+    second = asyncio.Event()
+    started = []
+
+    async def generate(*args, **kwargs):
+        index = len(started)
+        started.append(index)
+        if index == 0:
+            await asyncio.wait_for(second.wait(), 2)
+        else:
+            second.set()
+        return SimpleNamespace(data=bytes([index]))
+
+    async def save(*args, url, params, **kwargs):
+        assert params["index"] == int(url) + 1
+        return SimpleNamespace(id=url, cdn_url=url, width=512, height=512)
+
+    monkeypatch.setattr(image, "generate_image", generate)
+    monkeypatch.setattr(image.storage, "save_bytes", lambda _, data, **kw: ("path", str(data[0])))
+    monkeypatch.setattr(image, "make_asset", save)
+    outcome = await image.ImageGenerate()._run(ctx)
+    assert outcome.asset_ids == ["0", "1"]
+    assert outcome.result["count"] == 2
