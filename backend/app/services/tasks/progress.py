@@ -214,6 +214,27 @@ def image_progress_compute(
     return compute
 
 
+_gemini_image_slot = asyncio.Lock()
+
+
+@contextlib.asynccontextmanager
+async def image_slot(model: str, task_id: str, floor: int):
+    """单个浏览器一次只生成一张。领取位置后才启动图片耗时估算。"""
+    if model != "gemini-web-image":
+        yield
+        return
+    def queued(elapsed, _real):
+        return floor, f"Gemini 网页生图排队中，已等待 {int(elapsed)} 秒"
+
+    async with contextlib.AsyncExitStack() as stack:
+        if _gemini_image_slot.locked():
+            async with ProgressTicker(task_id, queued, floor=floor):
+                await stack.enter_async_context(_gemini_image_slot)
+        else:
+            await stack.enter_async_context(_gemini_image_slot)
+        yield
+
+
 class ProgressTicker:
     """等上游期间在**独立会话**里节流写回 TaskRun.progress / stage。
 

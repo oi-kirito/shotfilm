@@ -161,3 +161,27 @@ async def test_failed_outcome_keeps_last_progress():
     assert task.status == "failed"
     assert task.progress == 47
     assert task.error == "上游超时"
+
+
+@pytest.mark.asyncio
+async def test_gemini_queue_reports_wait_and_releases(monkeypatch):
+    monkeypatch.setattr(prog, "_gemini_image_slot", asyncio.Lock())
+    waiting = asyncio.Event()
+
+    async def write(self, progress, stage):
+        if progress == 12 and "排队" in stage:
+            waiting.set()
+
+    monkeypatch.setattr(ProgressTicker, "_write", write)
+
+    async def second():
+        async with prog.image_slot("gemini-web-image", "second", 12):
+            return True
+
+    async with prog.image_slot("gemini-web-image", "first", 0):
+        task = asyncio.create_task(second())
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert not task.done()
+        async with prog.image_slot("other", "other", 0):
+            assert not task.done()
+    assert await asyncio.wait_for(task, 2)

@@ -303,6 +303,10 @@ async def generate_image(
         else None
     )
 
+    if model == "gemini-web-image":
+        # 一次网页生成可能超过 90 秒，失败后自动重发会多开对话。
+        timeout_sec = 300.0
+        request_retries = 1
     try:
         data = await client.request(
             "POST",

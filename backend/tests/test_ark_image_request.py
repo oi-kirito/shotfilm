@@ -23,6 +23,15 @@ class FakeClient:
         return {"data": [{"url": "https://example.com/image.png"}]}
 
 
+@pytest.mark.asyncio
+async def test_gemini_web_image_waits_five_minutes_without_retry():
+    client = FakeClient()
+    await generate_image(client, model="gemini-web-image", prompt="test")
+    assert client.kwargs["read_sec"] == 300
+    assert client.kwargs["retries"] == 1
+    assert not client.kwargs["retry_on_timeout"]
+
+
 class MediaFakeClient(FakeClient):
     def __init__(self):
         super().__init__()

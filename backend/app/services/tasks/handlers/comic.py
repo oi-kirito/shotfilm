@@ -172,6 +172,7 @@ from app.services.tasks.progress import (
     expected_image_seconds,
     expected_seconds_override,
     image_progress_compute,
+    image_slot,
     record_image_seconds,
 )
 from app.services.tasks.registry import register
@@ -6826,7 +6827,7 @@ class ComicExtractAssets:
             ctx.task.result.pop("project_asset_id", None)
         await session.commit()
         try:
-            async with ProgressTicker(
+            async with image_slot(entry.upstream_model, ctx.task.id, ctx.task.progress or 0), ProgressTicker(
                 ctx.task.id, compute, floor=ctx.task.progress or 0,
                 result_patch=lambda: {"item_progress": item["value"]},
             ) as ticker:

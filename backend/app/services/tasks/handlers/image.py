@@ -32,6 +32,7 @@ from app.services.tasks.progress import (
     expected_image_seconds,
     expected_seconds_override,
     image_progress_compute,
+    image_slot,
     record_image_seconds,
 )
 from app.services.tasks.registry import register
@@ -88,7 +89,7 @@ class ImageGenerate:
         # 出图可能要等几十秒到几分钟：先提交，不让本会话占着写锁，进度才能另开会话写进去
         await session.commit()
 
-        async with ProgressTicker(ctx.task.id, compute, floor=ctx.task.progress or 0) as ticker:
+        async with image_slot(model_, ctx.task.id, ctx.task.progress or 0), ProgressTicker(ctx.task.id, compute, floor=ctx.task.progress or 0) as ticker:
             result = await generate_image(
                 client,
                 model=model_,
