@@ -221,6 +221,10 @@ class _Session:
             return _Rows([])
         return _Rows(self.clips if model is ProjectClip else self.fragments)
 
+    async def scalars(self, statement):
+        assert statement.column_descriptions[0]["entity"] is TaskRun
+        return _Rows(list(self.children.values()))
+
     async def get(self, model, key):
         if model is TaskRun:
             return self.children.get(key)
@@ -272,6 +276,143 @@ def _wire(monkeypatch, session, depends):
 async def _scope(ctx):
     out = await comic.ComicRenderEpisode()._schedule_videos(ctx)
     return ctx.task.result.get("render_scope_ids"), out
+
+
+@pytest.mark.asyncio
+async def test_prompt_wait_survives_reload_and_reports_where_the_chain_stopped(monkeypatch):
+    engine, session, clips, members = await _sqlite_episode(3)
+    try:
+        for member in members:
+            member.clip_index = member.index
+        clips[1].prompt = ""
+        clips[2].video_url, clips[2].video_status = None, "pending"
+        task = TaskRun(id="parent", user_id="user", task_type="render_fragment", domain="comic",
+                       payload={"project_id": "p", "episode_id": "e", "fragment_ids": ["f1"],
+                                "follow_chain": True, "model_str": "test"})
+        session.add_all([task, ProjectEpisode(id="e", project_id="p"),
+                         TaskRun(user_id="user", task_type="generate_clip_prompt", domain="comic",
+                                 payload={"episode_id": "e", "clip_ids": ["c2"]})])
+        ctx = TaskContext(session=session, task=task, user=SimpleNamespace(id="user"))
+        now = 100
+        monkeypatch.setattr(comic, "time", SimpleNamespace(time=lambda: now))
+        _, out = await _scope(ctx)
+        assert out.retry_after_sec == comic._CHAIN_PROMPT_POLL_SEC
+        await session.commit()
+        await session.refresh(task)
+        assert task.result["chain_wait_since"] == now
+        assert task.result["chain_next_clip_id"] == "c2"
+        now += comic._CHAIN_PROMPT_WAIT_SEC
+        scope, out = await _scope(ctx)
+        assert scope == ["f1"] and out.status == "succeeded"
+        assert "片段 02" in out.stage and "提示词" in out.stage and "继续" in out.stage
+        await session.commit()
+        await session.refresh(task)
+        assert task.result["chain_stop"] in out.stage and "chain_wait_since" not in task.result
+        assert task.result["chain_next_clip_id"] == "c2"
+        assert not task.result["render_children"]
+    finally:
+        await session.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rewrite", ["ready", "failed", "canceled", "batch_failed", "while_rendering", "preview", "gap"])
+async def test_continuous_render_never_uses_the_old_draft_during_a_rewrite(monkeypatch, rewrite):
+    engine, session, clips, members = await _sqlite_episode(3)
+    try:
+        for member in members:
+            member.clip_index = member.index
+        for clip, member in zip(clips[1:], members[1:]):
+            clip.video_url, clip.video_status = None, "pending"
+            member.video_url, member.status = None, "pending"
+        _follow(monkeypatch, {"c2"})
+        writer = TaskRun(id="writer", user_id="user", task_type="generate_clip_prompt", domain="comic",
+                         status="running", payload={"episode_id": "e", "clip_ids": ["c2", "c3"],
+                                                    "h3_preview_workflow": rewrite == "preview"})
+        selected = ["f1", "f3"] if rewrite == "gap" else ["f1"]
+        task = TaskRun(id="parent", user_id="user", task_type="render_fragment", domain="comic", result={},
+                       payload={"project_id": "p", "episode_id": "e", "fragment_ids": selected,
+                                "follow_chain": True, "model_str": "test"})
+        session.add_all([task, writer, ProjectEpisode(id="e", project_id="p")])
+        ctx = TaskContext(session=session, task=task, user=SimpleNamespace(id="user"))
+        if rewrite == "while_rendering":
+            clips[0].video_status = members[0].status = "rendering"
+            child = TaskRun(id="child", user_id="user", task_type="render_episode", domain="comic",
+                            status="running", payload={"episode_id": "e", "render_parent_id": "parent",
+                                                       "fragment_ids": ["f1"]})
+            session.add(child)
+            task.result = {"render_children": {"c1": child.id}}
+            for status in ("running", "failed", "failed"):
+                writer.status = status
+                scope, out = await _scope(ctx)
+                assert scope == ["f1"] and out.upstream_task_id == child.id
+            child.status = "succeeded"
+            clips[0].video_status = members[0].status = "ready"
+            scope, out = await _scope(ctx)
+            assert scope == ["f1"] and "片段 02" in out.stage and "旧稿" in out.stage
+            return
+        scope, out = await _scope(ctx)
+        if rewrite == "gap":
+            assert out.status == "failed" and "片段 02" in out.error and "提示词" in out.error
+            assert not (task.result or {}).get("render_children")
+            return
+        if rewrite == "preview":
+            assert scope == ["f1", "f2", "f3"]
+            return
+        assert scope == ["f1"] and out.retry_after_sec and not task.result["render_children"]
+        await session.commit()
+        await session.refresh(task)
+        if rewrite == "ready":
+            writer.result = {"done_ids": ["c2"]}
+            clips[1].prompt = "改好的新稿"
+        elif rewrite == "batch_failed":
+            writer.result = {"done_ids": ["c2"], "prompt_failures": {"c2": "校验失败"}}
+        else:
+            writer.status = rewrite
+        scope, out = await _scope(ctx)
+        if rewrite == "ready":
+            assert scope == ["f1", "f2"] and set(task.result["render_children"]) == {"c2"}
+            assert task.result["chain_next_clip_id"] == "c3"
+        else:
+            assert scope == ["f1"] and out.status == "succeeded" and not task.result["render_children"]
+            assert "片段 02" in out.stage and "提示词" in out.stage and "旧稿" in out.stage
+            assert task.result["chain_next_clip_id"] == "c2"
+            assert clips[1].prompt == "clip 2"
+    finally:
+        await session.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_each_unwritten_clip_has_its_own_wait_budget(monkeypatch):
+    session = _episode(3)
+    created = _wire(monkeypatch, session, depends=set())
+    ctx = _ctx(session, fragment_ids=["f1"], follow_chain=True)
+    first, second, third = session.clips
+    first.video_status, first.video_url = "ready", "/first.mp4"
+    second.prompt = third.prompt = ""
+    now = 100
+    monkeypatch.setattr(comic, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(comic, "_chain_prompt_tasks", AsyncMock(side_effect=lambda *_: {
+        clip.index: ("writer", True) for clip in session.clips if not clip.prompt
+    }))
+    _, out = await _scope(ctx)
+    assert "片段 02" in out.stage and out.retry_after_sec
+    now += comic._CHAIN_PROMPT_WAIT_SEC - 1
+    second.prompt = "第二段"
+    await _scope(ctx)
+    assert [c.payload["fragment_ids"] for c in created] == [["f2"]]
+    created[0].status = "succeeded"
+    second.video_status, second.video_url = "ready", "/second.mp4"
+    now += 30
+    _, out = await _scope(ctx)
+    assert "片段 03" in out.stage and out.retry_after_sec
+    assert ctx.task.result["chain_wait_since"] == now
+    third.prompt = "第三段"
+    await _scope(ctx)
+    assert "chain_wait_since" not in ctx.task.result
+    assert "chain_next_clip_id" not in ctx.task.result
+    assert [c.payload["fragment_ids"] for c in created] == [["f2"], ["f3"]]
 
 
 @pytest.mark.asyncio
@@ -335,6 +476,7 @@ async def test_failed_clip_stops_chain_even_before_independent_scene(monkeypatch
     _, out = await _scope(ctx)
     assert out.status == "failed" and out.retryable is False
     assert "片段 01" in out.error and "上游失败" in out.error
+    assert out.result["chain_next_clip_id"] == "c1"
     assert [c.payload["fragment_ids"] for c in created] == [["f1"]]
     assert ctx.task.result["blocked_clip_ids"] == []
 
@@ -357,6 +499,46 @@ async def test_chain_submits_only_the_first_unfinished_clip_with_multiple_worker
         session.clips[i].video_url = f"/{i}.mp4"
     _, out = await _scope(ctx)
     assert out.status == "succeeded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("obstacle", ["queued", "rendering", "empty"])
+async def test_chain_cannot_skip_or_rerender_an_unavailable_gap(monkeypatch, obstacle):
+    other = SimpleNamespace(id="other", task_type="render_fragment", status="pending",
+                            payload={"episode_id": "episode", "fragment_ids": ["f2"]}, result={})
+    session = _episode(3, tasks=[other] if obstacle == "queued" else [])
+    if obstacle == "rendering":
+        session.clips[1].video_status = "rendering"
+    if obstacle == "empty":
+        session.fragments.pop(1)
+    created = _wire(monkeypatch, session, depends=set())
+    _, out = await _scope(_ctx(session, fragment_ids=["f1", "f3"], follow_chain=True))
+    assert out.status == "failed" and "片段 02" in out.error
+    assert created == []
+    scope, out = await _scope(_ctx(session, fragment_ids=["f1", "f3"], follow_chain=False))
+    assert out.status == "awaiting_poll" and len(created) == 1
+    assert created[0].payload["fragment_ids"] == ["f1"]
+
+
+@pytest.mark.asyncio
+async def test_chain_stops_at_a_prompt_without_any_frames(monkeypatch):
+    session = _episode(3)
+    session.fragments.pop(1)
+    _wire(monkeypatch, session, depends=set())
+    ctx = _ctx(session, fragment_ids=["f1"], follow_chain=True)
+    scope, _ = await _scope(ctx)
+    assert scope == ["f1"]
+    assert ctx.task.result["chain_next_clip_id"] == "c2"
+    assert "分镜" in ctx.task.result["chain_stop"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_single_fragment_request_only_renders_that_fragment(monkeypatch):
+    session = _episode(3)
+    created = _wire(monkeypatch, session, depends=set())
+    _, out = await _scope(_ctx(session, fragment_id="f2", follow_chain=False))
+    assert out.status == "awaiting_poll"
+    assert [child.payload["fragment_ids"] for child in created] == [["f2"]]
 
 
 @pytest.mark.asyncio

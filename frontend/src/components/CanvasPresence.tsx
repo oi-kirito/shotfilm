@@ -29,7 +29,7 @@ export const PRESENCE_TEXT = {
   readonly:
     '只读查看：这张画布正在另一个窗口里编辑，这里不能编辑、保存或生成。那边保存后这里会自动刷新；关掉那个窗口后，这里几秒内会自动恢复可编辑。',
   takenOver:
-    '你在另一个窗口点了「在这里接管」，这个窗口已改为只读，免得两边互相覆盖（交接前这里没存的改动已经先存好）。想回到这里编辑，点「在这里接管」。',
+    '另一个窗口已接管编辑。这里可以查看画布，改动会随对方保存而更新。',
   lostSilently:
     '这张画布已经在另一个窗口里接着编辑了（这个窗口刚才可能有一阵没响应），这里改为只读。这里还没存的改动没有存，免得把那边的新内容覆盖掉。',
   takingOver: '正在接管：等另一个窗口把没存的改动存好，再按最新内容打开…',
@@ -67,8 +67,8 @@ type PresenceMessage = {
 export type CanvasPresenceHandlers = {
   /** 接管或自动恢复编辑前：按服务器最新内容重新读一遍画布 */
   beforeOwn?: (how: 'takeover' | 'auto') => Promise<void> | void
-  /** 被另一个窗口接管前：把这里还没存的改动存掉 */
-  beforeRelease?: () => Promise<void> | void
+  /** 意外丢锁时只能保留本页草稿，正常交接时再尝试提交。 */
+  beforeRelease?: (flush: boolean) => Promise<void> | void
   /** 另一个窗口关了，这里自动恢复可编辑 */
   onRecovered?: () => void
   /** 另一个窗口存了一版新画布 */
@@ -260,7 +260,7 @@ export function useCanvasPresence(canvasId: string, handlersRef: { current: Canv
       if (mode !== 'owner' || losing) return
       losing = true
       stopHeartbeat()
-      if (flush) await settleWithin(handlersRef.current.beforeRelease?.(), 2500)
+      await settleWithin(handlersRef.current.beforeRelease?.(flush), 2500)
       losing = false
       if (disposed) return
       enterReadonly(reason)
@@ -448,11 +448,13 @@ export function CanvasPresenceNotice({
   reason,
   onTakeOver,
   onViewOnly,
+  onReviewDraft,
 }: {
   mode: CanvasPresenceMode
   reason: string
   onTakeOver: () => void
   onViewOnly: () => void
+  onReviewDraft?: () => void
 }) {
   const viewOnlyRef = useRef<HTMLButtonElement | null>(null)
   useEffect(() => {
@@ -479,7 +481,7 @@ export function CanvasPresenceNotice({
               <b>只读查看</b>：这里只能看，不能编辑、保存或生成；另一个窗口关掉后，这里几秒内自动恢复可编辑。
             </li>
             <li>
-              <b>在这里接管</b>：另一个窗口会先把没存的改动存好、再自动变成只读，之后以这里为准继续编辑。
+              <b>在这里接管</b>：另一个窗口会尝试保存后转为只读。接管后请检查最新内容。
             </li>
           </ul>
           <div className="sf-presence-actions">
@@ -499,7 +501,8 @@ export function CanvasPresenceNotice({
     return (
       <div className="sf-presence-banner" role="status" aria-live="polite" data-ro-ok>
         <b>{taking ? '接管中' : '只读'}</b>
-        <span>{reason || PRESENCE_TEXT.readonly}</span>
+        <span>{!taking && onReviewDraft ? '本页有未保存的改动，关闭前请先查看。' : reason || PRESENCE_TEXT.readonly}</span>
+        {!taking && onReviewDraft && <button type="button" className="sf-btn sm" onClick={onReviewDraft}>查看本地草稿</button>}
         {taking ? (
           <span className="sf-spin" aria-hidden="true" />
         ) : (

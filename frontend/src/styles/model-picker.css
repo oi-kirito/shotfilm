@@ -152,6 +152,10 @@
   color: #b8b8c4;
 }
 .mp-tag.is-default { background: rgba(139, 123, 255, .18); color: #b9adff; }
+.mp-trigger > .mp-tag.is-default { padding-inline: 3px; }
+@media (max-width: 349px) {
+  .mp-trigger > .mp-tag.is-default { width: 6px; height: 6px; padding: 0; overflow: hidden; color: transparent; background: #b9adff; }
+}
 .mp-tag.is-rec { background: rgba(70, 190, 140, .16); color: #7fd8b0; }
 .mp-tag.is-fast { background: rgba(240, 170, 80, .15); color: #f0bf7a; }
 .mp-tag.is-lock { background: rgba(255, 255, 255, .06); color: #9a9aa6; }

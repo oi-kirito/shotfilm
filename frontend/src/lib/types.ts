@@ -507,6 +507,7 @@ export type CanvasGraphEdge = {
   id: string
   source: string
   target: string
+  voice_actor?: string | null
   source_handle?: string | null
   target_handle?: string | null
   role?:
@@ -514,12 +515,14 @@ export type CanvasGraphEdge = {
     | 'first_frame'
     | 'tail_frame'
     | 'singing'
+    | 'voice_reference'
     | 'source_video'
     | null
 }
 
 export type CanvasGraphDocument = {
   project: { id: string; title: string; description: string | null }
+  retry_run?: CanvasRun | null
   nodes: CanvasGraphNode[]
   edges: CanvasGraphEdge[]
   viewport: CanvasViewport
@@ -539,6 +542,10 @@ export type CanvasPreviewEntry = {
 
 export type CanvasPreview = {
   target_node_id: string
+  reference_warnings?: string[]
+  sequential_supported?: boolean
+  sequence_error?: string
+  sequential?: boolean
   /** 批量生成时的全部目标（单个生成时只有一个；旧后端没有这个字段） */
   target_node_ids?: string[]
   entries: CanvasPreviewEntry[]
@@ -596,6 +603,7 @@ export type CanvasAgentWorkflowShot = {
   audio_mode?: 'singing' | 'dialogue' | 'voiceover' | 'silent'
   scene_key?: string
   scene?: string
+  scene_time?: string
   characters?: string[]
   speaker?: string
   dialogue?: string
@@ -728,6 +736,7 @@ export type ProjectAsset = {
   /* 11-27：多套形象；image_url 是当前那套（老后端没有这个字段） */
   looks?: AssetLook[]
   prompt: string | null
+  prompt_customized?: boolean
   sort_order: number
   /* 配音 */
   audio_text: string | null
@@ -797,6 +806,9 @@ export type Fragment = {
   ref_image_urls: string[]
   ref_video_urls: string[]
   ref_audio_urls: string[]
+  /* 12-24：跨镜头角色参考的显式选择（人物一致性）——本镜明确选中的角色资产 id；
+     空数组 = 未选择，出片按旧逻辑自动按文字匹配（见后端 comic.py 的 override_character_ids） */
+  character_asset_ids: string[]
   created_at: string | null
 }
 
@@ -806,7 +818,10 @@ export type Clip = {
   /** 11-28：本片段给角色单独指定的形象 {asset_id: {look, url}}；没有的用当前形象 */
   asset_looks?: Record<string, { look: string; url: string }>
   render_failure?: { kind: string; reason?: string; video_url?: string } | null
-  quality_review?: { status: 'passed' | 'failed' | 'pending_review'; reason?: string; issues?: string[]; source?: string; label?: string; video_url?: string }
+  quality_review?: {
+    status: 'passed' | 'failed' | 'pending_review'; reason?: string; issues?: string[]; source?: string; label?: string
+    video_url?: string; prompt_version?: number; checks?: { burned_subtitles?: [number, number][] }
+  }
   id: string
   project_id: string
   episode_id: string
@@ -833,6 +848,8 @@ export type Clip = {
   created_at: string | null
   /* 完整提示词被用户手改过（新后端下发） */
   prompt_edited?: boolean
+  /* 分镜合并、拆分或增删后，原提示词与当前镜头可能不符。 */
+  prompt_stale?: boolean
   /* 出过几条成片（历史 + 当前），片段列表接口顺带返回；老后端没有这个字段 */
   render_version_count?: number
 }
@@ -851,6 +868,7 @@ export type FragmentVersion = {
 export type ClipRenderVersion = {
   id: string | null
   is_current: boolean
+  model_label?: string
   video_url: string | null
   first_frame_url?: string | null
   last_frame_url: string | null

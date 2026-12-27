@@ -92,6 +92,13 @@ async def test_cut_state_reference_only_for_same_scene_cut(monkeypatch):
     args = dict(enabled=True, asset_images=["http://host/a.png"], limit=9, prompt=prompt, project=_project())
     ref = await handler._cut_state_reference(None, current, previous, [], **args)
     assert ref == "http://host/static/c1_tail.jpg"
+    # 角色原图已裁成肖像，原图作为附加图重复出现时不应挤掉同场状态参考。
+    members = [SimpleNamespace(ref_image_urls=["/original.png"])]
+    two = {**args, "limit": 2}
+    assert await handler._cut_state_reference(None, current, previous, members, **two, extra_images=[]) == ref
+    assert await handler._cut_state_reference(
+        None, current, previous, members, **two, extra_images=["http://host/original.png"]
+    ) is None
     # 换场不给；参考图满了不给（不挤掉身份参考）；上一镜过期不给；未启用不给
     changed = SimpleNamespace(id="c2", shots=[_shot(scene_name="街口", transition_type="scene_change",
                                                     transition_reason="原文：他走出书店")])

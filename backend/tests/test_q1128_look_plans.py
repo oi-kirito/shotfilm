@@ -165,5 +165,5 @@ def test_split_recommends_voice_per_look():
 def test_audio_refs_use_voice_asset():
     import inspect
 
-    assert "voice_asset" in inspect.getsource(comic._clip_audio_refs)
+    assert "voice_asset" in inspect.getsource(comic._clip_voice_plan)
 

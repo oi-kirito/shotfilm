@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ApiError, api, get, post, put } from '../lib/api'
-import { AskProvider, ToastProvider } from '../lib/store'
+import { AskProvider, AuthProvider, ToastProvider } from '../lib/store'
 import ProjectCanvas, { type FlowNode } from './ProjectCanvas'
 
 vi.mock('../lib/api', async original => ({
@@ -27,6 +27,7 @@ vi.mock('../components/BeefCanvas', async original => ({
 afterEach(() => {
   cleanup()
   localStorage.clear()
+  sessionStorage.clear()
   vi.unstubAllGlobals()
   vi.resetAllMocks()
 })
@@ -36,9 +37,9 @@ async function renderCanvas() {
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
   await act(async () => {
     render(<MemoryRouter initialEntries={['/projects/p/canvas']}>
-      <ToastProvider><AskProvider><Routes>
+      <AuthProvider><ToastProvider><AskProvider><Routes>
         <Route path="/projects/:id/canvas" element={<ProjectCanvas />} />
-      </Routes></AskProvider></ToastProvider>
+      </Routes></AskProvider></ToastProvider></AuthProvider>
     </MemoryRouter>)
   })
 }

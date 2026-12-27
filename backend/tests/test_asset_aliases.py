@@ -40,6 +40,46 @@ def test_canonical_mentions():
     assert aa.canonical_mentions("no mention", assets) == "no mention"
 
 
+def test_a_room_name_does_not_cast_the_owner_or_his_namesake():
+    from app.api.projects import _assets_in_frag
+    from app.services.tasks.handlers import comic
+
+    assets = [_a("lin", "林老头"), _a("zhou", "周春生", aliases=["掌柜"]),
+              _a("room", "林老头土屋堂屋", "scene"), _a("shop", "掌柜的茶馆", "scene")]
+    member = NS(body="空镜，林老头土屋堂屋。", frame_prompt="", video_prompt="", prompt="")
+    assert comic._official_member_refs([member], [], assets, None) == ["room"]
+    assert [a.id for a in _assets_in_frag(assets, member)] == ["room"]
+    member.body = "林老头走出林老头土屋堂屋，往掌柜的茶馆去。"
+    assert comic._official_member_refs([member], [], assets, None) == ["lin", "room", "shop"]
+    assert comic._official_alias_refs([member], assets) == []
+    member.body += "掌柜递上菜单。"
+    assert comic._official_member_refs([member], [], assets, None) == ["lin", "room", "shop", "zhou"]
+
+
+def test_longer_names_block_shorter_alias_and_tail_but_keep_separate_mentions():
+    from app.services.tasks.handlers import comic
+
+    assets = [_a("a", "老周", aliases=["周老板"]), _a("b", "周老板娘"), _a("c", "苍风岭怪人"),
+              _a("d", "老石", aliases=["怪人叔叔"])]
+    member = NS(body="周老板娘看向怪人叔叔。", frame_prompt="", video_prompt="")
+    assert comic._official_alias_refs([member], assets) == ["d"]
+    member.body += "周老板和怪人随后走来。"
+    assert set(comic._official_alias_refs([member], assets)) == {"a", "c", "d"}
+
+
+def test_ambiguous_longer_alias_does_not_bind_a_shorter_name_or_change_spoken_words():
+    assets = [_a("lin", "林叔"), _a("lu", "陆一", aliases=["林叔叔"]), _a("blue", "小蓝", aliases=["林叔叔", "蓝姐"])]
+    private = "<d>[Chinese]记得@蓝姐，发到abc@林叔.cn。</d>"
+    source = "@林叔叔停住。@蓝姐侧过身，" + private
+    assert aa.canonical_mentions(source, assets) == "@林叔叔停住。@小蓝侧过身，" + private
+    assert aa.official_mention_ids(source, assets) == ["blue"]
+    assert aa.official_mention_ids(private, assets) == []
+    bound = official.bind_pictures(source, [("林叔", "character", 1), ("蓝姐", "character", 2)],
+                                   library_names=["林叔叔"])
+    assert "林叔叔停住。<Picture 2>侧过身" in bound
+    assert private in bound
+
+
 def test_alias_note_keeps_pictured_detection():
     a = _a("1", "老周", aliases=["店主"])
     out = official.annotate_assets(f"- {a.name}：{aa.alias_note(a)}六十上下", ["老周定妆图"], kind="character")

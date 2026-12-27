@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useImperativeHandle, useRef, useState, type CSSProperties, type ReactNode, type Ref } from 'react'
 import { createPortal } from 'react-dom'
 import { del, downloadFile, get, mediaUrl, patch, post } from '../lib/api'
 import { useAsk, useToast } from '../lib/store'
 import type { Asset, AssetLook, ProjectAsset, Voice } from '../lib/types'
 import { assetImageStale } from '../lib/assetStale'
+import ResetAssetPrompt from './ResetAssetPrompt'
 import ModelPicker from './ModelPicker'
 import { SIZE_BY_MODEL_HINT, SIZE_BY_MODEL_LABEL, tierPixels, tierTitle, useImageSizePixels, useSizeDecidedByModel } from '../lib/modelSizePolicy'
 import VoicePickerModal from './VoicePickerModal'
@@ -105,6 +106,7 @@ function PresetFigure({ kind }: { kind: Preset['figure'] }) {
   )
 }
 
+export const SHEET_MODEL = '__comfy_workflow__:6b8d5cd7-5861-4e53-9235-b80fc232f892'
 const QUALITIES = ['1K', '2K', '4K'] as const
 const RATIO_GRID = ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3', '5:4', '4:5', '21:9', '9:21', '1:3', '3:1', '2:1', '1:2']
 const GEN_PREF_KEY = 'sh.assetGenPref'
@@ -161,8 +163,13 @@ type Props = {
   voices: Voice[]
   voiceGroups?: string[]
   imageModel: string
+  imageLabel?: { model: string; name: string }
+  onImageLabel?: (value: { model: string; name: string }) => void
   onImageModel: (model: string) => void
+  sheetSize: string
+  setSheetSize: (size: string) => void
   onSaved: (asset: ProjectAsset) => void
+  saveBeforeLeave?: Ref<() => Promise<boolean>>
   /** 删除素材后通知页面从列表里去掉（原「编辑」弹窗里的「删除资产」挪到这里的「⋯」） */
   onDeleted: (id: string) => void
 }
@@ -172,14 +179,16 @@ type Props = {
 const promptWrites = new Map<string, { text: string; done: Promise<void> }>()
 
 export default function AssetSidePanel({
-  projectId, asset, role, running, voices, voiceGroups, imageModel, onImageModel, onSaved, onDeleted,
+  projectId, asset, role, running, voices, voiceGroups, imageModel, imageLabel, onImageLabel, onImageModel, sheetSize, setSheetSize, onSaved, onDeleted, saveBeforeLeave,
 }: Props) {
   const toast = useToast()
   const ask = useAsk()
   const [prompt, setPrompt] = useState('')
   const [original, setOriginal] = useState<string | null>(null)
   const [promptError, setPromptError] = useState(false)
+  const [promptRetry, setPromptRetry] = useState(0)
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
+  const restoring = useRef<Promise<void> | null>(null)
   const [busy, setBusy] = useState(false)
   const [generating, setGenerating] = useState(asset.status === 'generating')
   const [voiceOpen, setVoiceOpen] = useState(false)
@@ -205,6 +214,7 @@ export default function AssetSidePanel({
   const moreBtnRef = useRef<HTMLButtonElement>(null)
   const moreMenuRef = useRef<HTMLDivElement>(null)
   const renameCancel = useRef(false)
+  const renameWrite = useRef<Promise<boolean> | null>(null)
   const audioUpload = useRef<HTMLInputElement>(null)
   const [imgRatio, setImgRatio] = useState<number | null>(null)
   const hlRef = useRef<HTMLDivElement>(null)
@@ -218,12 +228,17 @@ export default function AssetSidePanel({
       return true
     }
   })
-  const [genPref, setGenPref] = useState(readPref)
+  const localSheet = imageModel === SHEET_MODEL
+  const imageName = (imageLabel?.model === imageModel && imageLabel.name) || imageModel || '默认生图模型'
+  const [savedPref, setGenPref] = useState(readPref)
+  const genPref = localSheet ? { size: sheetSize, ratio: '16:9' } : savedPref
   /* grsai gpt-image 这类模型不按档位出图：档位换成「自动尺寸」（ComfyUI 工作流不受影响） */
   const sizeByModel = useSizeDecidedByModel(imageModel, !imageModel.startsWith('__comfy_workflow__'))
   /* B1：档位旁边标实际像素（「自适应」比例时由后端按素材类型定画幅，不标） */
   const sizePx = useImageSizePixels(imageModel, !imageModel.startsWith('__comfy_workflow__'))
-  const curPx = tierPixels(sizePx, genPref.size, genPref.ratio)
+  const curPx = localSheet
+    ? ({ '1K': '1536×864', '2K': '2048×1152', '4K': '3840×2160' } as Record<string, string>)[sheetSize]
+    : tierPixels(sizePx, genPref.size, genPref.ratio)
   const popRef = useRef<HTMLDivElement>(null)
   const popBoxRef = useRef<HTMLDivElement>(null)
   const qualityBtnRef = useRef<HTMLButtonElement>(null)
@@ -273,11 +288,11 @@ export default function AssetSidePanel({
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(GEN_PREF_KEY, JSON.stringify(genPref))
+      window.localStorage.setItem(GEN_PREF_KEY, JSON.stringify(savedPref))
     } catch {
       /* 隐私模式下写不了就算了 */
     }
-  }, [genPref])
+  }, [savedPref])
 
   useEffect(() => {
     if (!pop) return
@@ -340,7 +355,7 @@ export default function AssetSidePanel({
     if (original === null) return
     setPrompt((cur) => applyPreset(cur, preset))
     /* 构图预设大多是横向拼版；比例还在「自适应」时顺手切到预设建议的比例 */
-    if (preset?.ratio && !genPref.ratio) setGenPref((p) => ({ ...p, ratio: preset.ratio as string }))
+    if (!localSheet && preset?.ratio && !genPref.ratio) setGenPref((p) => ({ ...p, ratio: preset.ratio as string }))
     if (presetSync) void syncPresetToSameKind(preset)
   }
 
@@ -402,6 +417,10 @@ export default function AssetSidePanel({
       .then(() => get<{ prompt: string }>(`${path}/image-prompt`))
       .then((out) => {
         if (!active) return
+        if (typeof out?.prompt !== 'string') {
+          setPromptError(true)
+          return
+        }
         setPrompt(out.prompt)
         setOriginal(out.prompt)
       })
@@ -411,7 +430,7 @@ export default function AssetSidePanel({
     return () => {
       active = false
     }
-  }, [projectId, asset.id])
+  }, [projectId, asset.id, promptRetry])
 
   useEffect(() => {
     if (!generating) return
@@ -437,16 +456,19 @@ export default function AssetSidePanel({
     }
   }, [generating, projectId, asset.id])
 
-  async function persistPrompt(force = false) {
+  async function persistPrompt(text = prompt) {
+    if (restoring.current) return restoring.current
     const path = `/projects/${projectId}/assets/${asset.id}`
     const previous = promptWrites.get(path)
-    if (original === null || (!previous && !force && prompt === original)) return
-    if (previous?.text === prompt) return previous.done
+    if (original === null || (!previous && text === original)) return
+    if (previous?.text === text) return previous.done
     setSaveState('saving')
     const done = Promise.resolve(previous?.done).catch(() => undefined).then(async () => {
-      const out = await patch<{ asset: ProjectAsset }>(path, { image_prompt_override: prompt })
-      setOriginal(prompt)
+      const out = await patch<{ asset: ProjectAsset }>(path, { image_prompt_override: text })
+      const saved = text.trim() ? text : out.asset.prompt || ''
+      setOriginal(saved)
       if (promptWrites.get(path)?.done === done) {
+        if (!text.trim()) setPrompt(current => current === prompt ? saved : current)
         setSaveState('saved')
         onSaved(out.asset)
       }
@@ -456,9 +478,33 @@ export default function AssetSidePanel({
     }).finally(() => {
       if (promptWrites.get(path)?.done === done) promptWrites.delete(path)
     })
-    promptWrites.set(path, { text: prompt, done })
+    promptWrites.set(path, { text, done })
     return done
   }
+
+  async function restorePrompt() {
+    setBusy(true)
+    try {
+      restoring.current = persistPrompt('')
+      await restoring.current
+    } catch (error) {
+      setSaveState('idle')
+      toast.err(errText('恢复提示词', error))
+    } finally {
+      restoring.current = null
+      setBusy(false)
+    }
+  }
+
+  useImperativeHandle(saveBeforeLeave, () => async () => {
+    const pendingName = renameWrite.current
+    try {
+      await persistPrompt()
+      return !pendingName || await pendingName
+    } catch {
+      return false
+    }
+  })
 
   const flushOnLeave = useRef(() => {})
   flushOnLeave.current = () => {
@@ -477,10 +523,14 @@ export default function AssetSidePanel({
   }, [prompt, original])
 
   async function generate() {
+    if (localSheet && asset.ref_urls?.length) {
+      toast.push('此角色有参考图，请切换支持参考图的模型')
+      return
+    }
     if (asset.image_url) {
       const yes = await ask.confirm({
         title: `重新生成「${asset.name}」？`,
-        body: '会按当前提示词重新出一张图，并替换现在这张。',
+        body: localSheet ? `将用本地 Krea2 生成 ${sheetSize} 角色设定板并替换当前图片。` : `将用「${imageName}」按当前提示词重新生成并替换当前图片。`,
         okText: '重新生成',
         danger: true,
       })
@@ -488,7 +538,7 @@ export default function AssetSidePanel({
     }
     setBusy(true)
     try {
-      await persistPrompt(true)
+      await persistPrompt()
       const q = new URLSearchParams()
       if (imageModel) q.set('model_str', imageModel)
       q.set('size', genPref.size)
@@ -662,14 +712,16 @@ export default function AssetSidePanel({
   async function rename(next: string) {
     setRenaming(false)
     const name = next.trim().slice(0, 60)
-    if (!name || name === asset.name) return
+    if (!name || name === asset.name) return true
     setBusy(true)
     try {
       const out = await patch<{ asset: ProjectAsset }>(`/projects/${projectId}/assets/${asset.id}`, { name })
       onSaved(out.asset)
       toast.ok('已改名')
+      return true
     } catch (e) {
       toast.err(errText('改名', e))
+      return false
     } finally {
       setBusy(false)
     }
@@ -818,6 +870,7 @@ export default function AssetSidePanel({
         </div>
         <textarea
           className="sh-side-prompt"
+          aria-label="素材提示词"
           value={prompt}
           maxLength={16000}
           autoFocus={big}
@@ -836,7 +889,7 @@ export default function AssetSidePanel({
               void generate()
             }
           }}
-          placeholder={promptError ? '提示词加载失败，请重新选择这个素材' : original === null ? '正在加载生图提示词…' : '写下这个素材的外观、服装、材质和风格要求…'}
+          placeholder={promptError ? '暂时无法读取提示词，请重试' : original === null ? '正在加载生图提示词…' : '写下这个素材的外观、服装、材质和风格要求…'}
         />
       </div>
     )
@@ -885,7 +938,7 @@ export default function AssetSidePanel({
             {!working ? (
               <div className="acts">
                 <button type="button" className="pri" disabled={!canGenerate} onClick={() => void generate()}
-                  title={canGenerate ? '按提示词生成一张形象图（会调用出图模型，花一次出图的钱）' : !prompt.trim() ? '先写好提示词再生成' : original === null ? '提示词还在加载，稍等' : '正在处理上一步，稍等'}>
+                  title={canGenerate && localSheet ? '本地生成角色三视图与近景' : canGenerate ? '按提示词生成一张形象图（会调用出图模型，花一次出图的钱）' : !prompt.trim() ? '先写好提示词再生成' : original === null ? '提示词还在加载，稍等' : '正在处理上一步，稍等'}>
                   <IconSpark size={13} />
                   生成形象图
                 </button>
@@ -1079,7 +1132,7 @@ export default function AssetSidePanel({
                   setRenaming(false)
                   return
                 }
-                void rename(e.currentTarget.value)
+                renameWrite.current = rename(e.currentTarget.value).finally(() => { renameWrite.current = null })
               }}
             />
           ) : (
@@ -1155,14 +1208,22 @@ export default function AssetSidePanel({
                   ? '有改动，停笔后自动保存'
                   : saveState === 'saved'
                     ? '已自动保存'
-                    : '自动保存 · Ctrl+Enter 生成'}
+                    : asset.prompt_customized ? '自定义提示词' : '自动保存 · Ctrl+Enter 生成'}
         </span>
-        {saveState === 'error' ? (
-          <button type="button" className="retry" onClick={() => void persistPrompt(true).catch((e) => toast.err(errText('保存提示词', e)))}>
+        {promptError ? (
+          <button type="button" className="retry" onClick={() => setPromptRetry(n => n + 1)}>
+            重新加载提示词
+          </button>
+        ) : saveState === 'error' ? (
+          <button type="button" className="retry" onClick={() => void persistPrompt().catch((e) => toast.err(errText('保存提示词', e)))}>
             重试
           </button>
         ) : null}
         <span className="sf-grow" />
+        {asset.prompt_customized && saveState !== 'error' && (
+          <ResetAssetPrompt disabled={busy || working || original === null || saveState === 'saving'}
+            onReset={() => void restorePrompt()} />
+        )}
         {prompt ? <span className="len">{prompt.length} 字</span> : null}
         <button type="button" className="expand" disabled={original === null} onClick={() => setBigEdit(true)} title="在大窗口里编辑提示词">
           <IconExpand size={12} />
@@ -1176,7 +1237,9 @@ export default function AssetSidePanel({
             scene="image_generation"
             value={imageModel}
             onChange={onImageModel}
-            autoDefault={false}
+            onSelectedLabel={name => onImageLabel?.({ model: imageModel, name })}
+            autoDefault="scene"
+            preserveUnavailable
             includeComfyWorkflows
             dark
             menuWidth={280}
@@ -1220,7 +1283,7 @@ export default function AssetSidePanel({
           type="button"
           className="sh-side-gen"
           disabled={busy || working || original === null || !prompt.trim()}
-          title={working ? '正在生成，完成后自动显示' : !prompt.trim() ? '先写好提示词再生成' : original === null ? '提示词还在加载，稍等' : busy ? '正在处理上一步，稍等' : '按当前提示词生成（Ctrl+Enter；会调用出图模型，花一次出图的钱）'}
+          title={working ? '正在生成，完成后自动显示' : !prompt.trim() ? '先写好提示词再生成' : original === null ? '提示词还在加载，稍等' : busy ? '正在处理上一步，稍等' : localSheet ? '本地生成角色三视图与近景（Ctrl+Enter）' : '按当前提示词生成（Ctrl+Enter；会调用出图模型，花一次出图的钱）'}
           onClick={() => void generate()}
         >
           {working ? '生成中…' : '生成素材图'}
@@ -1246,13 +1309,16 @@ export default function AssetSidePanel({
                 <div className="sh-pop-seg">
                   {QUALITIES.map((q) => (
                     <button key={q} type="button" className={genPref.size === q ? 'on' : ''}
-                      title={tierTitle(sizePx, q, genPref.ratio) || undefined}
-                      onClick={() => setGenPref((p) => ({ ...p, size: q }))}>{q}</button>
+                      title={localSheet ? undefined : tierTitle(sizePx, q, genPref.ratio) || undefined}
+                      onClick={() => localSheet ? setSheetSize(q) : setGenPref((p) => ({ ...p, size: q }))}>{q}</button>
                   ))}
                 </div>
                 {curPx ? <div className="sh-pop-note">{genPref.size} · {genPref.ratio} 实际出图 {curPx}</div> : null}
               </>
             )}
+            {localSheet ? (
+              <div className="sh-pop-note">文生图 · 16:9 近景＋三视图。沿用项目风格提示词，不接收参考图。4K 使用原生 2K 分块重绘及固定区域面部细化。</div>
+            ) : <>
             <div className="sh-pop-t">比例</div>
             <div className="sh-ratio-wrap">
               <button type="button" className={`sh-ratio-auto${!genPref.ratio ? ' on' : ''}`}
@@ -1272,6 +1338,7 @@ export default function AssetSidePanel({
               </div>
             </div>
             {!sizeByModel && <div className="sh-pop-note">画质越高出图越慢；部分图片模型不支持 4K 或极端比例，会自动回退。</div>}
+            </>}
           </div>,
           document.body,
         ) : null}

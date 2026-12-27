@@ -137,6 +137,25 @@ def test_dialogue_coverage_accepts_split_lines_and_asset_tokens():
     assert comic._storyboard_dialogue_issues("沈砚：别动！\n沈砚：别动！", ["沈砚：别动！"])
 
 
+@pytest.mark.parametrize(("source", "altered", "owner"), [
+    ("宋安（心声）：她知道了。", "梁宁（心声）：她知道了。", "宋安"),
+    ("宋安（心声）：她知道了。", "旁白：她知道了。", "宋安"),
+    ("宋安（心声）：她知道了。", "宋安：她知道了。", "宋安"),
+    ("宋安（画外音）：她知道了。", "宋安（心声）：她知道了。", "宋安"),
+    ("火车广播：前方到站。", "旁白：前方到站。", "火车广播"),
+    ("宋安（心声）：快走！\n梁宁（心声）：快走！", "宋安（心声）：快走！\n宋安（心声）：快走！", "梁宁"),
+])
+def test_storyboard_keeps_voice_owner_and_channel(source, altered, owner):
+    issues = comic._storyboard_dialogue_issues(source, [altered])
+    assert len(issues) == 1 and owner in issues[0]
+
+
+def test_storyboard_allows_equivalent_split_inner_lines():
+    assert not comic._storyboard_dialogue_issues("【镜头2】【OS】宋安：她知道了。得赶紧走。", [
+        "宋安（心声）：她知道了。", "宋安：（内心独白）得赶紧走。",
+    ])
+
+
 def test_scene_change_does_not_heal_a_hand_wound_but_time_jump_can_reset_it():
     previous = [{"end_state": {"characters": [
         {"character_name": "裴执", "injury": "右掌血口", "left_hand": "剪刀"},

@@ -1,5 +1,6 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import { enterDemoWorkspace } from './auth'
+import { silentTrack } from './silentTrack'
 
 for (const legacyBackend of [false, true]) {
 test(`inserts, appends and deletes storyboard clips while retaining timeline position (${legacyBackend ? 'legacy API' : 'bulk API'})`, async ({ page }) => {
@@ -111,7 +112,7 @@ test(`inserts, appends and deletes storyboard clips while retaining timeline pos
   await card(4).press('Enter')
   await expect(current).toHaveAccessibleName(/^片段 4，/)
   await manage('按剧本重拆本集')
-  await page.getByRole('button', { name: '仍然拆', exact: true }).click()
+  await expect(page.getByRole('dialog')).toContainText('还没选视频模型')
   await page.getByRole('dialog').getByRole('button', { name: '重新生成', exact: true }).click()
   await expect.poll(() => remakeRequested).toBe(true)
 })
@@ -129,7 +130,7 @@ test('portrait preview uses the actual video ratio in a landscape project', asyn
     id: shot.clip_id, index: 1, duration_sec: 5, source_segment_ids: [shot.id],
     title: '分镜', prompt: '已有提示词', video_url: shot.video_url, video_status: 'ready',
   }
-  await page.route('**/preview-fixture.mp4', (route) => route.fulfill({ status: 204 }))
+  await page.route('**/preview-fixture.mp4', route => route.fulfill({ contentType: 'audio/wav', body: silentTrack(5) }))
   await page.route('**/api/v1/**', (route) => {
     const path = new URL(route.request().url()).pathname
     if (path.endsWith('/auth/me')) return route.fulfill({ json: { user: { id: 'ui-test', role: 'admin' } } })
@@ -144,29 +145,32 @@ test('portrait preview uses the actual video ratio in a landscape project', asyn
   const player = page.getByLabel('分镜播放器')
   const frame = player.locator('.sf-player')
   const column = page.locator('.sf-preview-column')
-  await expect(column).toHaveCSS('display', 'flex')
-  const landscape = (await frame.boundingBox())!
-  expect(landscape.width / landscape.height).toBeCloseTo(16 / 9, 2)
+  const ratio = () => player.evaluate(el => Number(getComputedStyle(el).getPropertyValue('--sf-ar')))
+  const video = player.locator('video[src]').first()
+  await expect(video).toHaveJSProperty('duration', 5)
+  expect(await ratio()).toBeCloseTo(16 / 9)
+  await expect(video).toHaveCSS('object-fit', 'contain')
   await player.locator('video[src]').first().evaluate((video) => {
     Object.defineProperties(video, { videoWidth: { value: 720 }, videoHeight: { value: 1280 } })
     video.dispatchEvent(new Event('loadedmetadata'))
   })
-  await expect(column).toHaveCSS('display', 'grid')
+  await expect.poll(ratio).toBeCloseTo(9 / 16)
+  await expect(player).toHaveClass(/is-portrait/)
   const desktop = (await frame.boundingBox())!
   expect(desktop.height).toBeGreaterThan(370)
-  expect(desktop.width / desktop.height).toBeCloseTo(9 / 16, 2)
+  await expect(video).toHaveCSS('object-fit', 'contain')
   await expect(player.locator('.sf-fbar')).toBeInViewport()
-  await expect(column.getByRole('button', { name: '历史版本' })).toBeInViewport()
-  await player.locator('.sf-player-zoom').click()
-  await expect(column).toHaveCSS('display', 'flex')
-  expect((await frame.boundingBox())!.height).toBeGreaterThan(330)
+  await expect(column.getByText('视频结果', { exact: true })).toBeInViewport()
 
   await page.setViewportSize({ width: 390, height: 844 })
-  await frame.scrollIntoViewIfNeeded()
+  await column.evaluate(el => el.scrollIntoView({ block: 'center' }))
   const mobile = (await frame.boundingBox())!
-  expect(mobile.width).toBeGreaterThan(200)
+  expect(mobile.height).toBeGreaterThan(500)
   expect(mobile.x + mobile.width).toBeLessThanOrEqual(390)
-  expect(mobile.width / mobile.height).toBeCloseTo(9 / 16, 2)
+  expect(await ratio()).toBeCloseTo(9 / 16)
+  await expect(video).toHaveCSS('object-fit', 'contain')
+  await expect(player.locator('.sf-fbar')).toBeInViewport({ ratio: 1 })
+  await expect(column.getByText('视频结果', { exact: true })).toBeInViewport()
 })
 
 test('asset categories stay clear of model controls and support keyboard selection', async ({ page }, testInfo) => {
@@ -188,29 +192,75 @@ test('asset categories stay clear of model controls and support keyboard selecti
       await route.fulfill({ json: { items: [], count: 0, entries: [], models: [], routes: [] } })
     }
   })
+  let online = false
+  await page.route('**/image-prompt', route => route.fulfill({ json: online ? { prompt: '雨中车站' } : {} }))
+  await page.setViewportSize({ width: 1536, height: 900 })
   await page.goto(`/comic/${id}`)
-  const toolbar = page.locator('.sf-workbench-asset-toolbar')
-  const categories = toolbar.getByRole('group', { name: '资产分类' })
-  const model = toolbar.locator('.sf-workbench-model-slot')
+  const toolbar = page.locator('.sh-assets-bar')
+  const categories = toolbar.getByRole('group', { name: '素材分类' })
+  const model = page.locator('.sh-side-foot .sh-pill-model')
   const scene = categories.getByRole('button', { name: /场景/ })
   await expect(categories.getByRole('button', { name: /角色/ })).toHaveAttribute('aria-pressed', 'true')
-  await expect(page.getByText('已配音', { exact: true })).toBeVisible()
-  await expect(page.getByText('已生成', { exact: true })).toHaveCount(0)
-  await scene.focus()
-  await page.keyboard.press('Space')
-  await expect(scene).toHaveAttribute('aria-pressed', 'true')
-  await expect(toolbar.getByRole('button', { name: '新建场景' })).toBeVisible()
-
+  await expect(page.getByText(/配音 1\/1/)).toBeVisible()
+  const prompt = page.getByRole('textbox', { name: '素材提示词' })
+  await expect(prompt).toBeDisabled()
+  const retry = page.getByRole('button', { name: '重新加载提示词' })
+  await expect(retry).toBeVisible()
+  online = true
+  await retry.click()
+  await expect(prompt).toHaveValue('雨中车站')
+  await expect(prompt).toBeEnabled()
   for (const width of [1536, 1050, 390]) {
     await page.setViewportSize({ width, height: 900 })
     const tabs = (await categories.boundingBox())!
-    const slot = (await model.boundingBox())!
-    expect(tabs.x + tabs.width <= slot.x || tabs.y + tabs.height <= slot.y).toBe(true)
     expect(tabs.x + tabs.width).toBeLessThanOrEqual(width)
-    expect(slot.x + slot.width).toBeLessThanOrEqual(width)
+    if (width > 760) {
+      const slot = (await model.boundingBox())!
+      expect(tabs.x + tabs.width <= slot.x || tabs.y + tabs.height <= slot.y).toBe(true)
+      expect(slot.x + slot.width).toBeLessThanOrEqual(width)
+    } else {
+      await expect(model).toBeHidden()
+    }
     await toolbar.screenshot({ path: testInfo.outputPath(`asset-toolbar-${width}.png`) })
   }
+  await scene.focus()
+  await page.keyboard.press('Space')
+  await expect(scene).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: /新建场景/ })).toBeVisible()
 })
+
+async function workspaceSample(page: Page, stage = 'video') {
+  const id = 'e2e-story-workspace'
+  const episodes = Array.from({ length: 20 }, (_, index) => ({
+    id: 'ep-' + index, index: index + 1, title: '站台重逢 ' + (index + 1),
+    project_id: id, status: 'ready', script_text: '列车进站，旅客下车。'.repeat(20),
+  }))
+  const shot = {
+    id: 's1', index: 1, clip_id: 'c1', clip_index: 1, episode_id: episodes[0].id, project_id: id,
+    body: '林一：车来了。', duration_sec: 12, status: 'ready', video_url: '/static/workspace-sample.mp4',
+  }
+  const clips = [{
+    id: shot.clip_id, index: 1, project_id: id, episode_id: shot.episode_id, duration_sec: 12,
+    source_segment_ids: [shot.id], video_status: 'ready', video_url: shot.video_url, prompt: '站台上，林一等车。',
+  }]
+  const project = { id, title: '车站', config: { stage, ratio: '16:9' } }
+  const actor = { id: 'actor', kind: 'character', name: '林一', status: 'ready', description: '旅客',
+    image_url: '/comic-styles/cinematic-realism.webp', ref_urls: [], episode_indexes: [1] }
+  await page.route('**/api/v1/**', route => {
+    const path = new URL(route.request().url()).pathname
+    const json = path.endsWith('/auth/me') ? { user: { id: 'ui-test', role: 'admin' } }
+      : path.endsWith('/projects/' + id) ? { project }
+      : path.endsWith('/stage') ? { project: { ...project, config: route.request().postDataJSON() } }
+      : path.endsWith('/script') ? { summary: { logline: '站台上的相遇' }, raw_text: '旅客下车。', episodes, characters: [] }
+      : path.endsWith('/assets') ? { items: [actor] }
+      : path.endsWith('/image-prompt') ? { prompt: '黑发青年，浅色上衣。' }
+      : path.endsWith('/fragments') ? { items: [shot], clips, episode: episodes[0] }
+      : { items: [], entries: [], models: [], routes: [] }
+    return route.fulfill({ json })
+  })
+  await page.route('**/workspace-sample.mp4', r => r.fulfill({ contentType: 'audio/wav', body: silentTrack(12) }))
+  return '/comic/' + id + (stage === 'video' ? '?episode=ep-0' : '')
+}
 
 test('workspace keeps bundled media, preview controls and menus usable', async ({ page }) => {
   const pageErrors: string[] = []
@@ -225,82 +275,20 @@ test('workspace keeps bundled media, preview controls and menus usable', async (
     expect((await response.body()).byteLength).toBeGreaterThan(100)
   }
 
-  await enterDemoWorkspace(page)
-  const project = await page.evaluate(async () => {
-    const token = localStorage.getItem('sf_token') || ''
-    const response = await fetch('/api/v1/projects?limit=50', {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-    if (!response.ok) throw new Error(`projects failed: ${response.status}`)
-    const data = (await response.json()) as {
-      items: Array<{ id: string; comic_card?: { fragment_ready?: number } }>
-    }
-    return data.items.find((item) => (item.comic_card?.fragment_ready || 0) > 0)
-  })
-  if (!project) test.skip(true, 'requires a seeded project with rendered fragments')
-
-  await page.goto(`/comic/${project!.id}`)
-  await expect(page.locator('.sf-comic')).toBeVisible()
-  await expect(page.locator('.sf-top-sub')).toHaveCount(0)
-  await expect(page.locator('.sf-nextbar')).toHaveCount(0)
-
-  await page.locator('.sf-stage-list .sf-step').nth(2).click()
-  const episodeCards = page.locator('.sf-ep-card')
-  await expect(episodeCards.first()).toBeVisible()
-  const readyEpisode = episodeCards.filter({ hasText: /[1-9]\d*\/\d+ 片段/ }).first()
-  await expect(readyEpisode).toBeVisible()
-  await readyEpisode.click()
-
-  const assetCard = page.locator(
-    '.sf-comic-video .sf-manual-body > .sf-col:first-child > .sf-card:last-child',
-  )
-  await expect(assetCard).toBeVisible()
-  const [assetCardBox, footerBox] = await Promise.all([
-    assetCard.boundingBox(),
-    page.locator('.sf-footerbar').boundingBox(),
-  ])
-  expect(assetCardBox).not.toBeNull()
-  expect(footerBox).not.toBeNull()
-  expect(assetCardBox!.y + assetCardBox!.height).toBeLessThanOrEqual(footerBox!.y)
-  await page.screenshot({
-    path: 'test-results/workspace-assets-fit-1536x1024.png',
-    fullPage: true,
-  })
-
-  const zoom = page.locator('.sf-player-zoom')
-  const split = page.locator('.sf-clip-split')
-  const player = split.locator('.sf-player')
-  await expect(zoom).toHaveAttribute('aria-pressed', 'false')
-  const before = (await player.boundingBox())!
-  await zoom.click()
-  await expect(split).toHaveClass(/is-preview-expanded/)
-  await expect(zoom).toHaveAttribute('aria-pressed', 'true')
-  await expect(page.locator('.sf-lightbox')).toHaveCount(0)
-  const expanded = (await player.boundingBox())!
-  expect(expanded.width).toBeGreaterThanOrEqual(before.width - 1)
-  await zoom.click()
-  await expect(split).not.toHaveClass(/is-preview-expanded/)
-  await expect(zoom).toHaveAttribute('aria-pressed', 'false')
-  expect((await player.boundingBox())!.width).toBeCloseTo(before.width, 0)
-
-  await page.locator('.sf-stage-list .sf-step').nth(1).click()
-  const steps = page.locator('.sf-stage-list .sf-step')
-  await expect(steps.nth(0)).toHaveClass(/done/)
-  await expect(steps.nth(1)).toHaveClass(/on/)
-  await expect(steps.nth(2)).not.toHaveClass(/done|on/)
-  await expect(page.locator('.sf-project-progress')).toContainText('资产提取')
-  await expect(page.locator('.sf-project-progress')).toContainText('2 / 3')
-  const [doneColor, currentColor] = await steps.evaluateAll((items) =>
-    items.slice(0, 2).map((item) => getComputedStyle(item).color),
-  )
-  expect(doneColor).not.toBe(currentColor)
-  const assetGrid = page.locator('.sf-workbench-assets')
-  await expect(assetGrid).toBeVisible()
-  await assetGrid.locator('.sf-asset-body').first().click()
-  const modal = page.locator('.sf-modal')
+  await page.setViewportSize({ width: 1536, height: 1024 })
+  await page.goto(await workspaceSample(page))
+  const manual = page.locator('.sf-manual-body')
+  await expect(manual).toBeVisible()
+  await expect(page.locator('.sh-ed-left').getByRole('button', { name: '林一', exact: true })).toBeInViewport()
+  await expect(page.locator('.sf-player video.on')).toHaveJSProperty('duration', 12)
+  await expect(page.locator('.sf-fbar')).toBeInViewport()
+  await expect(page.locator('.sf-timeline')).toBeInViewport()
+  await page.getByRole('button', { name: '审片标记' }).click()
+  const modal = page.getByRole('dialog', { name: /审片标记/ })
   await expect(modal).toBeVisible()
-  await modal.getByTitle('选择模型').click()
-
+  await page.keyboard.press('Escape')
+  await expect(modal).toHaveCount(0)
+  await page.locator('.sh-ws-ep button').first().click()
   const menu = page.locator('.sf-cs-menu-portal')
   await expect(menu).toBeVisible()
   const menuPosition = await menu.evaluate((element) => {
@@ -322,120 +310,89 @@ test('workspace keeps bundled media, preview controls and menus usable', async (
   expect(menuPosition.bottom).toBeLessThanOrEqual(menuPosition.viewportHeight)
 
   expect(pageErrors).toEqual([])
-  await page.screenshot({
-    path: 'test-results/workspace-details-1536x1024.png',
-    fullPage: true,
-  })
+  await expect(menu.getByRole('option')).toHaveCount(20)
+  await page.keyboard.press('Escape')
+  await expect(menu).toHaveCount(0)
 })
 
-test('workspace marks completed, current and upcoming stages distinctly', async ({ page }) => {
-  await enterDemoWorkspace(page)
-  await page.getByRole('button', { name: '新建项目' }).first().click()
-  await page.getByPlaceholder('例：雨夜镇魂').fill(`步骤条验收 ${Date.now()}`)
-  await page.getByRole('button', { name: '创建画布' }).click()
-  await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
-  const projectId = page.url().match(/\/projects\/([^/]+)\/canvas/)?.[1] || ''
-  expect(projectId).not.toBe('')
+const projectTest = test.extend<{
+  project: { id: string; title: string; headers: { Authorization: string }; config: { clip_qa: boolean } }
+}>({
+  project: async ({ page }, use) => {
+    await enterDemoWorkspace(page)
+    const token = await page.evaluate(() => localStorage.getItem('sf_token') || '')
+    const headers = { Authorization: 'Bearer ' + token }
+    const created = await page.request.post('/api/v1/projects', {
+      headers, data: { title: '工作台验收 ' + Date.now() },
+    })
+    expect(created.ok()).toBe(true)
+    const { project } = await created.json()
+    try {
+      await use({ ...project, headers })
+    } finally {
+      await page.request.delete('/api/v1/projects/' + project.id, { headers })
+    }
+  },
+})
 
-  await page.goto(`/comic/${projectId}`)
-  await expect(page.locator('.sf-comic')).toBeVisible()
-  const steps = page.locator('.sf-stage-list .sf-step')
+projectTest('workspace marks completed, current and upcoming stages distinctly', async ({ page, project }) => {
+  await page.goto('/comic/' + project.id)
+  const steps = page.locator('.sh-ws-step')
   await steps.nth(1).click()
-  await expect(steps.nth(0)).toHaveClass(/done/)
-  await expect(steps.nth(1)).toHaveClass(/on/)
-  await expect(steps.nth(2)).not.toHaveClass(/done|on/)
-  await expect(page.locator('.sf-project-progress')).toContainText('资产提取')
-  await expect(page.locator('.sf-project-progress')).toContainText('2 / 3')
-  const [doneColor, currentColor] = await steps.evaluateAll((items) =>
-    items.slice(0, 2).map((item) => getComputedStyle(item).color),
-  )
-  expect(doneColor).not.toBe(currentColor)
+  await expect(steps.nth(0)).toHaveClass(/\bdone\b/)
+  await expect(steps.nth(1)).toHaveAttribute('aria-current', 'step')
+  await expect(steps.nth(2)).not.toHaveClass(/\b(done|on)\b/)
+  const colors = await steps.evaluateAll(items => items.map(item => getComputedStyle(item).color))
+  expect(colors[0]).not.toBe(colors[1])
 
-  const footer = page.locator('.sf-footerbar')
-  const footerTop = (await footer.boundingBox())?.y
-  expect(footerTop).not.toBeUndefined()
-  const assetTabs = page.locator('.sf-asset-tabs .sf-tab')
+  const footer = page.locator('.sh-footbar')
+  await expect(footer).toBeVisible()
+  const top = (await footer.boundingBox())!.y
+  const tabs = page.getByRole('group', { name: '素材分类' }).getByRole('button')
   for (const index of [1, 2, 0]) {
-    await assetTabs.nth(index).click()
-    await expect(assetTabs.nth(index)).toHaveClass(/on/)
-    await expect
-      .poll(async () => Math.abs(((await footer.boundingBox())?.y || 0) - (footerTop || 0)))
-      .toBeLessThan(1)
+    await tabs.nth(index).click()
+    await expect(tabs.nth(index)).toHaveAttribute('aria-pressed', 'true')
+    await expect.poll(async () => Math.abs((await footer.boundingBox())!.y - top)).toBeLessThan(1)
   }
-
-  await page.screenshot({
-    path: 'test-results/workspace-stepper-1536x1024.png',
-    fullPage: true,
-  })
-
-  const token = await page.evaluate(() => localStorage.getItem('sf_token') || '')
-  await page.evaluate(
-    async ({ id, authToken }) => {
-      await fetch(`/api/v1/projects/${id}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${authToken}` },
-      })
-    },
-    { id: projectId, authToken: token },
-  )
+  await steps.nth(2).click()
+  await expect(page.getByText('还没有分集', { exact: true })).toHaveCount(1)
+  await expect(page.getByRole('button', { name: '都已拆完' })).toHaveCount(0)
+  await page.getByRole('button', { name: '前往故事设定' }).click()
+  await expect(steps.first()).toHaveAttribute('aria-current', 'step')
+  await expect(page.getByRole('button', { name: '粘贴或上传剧本' })).toBeVisible()
 })
 
-test('project cards restore the last project view and workspace step', async ({ page }) => {
-  await enterDemoWorkspace(page)
-  const projectName = `视图记忆验收 ${Date.now()}`
-  await page.getByRole('button', { name: '新建项目' }).first().click()
-  await page.getByPlaceholder('例：雨夜镇魂').fill(projectName)
-  await page.getByRole('button', { name: '创建画布' }).click()
-  await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
-
-  const projectId = page.url().match(/\/projects\/([^/]+)\/canvas/)?.[1] || ''
-  expect(projectId).not.toBe('')
-  const token = await page.evaluate(() => localStorage.getItem('sf_token') || '')
-  const createdProject = await page.request.get(`/api/v1/projects/${projectId}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  })
-  expect(createdProject.ok()).toBe(true)
-  expect((await createdProject.json()).project.config.clip_qa).toBe(false)
-
-  await page.getByRole('tab', { name: '成片工作台' }).click()
-  await expect(page).toHaveURL(new RegExp(`/comic/${projectId}`))
-  await page.locator('.sf-stage-list .sf-step').nth(2).click()
-  await expect(page.locator('.sf-stage-list .sf-step').nth(2)).toHaveClass(/on/)
-
-  await page.getByRole('link', { name: '项目' }).click()
-  await expect(page).toHaveURL(/\/projects$/)
-  const projectCard = page.locator('.sf-project-card').filter({ hasText: projectName })
-  await expect(projectCard).toContainText('继续制作')
-  await projectCard.click()
-  await expect(page).toHaveURL(new RegExp(`/comic/${projectId}`))
-  await expect(page.locator('.sf-stage-list .sf-step').nth(2)).toHaveClass(/on/)
-
-  await page.getByRole('tab', { name: '画布', exact: true }).click()
-  await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/canvas`))
-  await page.getByRole('button', { name: '返回项目' }).click()
-  await projectCard.click()
-  await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/canvas`))
-
-  await page.request.delete(`/api/v1/projects/${projectId}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  })
+projectTest('project cards restore the last project view and workspace step', async ({ page, project }) => {
+  expect(project.config.clip_qa).toBe(false)
+  const card = page.getByRole('link', { name: project.title, exact: true })
+  const canvas = '/projects/' + project.id + '/canvas'
+  await page.goto('/projects?list=1')
+  await card.getByRole('button', { name: '工作台', exact: true }).click()
+  const step = page.locator('.sh-ws-step').nth(2)
+  const saved = page.waitForResponse(r => r.url().endsWith('/' + project.id + '/stage'))
+  await step.click()
+  expect((await saved).ok()).toBe(true)
+  await page.getByRole('button', { name: /剧本项目/ }).click()
+  await card.click({ position: { x: 20, y: 20 } })
+  await expect(page).toHaveURL(new RegExp('/comic/' + project.id))
+  await expect(step).toHaveAttribute('aria-current', 'step')
+  await page.getByRole('button', { name: /剧本项目/ }).click()
+  await card.getByRole('button', { name: '画布', exact: true }).click()
+  await expect(page).toHaveURL(new RegExp(canvas))
+  await page.getByRole('button', { name: /回到项目列表/ }).click()
+  await card.focus()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(new RegExp(canvas))
 })
 
-test('workspace voice count follows the current project assets', async ({ page }) => {
-  await enterDemoWorkspace(page)
-  await page.getByRole('button', { name: '新建项目' }).first().click()
-  await page.getByPlaceholder('例：雨夜镇魂').fill(`配音统计验收 ${Date.now()}`)
-  await page.getByRole('button', { name: '创建画布' }).click()
-  await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
-  const projectId = page.url().match(/\/projects\/([^/]+)\/canvas/)?.[1] || ''
-  expect(projectId).not.toBe('')
-  const token = await page.evaluate(() => localStorage.getItem('sf_token') || '')
-  const headers = { Authorization: `Bearer ${token}` }
-
-  await page.goto(`/comic/${projectId}`)
-  await expect(page.locator('.sf-comic')).toBeVisible()
-  await page.locator('.sf-stage-list .sf-step').nth(1).click()
-  await expect(page.locator('.sf-stage-list .sf-step').nth(1)).toHaveClass(/on/)
+projectTest('workspace voice count follows the current project assets', async ({ page, project }) => {
+  const { id: projectId, headers } = project
+  await page.goto('/comic/' + projectId)
+  const assets = page.locator('.sh-ws-step').nth(1)
+  const saved = page.waitForResponse(r => r.url().endsWith('/' + projectId + '/stage'))
+  await assets.click()
+  expect((await saved).ok()).toBe(true)
+  await expect(assets).toHaveAttribute('aria-current', 'step')
 
   const created = await page.request.post(`/api/v1/projects/${projectId}/assets`, {
     headers,
@@ -462,39 +419,20 @@ test('workspace voice count follows the current project assets', async ({ page }
   expect(patched.ok()).toBe(true)
 
   await page.reload()
-  await expect(page.locator('.sf-stage-list .sf-step').nth(1)).toHaveClass(/on/)
-  await expect(page.locator('.sf-footerbar')).toContainText('配音 1/1')
-
-  await page.request.delete(`/api/v1/projects/${projectId}`, { headers })
+  await expect(assets).toHaveAttribute('aria-current', 'step')
+  await expect(page.locator('.sh-footbar')).toContainText('配音 1/1')
 })
 
 test('workspace scrolls when the pointer is over the right-side blank area', async ({ page }) => {
-  await enterDemoWorkspace(page)
-  const projects = await page.evaluate(async () => {
-    const token = localStorage.getItem('sf_token') || ''
-    const response = await fetch('/api/v1/projects?limit=100', {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-    return ((await response.json()) as {
-      items: Array<{ id: string; comic_card?: { episode_count?: number } }>
-    }).items
-  })
-  const project = projects.find((item) => (item.comic_card?.episode_count || 0) > 0)
-  if (!project) test.skip(true, 'requires a seeded project with scripts')
-
-  await page.goto(`/comic/${project!.id}`)
-  await expect(page.locator('.sf-comic')).toBeVisible()
-  await page.locator('.sf-stage-list .sf-step').first().click()
-  await expect(page.locator('.sf-stage-list .sf-step').first()).toHaveClass(/on/)
-  const scroller = page.locator('.sf-scroll')
-  await expect
-    .poll(() => scroller.evaluate((element) => element.scrollHeight > element.clientHeight))
-    .toBe(true)
-
-  const viewport = page.viewportSize()!
-  await page.mouse.move(viewport.width - 20, Math.floor(viewport.height / 2))
-  await page.mouse.wheel(0, 520)
-  await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
+  await page.setViewportSize({ width: 1440, height: 660 })
+  await page.goto(await workspaceSample(page, 'script'))
+  const scroller = page.locator('.sf-scroll.sh-ws')
+  await expect(page.locator('.sh-ws-step').first()).toHaveAttribute('aria-current', 'step')
+  await expect.poll(() => scroller.evaluate(el => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0)
+  await page.mouse.move(1410, 340)
+  await page.mouse.wheel(0, 400)
+  await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeGreaterThan(0)
+  await expect(page.locator('.sh-footbar')).toBeInViewport()
 })
 
 test.describe('mobile workspace scrolling', () => {
@@ -505,41 +443,11 @@ test.describe('mobile workspace scrolling', () => {
   })
 
   test('touch scrolling reaches the bottom of the shot workspace', async ({ page }) => {
-    await enterDemoWorkspace(page)
-    const projects = await page.evaluate(async () => {
-      const token = localStorage.getItem('sf_token') || ''
-      const response = await fetch('/api/v1/projects?limit=100', {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-      return ((await response.json()) as {
-        items: Array<{
-          id: string
-          comic_card?: { episode_count?: number; fragment_ready?: number }
-        }>
-      }).items
-    })
-    const project =
-      projects.find(
-        (item) =>
-          (item.comic_card?.episode_count || 0) > 0 &&
-          (item.comic_card?.fragment_ready || 0) > 0,
-      ) || projects.find((item) => (item.comic_card?.episode_count || 0) > 0)
-    if (!project) test.skip(true, 'requires a seeded project with scripts')
-
-    await page.goto(`/comic/${project!.id}`)
-    await expect(page.locator('.sf-comic')).toBeVisible()
-    await page.locator('.sf-stage-list .sf-step').nth(2).click()
-    const episodeCards = page.locator('.sf-ep-card')
-    await expect(episodeCards.first()).toBeVisible()
-    const readyEpisode = episodeCards
-      .filter({ hasText: /[1-9]\d*\/\d+ 片段/ })
-      .first()
-    await (await readyEpisode.count() ? readyEpisode : episodeCards.first()).click()
-    await expect(page.locator('.sf-manual-body')).toBeVisible()
-
-    const footer = page.locator('.sf-footerbar')
-    expect((await footer.boundingBox())!.y).toBeGreaterThan(844)
-    await expect(footer).toHaveCSS('position', 'static')
+    await page.goto(await workspaceSample(page))
+    const bottom = page.locator('.sf-preview-column').getByRole('button', { name: '审片标记' })
+    await expect(bottom).toBeVisible()
+    expect((await bottom.boundingBox())!.y).toBeGreaterThan(844)
+    await expect(page.locator('.sf-scroll.sh-ws')).toHaveCSS('position', 'static')
 
     const client = await page.context().newCDPSession(page)
     async function swipeUp(x: number) {
@@ -568,34 +476,16 @@ test.describe('mobile workspace scrolling', () => {
       .poll(() => page.evaluate(() => document.scrollingElement?.scrollTop || 0))
       .toBeGreaterThan(0)
 
-    for (let attempt = 0; attempt < 4; attempt += 1) await swipeUp(380)
-    await expect
-      .poll(async () => (await footer.boundingBox())?.y || Number.POSITIVE_INFINITY)
-      .toBeLessThan(844)
+    for (let attempt = 0; attempt < 4 && (await bottom.boundingBox())!.y >= 800; attempt++) await swipeUp(380)
+    await expect(bottom).toBeInViewport({ ratio: 1 })
+    await bottom.tap()
+    await expect(page.getByRole('dialog', { name: /审片标记/ })).toBeVisible()
   })
 })
 
 test('task progress refreshes do not restart an existing video', async ({ page }) => {
-  await enterDemoWorkspace(page)
-  const project = await page.evaluate(async () => {
-    const token = localStorage.getItem('sf_token') || ''
-    const response = await fetch('/api/v1/projects?limit=100', {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-    const data = (await response.json()) as {
-      items: Array<{
-        id: string
-        comic_card?: { fragment_ready?: number; episode_count?: number }
-      }>
-    }
-    return data.items.find(
-      (item) =>
-        (item.comic_card?.fragment_ready || 0) > 0 &&
-        (item.comic_card?.episode_count || 0) > 0,
-    )
-  })
-  if (!project) test.skip(true, 'requires a seeded project with rendered clips')
-
+  const url = await workspaceSample(page)
+  const project = { id: 'e2e-story-workspace' }
   let tick = 0
   await page.route('**/api/v1/tasks/active*', async (route) => {
     tick += 1
@@ -625,21 +515,10 @@ test('task progress refreshes do not restart an existing video', async ({ page }
     })
   })
 
-  await page.goto(`/comic/${project!.id}`)
-  await expect(page.locator('.sf-comic')).toBeVisible()
-  await page.locator('.sf-stage-list .sf-step').nth(2).click()
-  const readyEpisode = page
-    .locator('.sf-ep-card')
-    .filter({ hasText: /[1-9]\d*\/\d+ 片段/ })
-    .first()
-  await expect(readyEpisode).toBeVisible()
-  await readyEpisode.click()
-
-  const video = page.locator('.sf-player video[src]').first()
+  await page.goto(url)
+  const video = page.locator('.sf-player video.on')
   await expect(video).toBeVisible()
-  await expect
-    .poll(() => video.evaluate((element) => element.readyState))
-    .toBeGreaterThan(1)
+  await expect(video).toHaveJSProperty('duration', 12)
   const source = await video.getAttribute('src')
   expect(source).toBeTruthy()
   await video.evaluate((element) => {
@@ -651,20 +530,12 @@ test('task progress refreshes do not restart an existing video', async ({ page }
     element.addEventListener('loadstart', () => target.__sfVideoEvents!.loadstart++)
   })
 
+  const before = tick
   await page.locator('.sf-playbig').click()
-  await expect(page.locator('.sf-task')).toContainText('刷新')
-  const animatedTaskParts = await page.locator('.sf-task').first().evaluate((card) =>
-    [...card.querySelectorAll('*')]
-      .filter((element) => getComputedStyle(element).animationName !== 'none')
-      .map((element) => element.className),
-  )
-  expect(animatedTaskParts).toEqual([])
-  await page.waitForTimeout(3200)
-  await expect(page.locator('.sf-task-pct')).not.toHaveText('10%')
-  await expect
-    .poll(() => video.evaluate((element) => element.paused))
-    .toBe(false)
-  expect(await video.evaluate((element) => element.currentTime)).toBeGreaterThan(1.5)
+  await expect(video).toHaveJSProperty('paused', false)
+  await expect.poll(() => tick, { timeout: 8400 }).toBeGreaterThan(before)
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeGreaterThan(1.5)
+  await expect(video).toHaveJSProperty('paused', false)
   expect(await video.getAttribute('src')).toBe(source)
   expect(
     await page.evaluate(

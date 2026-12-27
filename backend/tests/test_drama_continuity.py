@@ -277,6 +277,68 @@ def _h3_prompt(shots, dialogue, voiceover=None, assets=None):
     )
 
 
+@pytest.mark.parametrize("state", [
+    "坐在窗边，听到父亲的画外音，缓慢抬头",
+    "画外音响起时，握紧车票",
+    "内心独白以画外音呈现，嘴唇紧闭，望向窗外",
+    "从画外走入车厢，回头寻找声音的来源",
+    "看向画外，警惕",
+])
+def test_listener_remains_visible_when_a_voice_is_heard(state):
+    assert comic._shot_state_in_frame({"character_name": "小夏", "state": state})
+
+
+@pytest.mark.parametrize("state", [
+    "画外音", "仅以画外音形式存在", "只闻其声", "电话另一端，未入镜", "坐在后排（画外）", "不出镜，仅有声音",
+])
+def test_voice_only_person_does_not_enter_a_reaction_shot(state):
+    assert not comic._shot_state_in_frame({"character_name": "老赵", "state": state})
+
+
+def test_dialogue_and_voice_only_states_cannot_restore_absent_cast():
+    shot = {
+        "character_states": [
+            {"character_name": "小夏", "state": "听到老赵的画外音，握紧车票"},
+            {"character_name": "老赵", "state": "画外音"},
+        ],
+        "visual_content": "小夏凝望站台。老赵的声音从画外传来。",
+        "speech": [{"speaker": "老赵", "text": "替我向小吴问好。"}],
+        "body": "老赵（画外）：替我向小吴问好。",
+        "sound_environment": ["小吴的留言声"],
+    }
+    base = {"characters": [{"name": name} for name in ["小夏", "老赵", "小吴"]]}
+    assert comic._shots_cast_names([shot], base) == ["小夏"]
+    assert comic._shots_cast_names([shot, {"visual_content": "小吴推开门。"}], base) == ["小夏", "小吴"]
+    prompt = _h3_prompt([shot], [{"who": "老赵", "text": "替我向小吴问好。"}])
+    assert "Exactly 1 person is visible in this shot: 小夏." in prompt
+    assert "Keep 老赵 outside the frame" in prompt
+    assert "the off-screen speaker 老赵" in prompt
+
+
+def test_shared_tail_never_binds_an_offscreen_speaker_to_the_listener():
+    actors = [
+        SimpleNamespace(id="z", name="赵小雨", aliases=["小赵"], kind="character", description="", image_url="/z.jpg"),
+        SimpleNamespace(id="l", name="李小雨", kind="character", description="", image_url="/l.jpg"),
+    ]
+    shot = {"start_sec": 0, "end_sec": 5, "character_states": [
+        {"character_name": "赵小雨", "state": "倾听"},
+        {"character_name": "李小雨", "state": "画外音"},
+    ]}
+    assert comic._visual_clip_asset_ids([shot], ["l", "z"], actors) == ["z"]
+    prompt = _h3_prompt([shot], [
+        {"who": "李小雨", "text": "等等。", "start": 0.1, "end": 1.5},
+        {"who": "小赵", "text": "好的。", "start": 2, "end": 3},
+    ], assets=actors)
+    assert "the off-screen speaker 李小雨 (S1)" in prompt
+    assert "<Subject 1> (赵小雨) (S2) says" in prompt
+    assert "Referenced subjects in this shot: <Subject 1> (赵小雨), <Subject 2>" not in prompt
+    shot["character_states"] = [{"character_name": "@小赵"}]
+    assert comic._visual_clip_asset_ids([shot], ["l", "z"], actors) == ["z"]
+    shot["character_states"] = [{"character_name": "小雨"}]
+    assert comic._visual_clip_asset_ids([shot], ["l", "z"], actors) == []
+    assert comic._visual_clip_asset_ids([shot], ["z"], actors[:1]) == ["z"]
+
+
 def test_h3_offscreen_status_is_scoped_to_each_shot_not_the_whole_clip():
     shots = [
         {"start_sec": 0, "end_sec": 5, "character_states": [
@@ -318,9 +380,10 @@ def test_h3_mixed_narration_does_not_silence_the_actual_dialogue():
         [{"who": "甲", "text": "我回来了。", "start": 3, "end": 5}],
         [{"who": "旁白", "text": "他终于推开门。", "start": 0.3, "end": 2}],
     )
-    assert "<d>[Chinese] 我回来了。</d>" in prompt
-    assert "lips remain completely closed" not in prompt
-    assert "<d>[Chinese] 他终于推开门。</d>" in prompt
+    narration, dialogue = prompt.split("the on-screen speaker 甲")
+    assert "<d>[Chinese] 我回来了。</d>" in dialogue
+    assert "lips remain completely closed" not in dialogue
+    assert "<d>[Chinese] 他终于推开门。</d> while all visible lips remain completely closed." in narration
     assert "On-screen characters do not lip-sync off-screen voiceover" in prompt
 
 

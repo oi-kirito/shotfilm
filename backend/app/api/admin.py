@@ -645,16 +645,13 @@ async def retry_task(task_id: str, admin: AdminUser, session: SessionDep) -> dic
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "任务还在进行中")
     if (task.result or {}).get("video_submission_pending"):
         raise HTTPException(status.HTTP_409_CONFLICT, "视频提交结果尚未确认，请先到模型渠道核对任务记录，确认未创建后再重试")
-    if task.domain == "comic" and task.task_type == "export_episode":
-        from app.api.episode_export import _active_export, check_export_reuse
-        from app.api.projects import _lock_episode_render_submission
+    if task.domain == "comic" and task.task_type in ("export_episode", "auto_episode", "render_episode", "render_fragment"):
+        from app.api.tasks import _prepare_retry
 
-        episode_id = task.payload["episode_id"]
-        await _lock_episode_render_submission(session, episode_id)
-        running = await _active_export(session, task.user_id, episode_id)
+        payload, running = await _prepare_retry(session, task)
         if running is not None:
-            check_export_reuse(running, task.payload.get("segments"), task.payload.get("ratio"))
             return {"task": task_out(running)}
+        task.payload = payload
     from datetime import datetime, timezone
 
     task.status = "pending"

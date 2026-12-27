@@ -48,6 +48,7 @@ export default function ComicSettingsModal({
   focusField,
   onClose,
   onSaved,
+  onResetSheet,
 }: {
   project: Project | null
   open: boolean
@@ -56,6 +57,7 @@ export default function ComicSettingsModal({
   onClose: () => void
   /** PATCH 成功后回传最新项目，父级拿它刷新列表 / 工作台状态 */
   onSaved?: (p: Project) => void
+  onResetSheet?: () => void
 }) {
   const toast = useToast()
   const typeOptions = useProjectTypes()
@@ -65,6 +67,7 @@ export default function ComicSettingsModal({
   const chain = useRef<Promise<void>>(Promise.resolve())
   /* 仅回显尚未完成的改动。较早的请求失败时，后面排队的选择仍然生效。 */
   const [pending, setPending] = useState<{ pid: string; body: SettingsPatch }[]>([])
+  const [finishFor, setFinishFor] = useState<string | null>(null)
   const [videoSpecs, setVideoSpecs] = useState<Record<string, string[] | number[]>>({})
   const [styleCat, setStyleCat] = useState<string>('全部')
   /* 风格有 100 多个：网格单独滚动，打开时把当前选中的滚到眼前 */
@@ -100,6 +103,17 @@ export default function ComicSettingsModal({
     typeValue = body.type ?? typeValue
     shotTierValue = body.shot_tier ?? shotTierValue
   }
+
+  const savingImage = 'image_model' in local
+  function finish() {
+    if (savingImage && project) setFinishFor(project.id)
+    else onClose()
+  }
+  useEffect(() => {
+    if (!finishFor || savingImage) return
+    setFinishFor(null)
+    if (open && finishFor === project?.id) onClose()
+  }, [finishFor, savingImage, open, project?.id, onClose])
 
   const cfg = { ...((project?.config || {}) as Record<string, unknown>), ...local }
   /* 打磨12：没存 style_key 的老项目，后端用的是默认国漫（真人写实项目才是电影级写实），
@@ -187,6 +201,7 @@ export default function ComicSettingsModal({
         const out = await patch<{ project: Project }>(`/projects/${pid}`, body)
         onSaved?.(out.project)
       } catch (e) {
+        if (body.config && 'image_model' in body.config) setFinishFor(null)
         toast.err(`这项设置没保存上：${friendlyError(e).text}`)
       } finally {
         setPending((prev) => prev.filter((item) => item !== change))
@@ -214,11 +229,11 @@ export default function ComicSettingsModal({
     <Modal
       open={open}
       title="项目设置"
-      sub="改动会自动保存，改完点「完成」就行"
-      onClose={onClose}
+      sub={savingImage ? '正在保存生图模型…' : '改动会自动保存，改完点「完成」就行'}
+      onClose={finish}
       footer={
-        <button className="sf-btn primary" onClick={onClose}>
-          完成
+        <button className="sf-btn primary" onClick={finish} disabled={!!finishFor}>
+          {finishFor ? '保存后关闭' : '完成'}
         </button>
       }
     >
@@ -389,9 +404,13 @@ export default function ComicSettingsModal({
           scene="image_generation"
           value={imageModel}
           includeComfyWorkflows
-          autoDefault={false}
+          autoDefault="scene"
+          preserveUnavailable
           onChange={(v) => save({ image_model: v })}
         />
+        {onResetSheet && <div className="sf-hint-d06">角色单独使用本地 Krea2。
+          <button type="button" className="sf-btn" onClick={onResetSheet}>角色也用项目模型</button>
+        </div>}
         <div className="sf-hint-d06">给角色、场景、道具和首帧出图用的模型，也可以选导入的 ComfyUI 出图工作流。不选就按「◎ 模型服务」里的默认设置。</div>
       </div>
       <div className="sf-field">

@@ -48,6 +48,7 @@ from app.api._ser import (
 )
 from app.deps import CurrentUser, SessionDep
 from app.models import (
+    Asset,
     TaskRun,
     Project,
     ProjectAsset,
@@ -104,7 +105,7 @@ from app.services import storage
 from app.services.ark import ArkError, get_ark_client
 from app.services.ark.text import chat as ark_chat
 from app.services.canvas_graph import blank_graph
-from app.services.dialogue import voice_text
+from app.services.dialogue import fragment_speech_lines
 from app.services.fragment_versions import snapshot_fragment
 from app.services.project_config import reload_config
 from app.services.clip_prompt import strip_asset_refs
@@ -119,6 +120,7 @@ from app.services.tasks.handlers.comic import DEFAULT_STYLE, asset_image_params 
 from app.services.tasks.handlers.comic import storyboard_ckpt_summary
 from app.services import style_presets
 from app.services import audio_library as audio_lib  # 11-27：项目音频库
+from app.services.asset_images import image_ids_by_url
 from app.services.asset_looks import (  # 11-27：素材多套形象
     find_look, normalize_looks, record_new_look, remove_look, rename_look, storable,
 )
@@ -426,8 +428,38 @@ async def _default_comfy_video_model(session: AsyncSession, user_id: str) -> str
     return None
 
 
+async def _library_canvas(session: AsyncSession, user_id: str, asset_ids: list[str]) -> dict:
+    graph = blank_graph()
+    if not asset_ids:
+        return graph
+    ids = list(dict.fromkeys(asset_ids))
+    media = {"image": ("asset_url", "图片"), "video": ("video_url", "视频"), "audio": ("audio_url", "音频")}
+    assets = await session.scalars(select(Asset).where(
+        Asset.id.in_(ids), Asset.user_id == user_id, Asset.deleted_at.is_(None), Asset.type.in_(list(media)),
+    ))
+    owned = {a.id: a for a in assets if a.cdn_url or a.url}
+    if len(owned) != len(ids):
+        raise HTTPException(422, "部分素材已不可用，请刷新素材库后重新选择。")
+    columns = 2 if len(ids) == 4 else min(len(ids), 3 if len(ids) <= 9 else 4)
+    for i, asset_id in enumerate(ids):
+        a = owned[asset_id]
+        key, kind = media[a.type]
+        graph["nodes"].append({
+            "id": f"asset-{a.id}", "type": "project_asset",
+            "position": {"x": i % columns * 540 + 24, "y": i // columns * 660 + 48},
+            "data": {
+                "asset_kind": a.type, "asset_id": a.id, key: a.cdn_url or a.url,
+                "label": a.title or f"{kind} {i + 1}", "status": "succeeded",
+                "params": {"ratio": f"{a.width}:{a.height}" if a.width and a.height else "16:9"},
+                "library_source": {"label": "素材库", "asset_id": a.id, "project_id": a.project_id},
+            },
+        })
+    return graph
+
+
 @router.post("", summary="新建项目")
 async def create_project(body: ProjectIn, user: CurrentUser, session: SessionDep) -> dict:
+    graph = await _library_canvas(session, user.id, body.canvas_asset_ids)
     # 项目类型 = 题材。未知值回退到首项，不报错——前端还没跟上时也能创建。
     if await is_enabled_type(session, body.type):
         ptype = body.type
@@ -457,7 +489,6 @@ async def create_project(body: ProjectIn, user: CurrentUser, session: SessionDep
     )
     session.add(project)
     await session.flush()
-    graph = blank_graph()
     session.add(
         ProjectCanvas(
             project_id=project.id,
@@ -592,26 +623,29 @@ async def clear_qa_lessons(
     return {"ok": True, "cleared": cleared}
 
 
-@router.post("/{project_id}/qa-candidates", summary="把这次满意的做法沉淀成题材候选规则")
+@router.post("/{project_id}/qa-candidates", summary="把这次满意的做法/发现的问题沉淀成题材候选规则")
 async def submit_qa_candidate(
     project_id: str, body: QaCandidateIn, user: CurrentUser, session: SessionDep
 ) -> dict:
     """工作台片段上点「沉淀到题材」走这里。
 
-    和质检打回共用同一个候选池、同一套采纳/撤销，只是类型不同（kind=good）。
-    进池只是「待采纳」，要管理员在后台确认才写进该题材的片段提示词。
+    和质检打回共用同一个候选池、同一套采纳/撤销；kind=good（满意的做法）或 issue（手动记的问题）。
+    进池只是「待采纳」，要管理员在后台确认才写进该题材对应阶段的提示词。
     """
     p = await _own(session, user, project_id)
     note = (body.note or "").strip()
     if not note:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "请先写一句这条做法")
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "请先填写反馈内容")
+    if len(note) > qa_pool.RULE_MAX:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"反馈内容请控制在 {qa_pool.RULE_MAX} 字以内")
+    kind = body.kind if body.kind in qa_pool.KINDS else qa_pool.KIND_GOOD
     row = await qa_pool.record_candidate(
         session,
         project_type=p.type,
         stage=body.stage,
         note=note,
         project_id=p.id,
-        kind=qa_pool.KIND_GOOD,
+        kind=kind,
     )
     if row is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "这句话没法记下来，换一句试试")
@@ -1166,6 +1200,7 @@ async def _lock_episode_render_submission(session: AsyncSession, episode_id: str
 
 async def _ensure_episode_render_idle(
     session: AsyncSession, user_id: str, episode_id: str, fragment_ids: list[str] | None = None,
+    *, follow_chain: bool = False,
 ) -> None:
     await _lock_episode_render_submission(session, episode_id)
     active = (
@@ -1183,19 +1218,41 @@ async def _ensure_episode_render_idle(
             )
         )
     ).scalars().all()
-    if not active:
+    if not active and not fragment_ids:
         return
     requested = set(fragment_ids or [])
     if requested:
-        members = (await session.execute(select(ProjectFragment.id, ProjectFragment.clip_id).where(
-            ProjectFragment.episode_id == episode_id, ProjectFragment.id.in_(requested),
-        ))).all()
-        if len(members) == len(requested) and all(clip_id for _, clip_id in members):
-            clip_ids = {clip_id for _, clip_id in members}
+        current_clips = select(ProjectClip.id).where(
+            ProjectClip.episode_id == episode_id, ProjectClip.is_current.is_(True),
+        )
+        stmt = select(
+            ProjectFragment.id, ProjectFragment.clip_id, ProjectFragment.clip_index,
+        ).where(
+            ProjectFragment.episode_id == episode_id,
+            or_(ProjectFragment.clip_id.is_(None), ProjectFragment.clip_id.in_(current_clips)),
+        )
+        if not active:
+            stmt = stmt.where(ProjectFragment.id.in_(requested))
+        members = (await session.execute(stmt)).all()
+        if not requested.issubset(fid for fid, _, _ in members):
+            raise HTTPException(status.HTTP_409_CONFLICT, "所选分镜已变化，请刷新后重新选择。")
+        if not active:
+            return
+        by_id = {fid: (cid, index) for fid, cid, index in members if cid}
+
+        def include_gaps(ids):
+            # 在首轮调度写入 render_scope_ids 前，连续多选也已占用中间的片段。
+            indexes = {by_id[fid][1] for fid in ids if fid in by_id}
+            if len(indexes) > 1:
+                start, end = min(indexes), max(indexes)
+                ids.update(fid for fid, (_, i) in by_id.items() if start < i < end)
+
+        if requested.issubset(by_id):
+            if follow_chain:
+                include_gaps(requested)
+            clip_ids = {by_id[fid][0] for fid in requested}
             # A render can cover the full clip, even when submitted with one member.
-            requested = set((await session.scalars(select(ProjectFragment.id).where(
-                ProjectFragment.episode_id == episode_id, ProjectFragment.clip_id.in_(clip_ids),
-            ))).all())
+            requested = {fid for fid, (cid, _) in by_id.items() if cid in clip_ids}
             active_ids = {task.id for task in active}
             for task in active:
                 payload = task.payload or {}
@@ -1216,6 +1273,8 @@ async def _ensure_episode_render_idle(
                 scope = set(payload.get("fragment_ids") or [])
                 if payload.get("fragment_id"):
                     scope.add(payload["fragment_id"])
+                if payload.get("follow_chain") and not payload.get("render_parent_id") and not result.get("render_scope_ids"):
+                    include_gaps(scope)
                 # p11：连续生成扩进来的段（只记在 result.render_scope_ids）也算这条任务的范围，防止同一段被提交两次
                 scope.update(str(x) for x in (result.get("render_scope_ids") or []) if x)
                 if task.task_type == "render_fragment" or payload.get("render_parent_id"):
@@ -1337,9 +1396,11 @@ async def list_project_assets(
     # 素材图提示词里的风格段 ≠ 项目当前生效风格：卡片上提示「风格与项目不一致，建议重新生成」。
     # 只做标记，不自动重出图（会花钱）；重新生成时 handler 会按当前风格重拼提示词。
     style = _effective_style(p.config_json, getattr(p, "prod_style", None))
+    images = await image_ids_by_url(session, user.id, {a.image_url for a in rows if a.image_url})
     items = []
     for a in rows:
         item = project_asset_out(a)
+        item["asset_id"] = images.get(a.image_url)
         # 只比「出图时记下的风格 hash」和当前风格 hash（见 style_presets.record_asset_style）
         item["style_stale"] = bool(a.image_url) and style_presets.asset_style_stale_by_hash(
             p.config_json, a.id, style,
@@ -1471,6 +1532,7 @@ async def add_project_asset(
         name=body.name[:60],
         description=body.description,
         prompt=body.prompt or f"{style_line}。{body.name}：{body.description or ''}",
+        image_prompt_override=(body.prompt or "").strip() or None,
         sort_order=int(nxt) + 1,
         status="pending",
         episode_indexes=sorted({int(n) for n in (body.episode_indexes or []) if int(n) > 0}) or None,
@@ -1547,41 +1609,40 @@ async def patch_project_asset(
     asset = await session.get(ProjectAsset, asset_id)
     if asset is None or asset.project_id != p.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "资产不存在")
+    old_name = asset.name
     if body.name is not None:
         asset.name = body.name[:60]
     if body.aliases is not None:
         asset.aliases = _normalize_aliases(body.aliases, name=asset.name or "") or None
-    if body.image_prompt_override is not None:
-        override = body.image_prompt_override.strip() or None
-        if override != asset.image_prompt_override:
-            asset.image_prompt_override = override
+    # 画布提交 prompt，工作台提交 image_prompt_override，出图只读取同一份手改稿。
+    # 只改名时旧客户端会回传原文，不把未修改的自动稿固化成自定义提示词。
+    previous = asset.image_prompt_override
+    manual = body.image_prompt_override
+    if manual is None and body.prompt is not None and body.prompt.strip() != (previous or asset.prompt or "").strip():
+        manual = body.prompt
+    if manual is not None:
+        asset.image_prompt_override = manual.strip() or None
+        if previous != asset.image_prompt_override:
             asset.status = "pending"
+        if body.prompt is not None and asset.image_prompt_override:
+            asset.prompt = asset.image_prompt_override
     description_changed = (
         body.description is not None
         and body.description != (asset.description or "")
     )
     if body.description is not None:
         asset.description = body.description
-    prompt_supplied = body.prompt is not None
-    if prompt_supplied:
-        # 只有提示词**真的变了**才打回待重出。详情弹窗保存时会原样带上当前提示词，
-        # 不判等的话，只改个名字 / 换个音色也会把已经出好的图标成待重出，
-        # 下一次「一键生成」就把这张本来已经出好的图重做一遍。
-        if body.prompt != (asset.prompt or ""):
+    if not asset.image_prompt_override:
+        if description_changed or (manual is not None and (previous or body.prompt is not None)):
+            style = _effective_style(p.config_json, getattr(p, "prod_style", None))
+            negative = _effective_style_negative(p.config_json, getattr(p, "prod_style", None))
+            asset.prompt = build_asset_image_prompt(
+                asset.kind, asset.description or "", name=asset.name, style=style, negative=negative,
+                people_names=await _people_names(session, p.id),
+            ) or f"{style}。{asset.name}："
             asset.status = "pending"
-        asset.prompt = body.prompt
-    if description_changed and (body.description or "").strip() and not prompt_supplied:
-        # 描述变了：出图提示词按新描述重拼（提示词是服务端按模板拼的，
-        # 详情弹窗里看到的就是实际会发出去的那条），旧图也不再对得上新描述
-        asset.prompt = build_asset_image_prompt(
-            asset.kind,
-            asset.description,
-            name=asset.name,
-            style=_effective_style(p.config_json, getattr(p, "prod_style", None)),
-            negative=_effective_style_negative(p.config_json, getattr(p, "prod_style", None)),
-            people_names=await _people_names(session, p.id),
-        )
-        asset.status = "pending"
+        elif old_name != asset.name and (asset.prompt or "").endswith(f"。{old_name}："):
+            asset.prompt = asset.prompt.removesuffix(f"{old_name}：") + f"{asset.name}："
     if body.audio_text is not None:
         asset.audio_text = body.audio_text
         # 文案变了，旧配音就对不上了
@@ -1625,6 +1686,7 @@ async def _use_asset_image(session: AsyncSession, p, asset: ProjectAsset, url: s
     """把 url 设成这个素材的当前图（PATCH 换图和「设为当前形象」共用同一套副作用）。"""
     if asset.image_url != url:
         await invalidate_asset_visuals(session, asset)
+    asset.asset_id = (await image_ids_by_url(session, p.user_id, {url})).get(url) if url else None
     asset.image_url = url
     asset.status = "ready"
     # 用户 11-24 决定：上传 / 换图也记下当时的生效风格 hash，之后改了项目风格同样提示「需重新生成」
@@ -1898,7 +1960,7 @@ async def extract_assets(
         payload={
             "project_id": p.id,
             "asset_ids": body.asset_ids,
-            "model_str": body.model_str,
+            "model_str": body.model_str or (p.config_json or {}).get("image_model"),
             "size": body.size,
             "ratio": body.ratio,
         },
@@ -2823,6 +2885,7 @@ async def _revive_failed_renders(
     clip_conditions = [
         ProjectClip.project_id == project_id,
         ProjectClip.episode_id == episode_id,
+        ProjectClip.is_current.is_(True),
         ProjectClip.video_status.in_(("failed", "failed_hard")),
     ]
     if fragment_ids:
@@ -2855,7 +2918,7 @@ async def render_episode(
     if ep is None or ep.project_id != p.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "分集不存在")
     if body.mode == "video":
-        await _ensure_episode_render_idle(session, user.id, ep.id, body.fragment_ids)
+        await _ensure_episode_render_idle(session, user.id, ep.id, body.fragment_ids, follow_chain=body.follow_chain is True)
     # 明确点选或整集生成时，先恢复请求发起前已有的硬失败。
     await _revive_failed_renders(
         session,
@@ -3057,7 +3120,7 @@ async def _create_asset_tasks(
                 "asset_ids": [a.id for a in batch],
                 "size": size,
                 # ratio 交给 handler 按 kind 定：角色三视图横屏，其余 1:1
-                "model_str": model_str,
+                "model_str": effective_model,
             },
             max_attempts=2,
         )
@@ -3100,7 +3163,7 @@ async def generate_one_asset(
             "size": size or "2K",
             # ratio 没给就交给 handler 按 kind 定：角色三视图横屏，其余 1:1
             "ratio": ratio,
-            "model_str": model_str,
+            "model_str": model_str or (p.config_json or {}).get("image_model"),
         },
         max_attempts=2,
     )
@@ -3114,6 +3177,7 @@ async def generate_all_assets(
     session: SessionDep,
     kind: str | None = None,
     model_str: str | None = None,
+    size: str = "2K",
 ) -> dict:
     p = await _own(session, user, project_id)
     stmt = select(ProjectAsset).where(ProjectAsset.project_id == p.id)
@@ -3136,7 +3200,7 @@ async def generate_all_assets(
         user,
         project_id=p.id,
         rows=pending_rows or rows[:1],
-        size="2K",
+        size=size,
         model_str=model_str,
     )
     return {"task": task_out(tasks[0]), "tasks": [task_out(t) for t in tasks]}
@@ -3543,6 +3607,34 @@ async def _renumber_clip_indexes_by_story(session: AsyncSession, ep: ProjectEpis
 # ------------------------------------------------------------------ 片段（clip）层
 # 分镜 → 片段两级（对齐参考站 aimetis）：分镜是出片单位，片段是编排 + 提示词单位。
 # 分组键仍是分镜的 clip_index，`_sync_episode_clips` 负责让片段行跟它一致。
+@router.get("/{project_id}/episodes/{episode_id}/review-versions", summary="本集可审片的成片版本")
+async def episode_review_versions(
+    project_id: str, episode_id: str, user: CurrentUser, session: SessionDep
+) -> dict[str, list[str]]:
+    p = await _own(session, user, project_id)
+    ep = await session.get(ProjectEpisode, episode_id)
+    if ep is None or ep.project_id != p.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "分集不存在")
+    # 与播放器一致，当前成片在前，历史从新到旧。整集一次查完，不回填历史或加载提示词。
+    rows = await session.execute(
+        select(ProjectClip.id, ProjectClip.video_url, ProjectClipVersion.video_url)
+        .outerjoin(ProjectClipVersion, and_(
+            ProjectClipVersion.clip_id == ProjectClip.id,
+            ProjectClipVersion.project_id == p.id,
+            ProjectClipVersion.video_url.is_not(None),
+        ))
+        .where(ProjectClip.project_id == p.id, ProjectClip.episode_id == ep.id, ProjectClip.is_current.is_(True))
+        .order_by(ProjectClip.index, ProjectClipVersion.created_at.desc(), ProjectClipVersion.id.desc())
+    )
+    versions: dict[str, list[str]] = {}
+    for clip_id, current, previous in rows:
+        if clip_id not in versions:
+            versions[clip_id] = [current] if current else []
+        if previous:
+            versions[clip_id].append(previous)
+    return versions
+
+
 @router.get("/{project_id}/episodes/{episode_id}/clips", summary="片段列表")
 async def list_clips(
     project_id: str, episode_id: str, user: CurrentUser, session: SessionDep
@@ -3687,17 +3779,74 @@ async def _own_clip(session, p: Project, clip_id: str) -> ProjectClip:
     return clip
 
 
+async def _advance_clip_version(session: AsyncSession, clip: ProjectClip) -> None:
+    # 两个窗口可以同时读到相同版本。先在事务里按旧版本抢占这次写入，再存历史和改正文。
+    version = int(clip.version or 1)
+    updated = await session.execute(
+        update(ProjectClip)
+        .where(ProjectClip.id == clip.id, ProjectClip.version == version)
+        .values(version=version + 1)
+        .execution_options(synchronize_session=False)
+    )
+    if updated.rowcount != 1:
+        raise HTTPException(409, "提示词已更新，请重新载入最新稿后再保存。当前草稿尚未覆盖。")
+    clip.version = version + 1
+
+
+async def _clip_members(session, clip: ProjectClip):
+    return (
+        await session.execute(
+            select(ProjectFragment)
+            .where(ProjectFragment.project_id == clip.project_id, ProjectFragment.clip_id == clip.id)
+            .order_by(ProjectFragment.index.asc())
+        )
+    ).scalars().all()
+
+
+@router.get("/{project_id}/episodes/{episode_id}/voice-check", summary="核对本集各片段的台词、口型和音色")
+async def episode_voice_check(
+    project_id: str, episode_id: str, user: CurrentUser, session: SessionDep, model_str: str | None = None,
+) -> dict:
+    from app.services.clip_voice_review import check_episode_voices
+
+    p = await _own(session, user, project_id)
+    ep = await session.get(ProjectEpisode, episode_id)
+    if ep is None or ep.project_id != p.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "分集不存在")
+    model = _video_only_models(p.config_json or {}, model_str, episode_id=ep.id)
+    return await check_episode_voices(session, user.id, model.get("video_generation"), ep)
+
+
+@router.get("/{project_id}/clips/{clip_id}/voice-check", summary="核对片段的台词、口型和音色")
+async def clip_voice_check(
+    project_id: str, clip_id: str, user: CurrentUser, session: SessionDep, model_str: str | None = None,
+) -> dict:
+    from app.services.clip_voice_review import check_clip_voices
+
+    p = await _own(session, user, project_id)
+    clip = await _own_clip(session, p, clip_id)
+    model = _video_only_models(p.config_json or {}, model_str, episode_id=clip.episode_id)
+    return await check_clip_voices(session, user.id, model.get("video_generation"), clip, await _clip_members(session, clip))
+
+
+@router.get("/{project_id}/clips/{clip_id}/picture-check", summary="核对本段的画面素材、角色造型和可用图位")
+async def clip_picture_check(
+    project_id: str, clip_id: str, user: CurrentUser, session: SessionDep, model_str: str | None = None,
+) -> dict:
+    from app.services.clip_picture_review import check_clip_pictures
+
+    p = await _own(session, user, project_id)
+    clip = await _own_clip(session, p, clip_id)
+    model = _video_only_models(p.config_json or {}, model_str, episode_id=clip.episode_id)
+    return await check_clip_pictures(session, user.id, p, model.get("video_generation"), clip,
+                                     await _clip_members(session, clip))
+
+
 @router.get("/{project_id}/clips/{clip_id}", summary="片段详情")
 async def get_clip(project_id: str, clip_id: str, user: CurrentUser, session: SessionDep) -> dict:
     p = await _own(session, user, project_id)
     clip = await _own_clip(session, p, clip_id)
-    members = (
-        await session.execute(
-            select(ProjectFragment)
-            .where(ProjectFragment.clip_id == clip.id)
-            .order_by(ProjectFragment.index.asc())
-        )
-    ).scalars().all()
+    members = await _clip_members(session, clip)
     return {
         "clip": clip_out(clip, [f.id for f in members]),
         "items": [fragment_out(f) for f in members],
@@ -3765,6 +3914,7 @@ async def restore_clip_version(
     ver = await session.get(ProjectClipVersion, version_id)
     if ver is None or ver.clip_id != clip.id or ver.video_url is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "版本不存在")
+    await _advance_clip_version(session, clip)
     # 交换而不是复制：当前那份存成历史，选中的回到片段上，选中行删掉。
     # 这样版本总数不变，也不会出现「同一条内容既在当前又在历史」。
     snapshot_clip(session, clip)
@@ -3780,7 +3930,6 @@ async def restore_clip_version(
     else:
         clip.referenced_asset_ids = list(ver.referenced_asset_ids)
     # 换稿就是换一版提示词；已有成片不再对得上当前稿
-    clip.version = int(clip.version or 1) + 1
     await mark_video_stale(session, clip)
     await session.delete(ver)
     await session.flush()
@@ -4050,6 +4199,8 @@ async def patch_clip(
         "referenced_asset_ids" in data
         and (data["referenced_asset_ids"] or []) != (clip.referenced_asset_ids or [])
     )
+    if prompt_changed or refs_changed:
+        await _advance_clip_version(session, clip)
     # 参考图可以只绑定在片段上。即使正文未变，也要能恢复移除前的版本。
     if refs_changed or (prompt_changed and (data["prompt"] or "").strip()):
         snapshot_clip(session, clip)
@@ -4072,7 +4223,6 @@ async def patch_clip(
             await sync_clip_refs_from_prompt(session, clip, previous_prompt=previous_prompt)
     if prompt_changed or refs_changed:
         clip.prompt_edited = refs_changed or bool((clip.prompt or "").strip())
-        clip.version = int(clip.version or 1) + 1
         await mark_video_stale(session, clip)
     if first_frame_mode:
         members = (
@@ -4209,29 +4359,53 @@ def _abs_url(url) -> str:
     return storage.absolute_url(text) if text else ""
 
 
-async def _clip_submission(session, user_id: str, clip_id: str) -> dict | None:
-    """本片段当前成片对应的提交记录（ComfyUI 子任务的 payload；没有就退回漫剧出片任务的结果）。"""
-    child = (await session.execute(select(TaskRun).where(
-        TaskRun.user_id == user_id,
-        TaskRun.domain == "comfyui",
-        TaskRun.status == "succeeded",
-        TaskRun.payload["clip_id"].as_string() == clip_id,
-    ).order_by(TaskRun.created_at.desc()).limit(1))).scalars().first()
-    if child is not None:
-        payload = child.payload or {}
-        return {"first_frame": payload.get("first_frame_url") or "",
-                "state_reference": payload.get("scene_state_reference") or ""}
-    parent = (await session.execute(select(TaskRun).where(
-        TaskRun.user_id == user_id,
-        TaskRun.domain == "comic",
-        TaskRun.result["clip_id"].as_string() == clip_id,
-        TaskRun.result["submitted_first_frame"].as_string().is_not(None),
-    ).order_by(TaskRun.created_at.desc()).limit(1))).scalars().first()
-    if parent is not None:
-        result = parent.result or {}
-        return {"first_frame": result.get("submitted_first_frame") or "",
-                "state_reference": result.get("submitted_scene_state_reference") or ""}
-    return None
+async def _clip_submissions(session, project: Project, videos: dict[str, str]) -> dict[str, dict]:
+    """先找当前选中视频自己的首帧，再兼容没有来源记录的老片段。"""
+    if not videos:
+        return {}
+    records: dict[str, dict] = {}
+    urls = set(videos.values())
+    args = Asset.source_params
+    cid = args["clip_id"].as_string()
+    sources = select(
+        cid.label("clip_id"), Asset.url, Asset.cdn_url,
+        func.coalesce(args["submitted_first_frame"].as_string(), TaskRun.payload["first_frame_url"].as_string()).label("frame"),
+        func.coalesce(args["submitted_scene_state_reference"].as_string(), TaskRun.payload["scene_state_reference"].as_string()).label("reference"),
+    ).select_from(Asset).outerjoin(TaskRun, and_(
+        TaskRun.id == Asset.task_id, TaskRun.user_id == project.user_id, TaskRun.status == "succeeded",
+        TaskRun.domain == "comfyui", TaskRun.payload["clip_id"].as_string() == cid,
+    )).where(
+        Asset.user_id == project.user_id, Asset.project_id == project.id, Asset.type == "video",
+        Asset.deleted_at.is_(None), or_(Asset.url.in_(urls), Asset.cdn_url.in_(urls)),
+    )
+    for row in (await session.execute(sources)).all():
+        if row.clip_id in videos and videos[row.clip_id] in (row.url, row.cdn_url) and row.frame is not None:
+            records[row.clip_id] = {"first_frame": row.frame, "state_reference": row.reference or ""}
+    # 旧片段没有文件级记录时，优先取成功的 ComfyUI 子任务，再查漫剧任务。
+    for domain, data, first, state in (
+        ("comfyui", TaskRun.payload, "first_frame_url", "scene_state_reference"),
+        ("comic", TaskRun.result, "submitted_first_frame", "submitted_scene_state_reference"),
+    ):
+        missing = videos.keys() - records.keys()
+        if not missing:
+            break
+        clip_id = data["clip_id"].as_string()
+        ranked = select(
+            clip_id.label("clip_id"), data[first].as_string().label("frame"),
+            data[state].as_string().label("reference"),
+            func.row_number().over(
+                partition_by=clip_id, order_by=(TaskRun.created_at.desc(), TaskRun.id.desc()),
+            ).label("seq"),
+        ).where(
+            TaskRun.user_id == project.user_id, TaskRun.domain == domain, TaskRun.status == "succeeded",
+            clip_id.in_(missing),
+        )
+        if domain == "comic":
+            ranked = ranked.where(data[first].as_string().is_not(None))
+        ranked = ranked.subquery()
+        for row in (await session.execute(select(ranked).where(ranked.c.seq == 1))).all():
+            records[row.clip_id] = {"first_frame": row.frame or "", "state_reference": row.reference or ""}
+    return records
 
 
 @router.get("/{project_id}/episodes/{episode_id}/junctions", summary="上下镜衔接标记（台账比对）")
@@ -4248,7 +4422,7 @@ async def list_clip_junctions(project_id: str, episode_id: str, user: CurrentUse
     if ep is None or ep.project_id != p.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "分集不存在")
     clips = list((await session.execute(select(ProjectClip).where(
-        ProjectClip.episode_id == ep.id,
+        ProjectClip.episode_id == ep.id, ProjectClip.is_current.is_(True),
     ).order_by(ProjectClip.index.asc()))).scalars().all())
     if len(clips) < 2:
         return {"items": {}}
@@ -4264,9 +4438,10 @@ async def list_clip_junctions(project_id: str, episode_id: str, user: CurrentUse
     items: dict[str, dict] = {}
     # 官方 H3 模式早先写稿时清空过 clip.shots：现算一份轻量镜头（不落库），衔接圆点不再一直灰
     from app.services.h3_official import is_official_prompt
-    scene_assets = (await session.execute(select(ProjectAsset).where(
-        ProjectAsset.project_id == p.id, ProjectAsset.kind == "scene",
-    ))).scalars().all()
+    loaded = await comic_handlers.load_junction_episode(session, p, ep.index, clips, by_clip)
+    assets = loaded.assets
+    scene_assets = [a for a in assets if a.kind == "scene"]
+    submissions = await _clip_submissions(session, p, {c.id: c.video_url for c in clips[1:] if c.video_url})
     shots_of: dict[str, list[dict]] = {}
     for clip in clips:
         own = [shot for shot in (clip.shots or []) if isinstance(shot, dict)]
@@ -4282,15 +4457,15 @@ async def list_clip_junctions(project_id: str, episode_id: str, user: CurrentUse
         prev_members, cur_members = by_clip.get(prev.id) or [], by_clip.get(clip.id) or []
         entry = config.get(clip.id) if isinstance(config.get(clip.id), dict) else {}
         prev_tail = prev.last_frame_url or (prev_members[-1].last_frame_url if prev_members and not prev.video_url else "")
-        submission = await _clip_submission(session, user.id, clip.id) if clip.video_url else None
+        submission = submissions.get(clip.id)
         try:
-            will_use_tail = await comic_handlers._requires_previous_frame(session, clip, prev)
-        except Exception:  # noqa: BLE001
-            will_use_tail = None
-        try:
-            auto_verdict = await comic_handlers.official_auto_verdict(session, clip, prev)
+            auto_verdict = await comic_handlers.official_auto_verdict(session, clip, prev, loaded=loaded)
         except Exception:  # noqa: BLE001
             auto_verdict = None
+        try:
+            will_use_tail = await comic_handlers._requires_previous_frame(session, clip, prev, loaded=loaded, auto=auto_verdict)
+        except Exception:  # noqa: BLE001
+            will_use_tail = None
         # p11：出片时真会拿上一段尾帧当首帧（will_use_tail 再看首帧设置，和 comic._follows_previous_tail 同口径，
         # 不重复查库）；前端「连续生成」确认框按它算会连带几段
         follows_previous = None if will_use_tail is None else bool(
@@ -4483,11 +4658,11 @@ async def edit_clip_shot(
         list(clip.referenced_asset_ids or []),
     )
     if new_prompt != (clip.prompt or ""):
+        await _advance_clip_version(session, clip)
         snapshot_clip(session, clip)
     clip.shots = shots
     if new_prompt != (clip.prompt or ""):
         clip.prompt = new_prompt
-        clip.version = int(clip.version or 1) + 1
         await mark_video_stale(session, clip)
         comic_handlers._sync_member_prompts(members, shots)
     clip.prompt_edited = False
@@ -4597,7 +4772,9 @@ _FRAGMENT_TEXT_FIELDS = (
 
 # 出片参考素材（上游「全能参考」）。都是 URL 列表，空列表 = 清空该路参考。
 # 不放进 _FRAGMENT_TEXT_FIELDS：改参考不该把已出的成片打回待生成，它只影响下一次出片。
-_FRAGMENT_REF_FIELDS = ("ref_image_urls", "ref_video_urls", "ref_audio_urls")
+# 12-24：character_asset_ids（跨镜头角色参考显式选择）同理只影响下一次出片，归进这一组，
+# 复用同一套“只在内容真的变了才处理”的写入逻辑（见 _apply_fragment_fields）。
+_FRAGMENT_REF_FIELDS = ("ref_image_urls", "ref_video_urls", "ref_audio_urls", "character_asset_ids")
 
 
 def _apply_fragment_fields(session: AsyncSession, frag: ProjectFragment, data: dict) -> None:
@@ -4622,7 +4799,7 @@ def _apply_fragment_fields(session: AsyncSession, frag: ProjectFragment, data: d
     # 以前不比较 —— 自动优化时模型把提示词原样吐回来（这一镜其实没改）也会把成片清掉。
     old_video_prompt = frag.video_prompt or frag.prompt
     old_frame_prompt = frag.frame_prompt
-    old_voice_text = voice_text(frag.body)
+    old_lines = fragment_speech_lines(frag.body) if "body" in data else []
     # 时长不在 _FRAGMENT_TEXT_FIELDS 里（改它不需要把成片打回待生成），单独写
     if data.get("duration_sec") is not None:
         frag.duration_sec = float(data["duration_sec"])
@@ -4660,12 +4837,14 @@ def _apply_fragment_fields(session: AsyncSession, frag: ProjectFragment, data: d
         frag.first_frame_origin = "auto"
         if frag.status == "framed":
             frag.status = "pending"
-    if "body" in data:
-        # 正文改了：**只有抽出来的台词真的变了**才动配音。
-        # 只改画面描述（台词一个字没动）时别把已经合好的配音打回待生成。
-        new_voice_text = voice_text(frag.body)
-        if new_voice_text != old_voice_text:
-            frag.audio_status = "pending" if new_voice_text else "skipped"
+    voice_changed = "voice_key" in data and data["voice_key"] != frag.voice_key
+    if voice_changed:
+        frag.voice_key = data["voice_key"]
+    if "body" in data or voice_changed:
+        # 同一句话换人、音色或改为心声时需要重新配音，只改动作不影响配音。
+        new_lines = fragment_speech_lines(frag.body)
+        if voice_changed or new_lines != old_lines:
+            frag.audio_status = "pending" if new_lines else "skipped"
 
 
 @router.patch(
@@ -4687,8 +4866,6 @@ async def patch_fragment(
     expected_prompt = data.pop("expected_prompt", None)
     if expected_prompt is not None and expected_prompt != (frag.video_prompt or frag.prompt or ""):
         raise HTTPException(409, "提示词已更新，请保留画布草稿并刷新核对后再保存。")
-    if "voice_key" in data:
-        frag.voice_key = data["voice_key"]
     previous_prompt = frag.video_prompt or frag.prompt
     _apply_fragment_fields(session, frag, data)
     if frag.clip_id and (frag.video_prompt or frag.prompt) != previous_prompt:
@@ -4966,7 +5143,10 @@ def _assets_in_frag(ready: list[ProjectAsset], frag: ProjectFragment) -> list[Pr
             frag.body,
         )
     )
-    return [a for a in ready if a.name and a.name in hay]
+    from app.services.asset_aliases import mentioned_names
+
+    hits = mentioned_names(hay, (a.name for a in ready))
+    return [a for a in ready if a.name in hits]
 
 
 def _asset_hint_lines(assets: list[ProjectAsset]) -> list[str]:

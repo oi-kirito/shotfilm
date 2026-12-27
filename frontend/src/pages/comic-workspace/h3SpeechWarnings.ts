@@ -1,3 +1,5 @@
+import { estimateSpeech } from '../../lib/shotSpeech'
+
 /** 仅读取 H3 正文，旧稿无须重新生成。英文切点优先于中文分镜的计划时长。 */
 export function h3SpeechWarnings(prompt: string, duration: number, shots: Record<string, unknown>[]): string[] {
   if (!Number.isFinite(duration) || duration <= 0 || !/^(?:integrated_multimodal_description|subject_definitions)\s*:/im.test(prompt)) return []
@@ -29,15 +31,12 @@ export function h3SpeechWarnings(prompt: string, duration: number, shots: Record
   const warnings: string[] = []
   parts.forEach((part, i) => {
     if (!/\bACTIVE SPEAKER\b/i.test(part) || /voice[-_ ]?over|narrator|narration|旁白|画外音/i.test(part)) return
-    let count = 0
-    for (const line of part.matchAll(/<d>\s*\[Chinese\]([^<]+)<\/d>/gi)) {
-      count += line[1].match(/\p{Script=Han}/gu)?.length || 0
-    }
-    /* 同后端 speech_seconds 的口径，小幅超时不提示。 */
-    const estimate = count / 4.5 + 0.8
+    const lines = [...part.matchAll(/<d>\s*\[(?:Chinese|English)\]([^<]+)<\/d>/gi)]
+    const { chars, words, seconds: estimate } = estimateSpeech(lines.map(line => line[1]).join('\n'))
     const available = seconds[i]
     if (estimate - available < 1 || estimate <= available * 1.3) return
-    warnings.push(`镜头 ${i + 1} 共 ${Number(available.toFixed(3))} 秒，对白 ${count} 字，预计需要 ${Number(estimate.toFixed(1))} 秒。`)
+    const count = [chars && chars + ' 字', words && words + ' 词'].filter(Boolean).join('、')
+    warnings.push(`镜头 ${i + 1} 共 ${Number(available.toFixed(3))} 秒，对白 ${count}，预计需要 ${Number(estimate.toFixed(1))} 秒。`)
   })
   return warnings
 }

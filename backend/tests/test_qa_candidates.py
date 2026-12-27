@@ -70,6 +70,15 @@ def test_issue_block_unchanged_without_kind():
     assert "已验证有效做法" not in pool.adopt_block("背景多出人影")
 
 
+@pytest.mark.parametrize("kind", [pool.KIND_ISSUE, pool.KIND_GOOD])
+def test_shot_feedback_names_the_correct_generation_stage(kind):
+    text = "旁白期间人物保持闭口"
+    block = pool.adopt_block(text, kind, stage="shots")
+    assert "拆分镜头时" in block and "生成片段提示词时" not in block
+    assert "生成片段提示词时" in pool.adopt_block(text, kind)
+    assert pool.strip_adopted("原文" + block, block) == "原文"
+
+
 def test_same_text_yields_different_blocks_by_kind():
     text = "镜头保持完全静止"
     assert pool.adopt_block(text, pool.KIND_GOOD) != pool.adopt_block(text, pool.KIND_ISSUE)
@@ -107,11 +116,12 @@ async def test_submit_endpoint_records_good_candidate(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_submit_endpoint_rejects_empty_note(monkeypatch):
+@pytest.mark.parametrize("note", ["   ", "镜" * (pool.RULE_MAX + 1)], ids=["empty", "too-long"])
+async def test_submit_endpoint_rejects_empty_or_long_note(monkeypatch, note):
     async def own(*args, **kw):
         return SimpleNamespace(id="p1", type="dushi_yanqing")
 
     monkeypatch.setattr(projects, "_own", own)
     with pytest.raises(HTTPException) as err:
-        await projects.submit_qa_candidate("p1", QaCandidateIn(note="   "), None, None)
+        await projects.submit_qa_candidate("p1", QaCandidateIn(note=note), None, None)
     assert err.value.status_code == 400

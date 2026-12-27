@@ -99,8 +99,17 @@ def test_frame_only_shot_keeps_visual_alongside_camera_and_dialogue():
     )
     assert f["prompt"] == f["video_prompt"]
     assert f["video_prompt"].splitlines() == [
-        "【运镜】缓推", "【画面】雨夜，阿七站在门口", "【台词】有人吗？",
+        "【运镜】缓推", "【画面】雨夜，阿七站在门口", "【台词】只有阿七开口，其他人闭口倾听，不出字幕：有人吗？",
     ]
+
+
+def test_single_speaker_is_explicit_even_when_the_listener_appears_first_in_frame():
+    f = shot_fragment_fields({
+        "body": "苏晚：再见。", "video_prompt": "林一抬起头，苏晚站在对面，画面保留两人。"
+    }, 1)
+    assert "只有苏晚开口" in f["video_prompt"]
+    assert "其他人闭口" in f["video_prompt"]
+    assert f["video_prompt"].count("再见。") == 1
 
 
 def test_no_dialogue_skips_audio():

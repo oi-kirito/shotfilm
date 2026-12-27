@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from app.config import get_settings
+from app.config import BACKEND_DIR, get_settings
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 VIDEO_EXT = {".mp4", ".mov", ".webm", ".m4v"}
@@ -318,6 +318,29 @@ def grab_last_frame(src: Path, dest: Path, *, back_sec: float = 0.1) -> bool:
     except Exception:  # noqa: BLE001 —— 抽帧失败不影响这一段出片
         return False
     return dest.is_file() and dest.stat().st_size > 0
+
+
+def frame_has_content(path: Path) -> bool:
+    """忽略宽银幕黑边，用画面本身的明暗变化排除纯色帧，保留有细节的夜景。"""
+    from PIL import Image
+
+    try:
+        with Image.open(path) as image:
+            low, high = image.convert("L").resize((64, 36)).crop((6, 6, 58, 30)).getextrema()
+            return high - low >= 8
+    except OSError:
+        return False
+
+
+def grab_continuity_frame(src: Path, dest: Path, *, fraction: float = 0.85) -> bool:
+    """优先保留收尾动作，遇到渐隐或空帧再向前找接戏画面。"""
+    for offset in (0.05, 0.25, 0.6):
+        if grab_last_frame(src, dest, back_sec=offset) and frame_has_content(dest):
+            return True
+    if grab_frame_at(src, dest, fraction=fraction) and frame_has_content(dest):
+        return True
+    dest.unlink(missing_ok=True)
+    return False
 
 
 def probe_leading_silence(path: Path) -> float:
@@ -1412,6 +1435,28 @@ def _voice_sample_start(sample: Path, *, duration: float, seconds: float) -> flo
     return min(voice_start, latest_start)
 
 
+def _voice_sample_roots() -> tuple[Path, ...]:
+    # 兼容旧目录、独立部署的前端和把用户媒体单独挂载到其他磁盘的开发环境。
+    public = Path("frontend/public/voice_samples")
+    return (
+        static_root().parent.parent / public,
+        Path(get_settings().frontend_dist) / "voice_samples",
+        BACKEND_DIR.parent / public,
+    )
+
+
+def voice_sample_path(key: str | None) -> Path | None:
+    """只从内置音色目录和素材包中按音色 key 读取。"""
+    name = (key or "").strip()
+    if not re.fullmatch(r"[\w-]+", name):
+        return None
+    for root in _voice_sample_roots():
+        for path in (root / f"{name}.mp3", root / "pack" / f"{name}.mp3"):
+            if path.is_file():
+                return path
+    return None
+
+
 def public_voice_sample_url(sample: Path) -> str:
     """URL for a built-in sample served by ShotFilm's public voice catalog."""
     from urllib.parse import quote, urlsplit
@@ -1421,9 +1466,11 @@ def public_voice_sample_url(sample: Path) -> str:
     endpoint = urlsplit(base)
     if endpoint.scheme not in ("http", "https") or endpoint.hostname in (None, "localhost", "127.0.0.1", "::1"):
         raise ValueError("轻语 H3 需要公网音色试听地址，请配置 VOICE_SAMPLE_PUBLIC_BASE_URL")
-    root = static_root().parents[1] / "frontend" / "public" / "voice_samples"
-    relative = sample.relative_to(root).as_posix()
-    return f"{base.rstrip('/')}/voice_samples/{quote(relative)}"
+    for root in _voice_sample_roots():
+        if sample.is_relative_to(root) and ".." not in sample.parts:
+            relative = sample.relative_to(root).as_posix()
+            return f"{base.rstrip('/')}/voice_samples/{quote(relative)}"
+    raise ValueError("请选择内置音色目录中的试听样本")
 
 
 def voice_sample_data_url(

@@ -24,6 +24,7 @@ import ChipSelect, { type ChipOption } from '../components/ChipSelect'
 import Empty from '../components/Empty'
 import LibraryAssetDetail, { type LibraryProject } from '../components/LibraryAssetDetail'
 import {
+  IconCanvas,
   IconCheck,
   IconClose,
   IconDownload,
@@ -505,7 +506,7 @@ export default function Assets() {
 
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [pending, setPending] = useState<Set<string>>(() => new Set())
-  const [batchBusy, setBatchBusy] = useState<'' | 'download' | 'delete' | 'restore' | 'purge' | 'fav'>('')
+  const [batchBusy, setBatchBusy] = useState<'' | 'download' | 'delete' | 'restore' | 'purge' | 'fav' | 'canvas'>('')
   const [batchNote, setBatchNote] = useState('')
   const [detailId, setDetailId] = useState<string | null>(null)
   const [uploading, setUploading] = useState<{ done: number; total: number } | null>(null)
@@ -934,6 +935,34 @@ export default function Assets() {
   const allSelected = items.length > 0 && selected.size === items.length
 
   /* ------------------------------------------------ 批量操作 */
+  async function createCanvas() {
+    if (batchBusy || trashed || !selected.size) return
+    const ids = [...selected]
+    if (ids.length > 30) return toast.warn('一次最多用 30 个素材新建画布，请减少选择')
+    const first = selectedList.find(asset => asset.id === ids[0])
+    const title = await ask.prompt({
+      title: '用 ' + ids.length + ' 个素材新建画布',
+      body: '按选择顺序排好素材。原文件留在素材库，不会开始生成。',
+      input: { value: first?.title ? first.title.slice(0, 60) + ' · 画布' : '未命名画布', placeholder: '画布名称' },
+      okText: '创建并打开',
+    })
+    if (title === null) return
+    if (!title.trim() || title.trim().length > 128) return toast.warn('请输入 1 到 128 个字的画布名称')
+    setBatchBusy('canvas')
+    setBatchNote('正在创建画布')
+    try {
+      const { project } = await post<{ project: { id: string } }>('/projects', {
+        title: title.trim(), canvas_asset_ids: ids,
+      })
+      nav('/projects/' + project.id + '/canvas')
+    } catch (e) {
+      toast.err(msgOf(e))
+    } finally {
+      setBatchBusy('')
+      setBatchNote('')
+    }
+  }
+
   async function batchDownload() {
     const list = selectedList.filter((a) => a.cdn_url || a.url)
     if (batchBusy) return
@@ -1486,6 +1515,9 @@ export default function Assets() {
               </>
             ) : (
               <>
+                <button className="sf-btn sm primary" disabled={!!batchBusy} onClick={() => void createCanvas()}>
+                  <IconCanvas size={14} />新建画布
+                </button>
                 <button className="sf-btn sm" disabled={!!batchBusy} onClick={() => void batchFav()}>
                   <IconStar size={13} />
                   {selectedList.some((a) => !a.is_favorited) ? '收藏' : '取消收藏'}

@@ -5,7 +5,7 @@
 
     质检打回 → 记进候选池（累计命中次数 / 来源项目） → 管理员在后台采纳 → 才进内置提示词
 
-采纳只动对应题材 `clip` 阶段的那条内置正文（就是生成片段提示词时下发的那份），
+采纳只动对应题材和阶段的内置正文，
 并记下追加的原文；撤销按尾串精确回退，不碰模板里的其它改动。
 """
 
@@ -21,6 +21,7 @@ from app.models.project import PROJECT_TYPE_LABELS, QaRuleCandidate
 from app.services.prompt_templates import (
     BUILTIN_STAGES,
     STAGE_CLIP,
+    STAGE_SHOTS,
     load_builtin_row,
     reset_builtin_body,
     save_builtin_body,
@@ -47,19 +48,20 @@ def normalize_rule(text: str) -> str:
     return _PUNCT.sub("", (text or "").strip()).lower()[:RULE_MAX]
 
 
-def adopt_block(rule_text: str, kind: str = KIND_ISSUE) -> str:
+def adopt_block(rule_text: str, kind: str = KIND_ISSUE, stage: str = STAGE_CLIP) -> str:
     """采纳时追加进系统提示词的正文块。"""
+    when = {STAGE_SHOTS: "拆分镜头时", STAGE_CLIP: "生成片段提示词时"}.get(stage, "生成时")
     text = re.sub(r"\s+", " ", (rule_text or "").strip()).strip("；;，,。 ")
     if kind == KIND_GOOD:
         return (
             "\n\n【同类题材已验证有效做法】"
             + text
-            + "。生成片段提示词时沿用这条已验证有效的做法；其余要求与正文一致。"
+            + f"。{when}沿用这条已验证有效的做法；其余要求与正文一致。"
         )
     return (
         "\n\n【质检高频问题｜已确认规避】"
         + text
-        + "。生成片段提示词时必须规避上述问题；其余要求与正文一致。"
+        + f"。{when}必须规避上述问题；其余要求与正文一致。"
     )
 
 
@@ -196,7 +198,7 @@ async def adopt_candidate(session: AsyncSession, candidate_id: str) -> dict:
     if not current:
         current = default_system_prompt(row.project_type, stage).strip()
 
-    block = adopt_block(row.rule_text, row.kind or KIND_ISSUE)
+    block = adopt_block(row.rule_text, row.kind or KIND_ISSUE, stage=stage)
     if block.strip() in current:
         # 正文里已经有这条了（多半是手动写进去的）：只标状态，不重复追加
         row.status = "adopted"

@@ -25,3 +25,11 @@ def test_official_scope_with_no_refs_keeps_characters_but_not_props():
     assets = [_a("c1", "character", "林川"), _a("p1", "prop", "伞")]
     pick = comic._official_scope_assets(assets, [])
     assert len(pick("character")) == 1 and pick("prop") == []
+
+
+def test_unseen_caller_is_not_reintroduced_by_the_empty_cast_fallback():
+    assets = [_a("c", "character", "林川"), _a("s", "scene", "茶馆")]
+    shots = [{"body": "△ 手机在桌面震动。\n林川（电话音）：在茶馆见。"}]
+    pick = comic._official_scope_assets(assets, [], shots=shots)
+    assert pick("character") == []
+    assert pick("scene") == []

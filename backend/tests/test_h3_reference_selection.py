@@ -13,6 +13,7 @@ from app.services.tasks.handlers.comic import (
     _h3_reference_assets,
     _h3_reference_images,
     _official_submit_text,
+    _visual_clip_asset_ids,
 )
 
 
@@ -54,6 +55,138 @@ def _train_clip():
         {"body": "小平头（惊讶）：你看！\n眼镜男：让我瞧瞧！"},
     ])
     return session, clip, {a.name: a for a in rows}
+
+
+@pytest.mark.asyncio
+async def test_h3_excludes_voice_only_people_even_when_the_whole_clip_has_no_visible_cast():
+    session, clip, _ = _train_clip()
+    clip.referenced_asset_ids = ["0", "7"]
+    clip.shots = [{"scene_name": "火车硬座车厢", "character_states": [{"character_name": "林逸", "state": "仅画外音"}]}]
+    assert [a.name for a in await _h3_reference_assets(session, clip)] == ["火车硬座车厢"]
+    # 轻量分镜没有在场表，仍然按原有素材走。
+    clip.shots = [{"scene_name": "火车硬座车厢", "body": "林逸望向窗外。"}]
+    assert [a.name for a in await _h3_reference_assets(session, clip)] == ["林逸", "火车硬座车厢"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [2, 4, 9])
+async def test_small_cast_follows_the_actual_scene_even_with_unused_picture_slots(limit):
+    session, clip, _ = _train_clip()
+    clip.referenced_asset_ids = ["0", "6", "7"]
+    clip.shots = [{"scene_name": "火车硬座车厢", "body": "林逸：我想起了土屋堂屋。"}]
+    assert [a.name for a in await _h3_reference_assets(session, clip, limit=limit)] == ["林逸", "火车硬座车厢"]
+    assert await _h3_reference_images(session, clip, limit=limit) == [
+        storage.absolute_url("/0.png"), storage.absolute_url("/7.png"),
+    ]
+    # 不擅自更换用户在手写稿中明确指向的场景。
+    clip.prompt_edited = True
+    for clip.prompt in ["Scene: @土屋堂屋", "Scene: 土屋堂屋[creative-asset:6]"]:
+        assert "土屋堂屋" in [a.name for a in await _h3_reference_assets(session, clip, limit=9)]
+    clip.prompt_edited = False
+    clip.shots = [{"scene_name": "山间小站"}]
+    assert [a.name for a in await _h3_reference_assets(session, clip, limit=limit)] == ["林逸"]
+    clip.shots = [{"scene_name": "火车车厢内"}]
+    assert [a.name for a in await _h3_reference_assets(session, clip, limit=limit)] == ["林逸", "火车硬座车厢"]
+    clip.shots.append({"scene_name": "土屋堂屋"})
+    assert {a.name for a in await _h3_reference_assets(session, clip, limit=9)} == {"林逸", "火车硬座车厢", "土屋堂屋"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote", ["林逸（画外音）", "电话里的小林", "林逸（电话音）", "林逸（旁白）"])
+async def test_lightweight_remote_voice_keeps_its_audio_but_not_an_unseen_face(remote):
+    from app.services.tasks.handlers import comic
+
+    session, clip, people = _train_clip()
+    caller = people["林逸"]
+    caller.aliases, caller.voice_key = ["小林"], "male_steady"
+    listener, train = people["小平头"], people["火车硬座车厢"]
+    assets = list(people.values())
+    member = SimpleNamespace(index=1, frame_prompt="场景：火车硬座车厢", video_prompt="",
+                             body=f"△ 小平头侧耳听。{remote}：我到了。")
+    clip.shots = comic._official_member_shots([member], assets)
+    expected = [listener.id, train.id]
+    clip.referenced_asset_ids = comic._official_member_refs([member], clip.shots, assets, [])
+    assert clip.referenced_asset_ids == expected
+    plan = await comic._clip_voice_plan(session, clip, [member], characters=assets[:5], include_narrator=True)
+    assert [(voice.asset.id, voice.voice_key) for voice in plan] == [(caller.id, "male_steady")]
+    clip.prompt = ("Scene: @火车硬座车厢\nCharacters: @小平头，@小林\nH3 Mode: T2VA\n"
+                   "integrated_multimodal_description:\n[Shot 1] Exactly one person is visible: @小平头. "
+                   "@小林 (S1), offscreen: <d>[Chinese]我到了。</d>\n\noverall_soundscape:\nAir.")
+    comic._merge_official_mentions(clip, clip.prompt, assets)
+    assert clip.referenced_asset_ids == expected
+    # 旧稿的引用可能已经混入了发声人的图，预览、上传仍需遵守同一个选择。
+    clip.referenced_asset_ids = [caller.id, *expected]
+    assert [a.id for a in await _h3_reference_assets(session, clip)] == expected
+    assert await _h3_reference_images(session, clip) == [storage.absolute_url(people[name].image_url)
+                                                          for name in ("小平头", "火车硬座车厢")]
+    clip.project_id = "p"
+
+    async def submit(**kwargs):
+        return await _official_submit_text(session, clip, clip.prompt, project=SimpleNamespace(id="p"),
+                                           limit=9, offset=0, members=[member], audio_refs=[("林逸", "voice")], **kwargs)
+
+    sent = await submit()
+    assert "Characters: <Picture 1>\n" in sent and "<Picture 3>" not in sent
+    assert "audio only using <Audio 1>" in sent and "No lip-sync" in sent
+    assert sent.count("<d>[Chinese]我到了。</d>") == 1
+    clip.prompt_edited = True
+    assert caller.id in [a.id for a in await _h3_reference_assets(session, clip)]
+    assert "Characters: <Picture 2>，<Picture 1>" in await submit()
+    clip.prompt_edited = False
+    picked = await _h3_reference_assets(session, clip, override_character_ids=[caller.id])
+    assert [a.id for a in picked] == [caller.id, train.id]
+    assert "Characters: 小平头，<Picture 1>" in await submit(override_character_ids=[caller.id])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [
+    "△ 林逸举起听筒。林逸（电话音）：我到了。", "林逸（心声）：我到了。",
+    "林逸（画外音）：我到了。\n林逸：有人吗？", "△ 林逸从门外走进来。\n林逸（旁白）：我到了。",
+])
+async def test_a_character_seen_elsewhere_still_has_a_picture_during_offscreen_dialogue(body):
+    from app.services.tasks.handlers import comic
+
+    session, clip, people = _train_clip()
+    member = SimpleNamespace(index=1, frame_prompt="", video_prompt="", body=body)
+    clip.shots = comic._official_member_shots([member], list(people.values()))
+    clip.referenced_asset_ids = ["0"]
+    assert [a.name for a in await _h3_reference_assets(session, clip)] == ["林逸"]
+
+
+@pytest.mark.asyncio
+async def test_wrong_light_in_automatic_mentions_does_not_add_an_old_set_or_change_a_line():
+    session, clip, people = _train_clip()
+    people["土屋堂屋"].name = "候车亭·日"
+    people["火车硬座车厢"].name = "候车亭·夜"
+    clip.project_id = "p"
+    clip.referenced_asset_ids = ["7"]
+    clip.shots = [{"scene_name": "候车亭·夜", "scene_asset_ids": ["7"], "scene_time": "晚上"}]
+    clip.prompt = "Scene: @候车亭·日\n[Shot 1] Rain at @候车亭·日. <d>[Chinese]看，@候车亭·日。</d>"
+
+    async def submit():
+        return await _official_submit_text(session, clip, clip.prompt, project=SimpleNamespace(id="p"), limit=4, offset=0)
+
+    sent = await submit()
+    assert "Scene: <Picture 1>\n" in sent and "Rain at <Picture 1>" in sent
+    assert "<d>[Chinese]看，@候车亭·日。</d>" in sent
+    assert clip.referenced_asset_ids == ["7"]
+    assert clip.prompt.startswith("Scene: @候车亭·日")
+    clip.prompt_edited = True
+    assert "Scene: <Picture 2>" in await submit()
+    clip.prompt_edited = False
+    clip.shots += [{"scene_name": "候车亭·日", "scene_asset_ids": ["6"], "scene_time": "日"}]
+    assert "Scene: <Picture 2>" in await submit()
+
+
+def test_identical_scene_suffixes_never_choose_another_room_or_the_wrong_time_of_day():
+    rows = [SimpleNamespace(id=str(i), name=name, kind="scene") for i, name in enumerate(
+        ["火车软座车厢", "火车硬座车厢", "候车亭·日", "候车亭·夜"],
+    )]
+    ids = [a.id for a in rows]
+    assert _visual_clip_asset_ids([{"scene_name": "火车硬座车厢"}], ids, rows) == ["1"]
+    assert _visual_clip_asset_ids([{"scene_name": "火车车厢"}], ids, rows) == []
+    assert _visual_clip_asset_ids([{"scene_name": "候车亭", "scene_time": "夜"}], ids, rows) == ["3"]
+    assert _visual_clip_asset_ids([{"scene_asset_ids": ["2"]}], ids, rows) == ["2"]
 
 
 @pytest.mark.asyncio

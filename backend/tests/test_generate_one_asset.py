@@ -41,7 +41,7 @@ async def _generate(monkeypatch, asset, **kwargs):
     captured = {}
 
     async def own(*args, **kw):
-        return SimpleNamespace(id="p1")
+        return SimpleNamespace(id="p1", config_json={"image_model": "codex-local:codex-image"})
 
     async def create_task(sess, user, **kw):
         captured.update(kw)
@@ -64,6 +64,7 @@ async def test_regenerating_a_ready_asset_puts_it_back_to_pending(monkeypatch):
     assert asset.image_url == "/static/generated/old.png"
     assert captured["task_type"] == "extract_assets"
     assert captured["payload"]["asset_ids"] == ["a1"]
+    assert captured["payload"]["model_str"] == "codex-local:codex-image"
     assert out == {"task": {"id": "t1"}}
 
 

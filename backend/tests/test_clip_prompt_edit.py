@@ -1,8 +1,10 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api import projects
@@ -19,6 +21,7 @@ def setup_edit(monkeypatch):
         video_url="/static/old.mp4",
     )
     result = Mock()
+    result.rowcount = 1
     result.scalars.return_value.all.return_value = []
     session = SimpleNamespace(execute=AsyncMock(return_value=result), flush=AsyncMock())
     monkeypatch.setattr(projects, "_own", AsyncMock(return_value=SimpleNamespace(id="p1")))
@@ -41,6 +44,48 @@ async def test_stale_editor_cannot_overwrite_newer_prompt(monkeypatch):
     assert clip.version == 3
     projects.snapshot_clip.assert_not_called()
     session.flush.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_saves_only_accept_one_edit_of_the_same_clip_version(monkeypatch, tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/clip.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    read = asyncio.Barrier(2)
+    own_clip = projects._own_clip
+
+    async def same_snapshot(session, project, clip_id):
+        clip = await own_clip(session, project, clip_id)
+        await asyncio.wait_for(read.wait(), timeout=5)
+        return clip
+
+    async def edit(text):
+        try:
+            async with sessions.begin() as session:
+                await projects.patch_clip(
+                    "p1", "c1", ClipPatch(prompt=text, expected_version=1), SimpleNamespace(id="u"), session,
+                )
+            return 200
+        except HTTPException as exc:
+            return exc.status_code
+
+    monkeypatch.setattr(projects, "_own_clip", same_snapshot)
+    monkeypatch.setattr(projects, "_queue_h3_precompile", AsyncMock())
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as session:
+            session.add(Project(id="p1", user_id="u"))
+            session.add(ProjectClip(id="c1", project_id="p1", episode_id="e1", version=1, prompt="原稿"))
+        drafts = ["车厢里，广播响起。", "站台上，列车停稳。"]
+        statuses = await asyncio.gather(*(edit(text) for text in drafts))
+        assert sorted(statuses) == [200, 409]
+        async with sessions() as session:
+            clip = await session.get(ProjectClip, "c1")
+            assert (clip.version, clip.prompt) == (2, drafts[statuses.index(200)])
+            assert list(await session.scalars(select(ProjectClipVersion.prompt))) == ["原稿"]
+        projects._queue_h3_precompile.assert_awaited_once()
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

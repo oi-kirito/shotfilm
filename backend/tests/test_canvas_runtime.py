@@ -1,7 +1,13 @@
 from datetime import datetime, timedelta, timezone
+import subprocess
+import shutil
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
+
+from app.config import get_settings
+from app.services import storage
 
 from app.services.canvas_graph import (
     _estimate_output_seconds,
@@ -18,12 +24,14 @@ from app.services.canvas_runtime import (
     _claim_node_for_start,
     _direct_asset_ids_by_type,
     _resolved_video_lyrics,
+    create_run,
     latest_successful_nodes,
     _ordered_upstream_assets,
     _direct_audio_parent_nodes,
     _selected_topological_order,
     _start_runnable_nodes,
     _tail_frame_asset_ids,
+    _video_continuity_urls,
     _video_image_role,
     task_result_version,
 )
@@ -31,6 +39,35 @@ from app.services.tasks.handlers._shared import upstream_render_progress
 from app.services.tasks.handlers.video import VideoGenerate, _elapsed_seconds
 from app.models import Project, ProjectAsset, User
 from app.schemas import ProjectCanvasIn
+
+
+@pytest.mark.asyncio
+async def test_run_materializes_the_exact_cached_version_accepted_for_reuse(monkeypatch):
+    graph = {"nodes": [{"id": "shot", "type": "video_generation", "data": {"prompt": "列车出站。"}}], "edges": []}
+    signature = graph_signatures(graph)["shot"]
+    reads, rows = [], []
+
+    async def previous(*_args):
+        reads.append(True)
+        version = "selected" if len(reads) == 1 else "newer"
+        return {"shot": {"status": "succeeded", "input_signature": signature,
+                         "asset_ids": [version], "result_version": version}}
+
+    class Session:
+        def add(self, row):
+            rows.append(row)
+
+        async def flush(self):
+            pass
+
+    monkeypatch.setattr("app.services.canvas_runtime.latest_successful_nodes", previous)
+    run = await create_run(Session(), user=SimpleNamespace(id="user"), project=SimpleNamespace(id="project"),
+                           graph=graph, revision=1, target_node_id="shot", all_nodes=False)
+    assert run.summary_json["reuse_count"] == 1
+    assert rows[-1].status == "reused"
+    assert rows[-1].asset_ids == ["selected"]
+    assert rows[-1].result_version == "selected"
+    assert len(reads) == 1
 
 
 def test_task_result_version_fits_database_column() -> None:
@@ -460,6 +497,24 @@ def test_changing_edge_role_invalidates_node_signature() -> None:
     assert second["image-1"] != first["image-1"]
 
 
+def test_video_cache_tracks_reference_order_but_not_card_positions():
+    graph = starter_graph()
+    for name in ("actor", "train"):
+        graph["nodes"].append({
+            "id": name, "position": {"x": 0, "y": 0}, "type": "project_asset",
+            "data": {"asset_id": name, "asset_kind": "image"},
+        })
+        graph["edges"].append({"id": name, "source": name, "target": "video-1", "role": "reference"})
+    before = graph_signatures(graph)
+    graph["nodes"][-1]["position"]["x"] = 100
+    assert graph_signatures(graph) == before
+    graph["edges"][-2:] = reversed(graph["edges"][-2:])
+    after = graph_signatures(graph)
+    assert after["video-1"] != before["video-1"]
+    assert after["output-1"] != before["output-1"]
+    assert after["image-1"] == before["image-1"]
+
+
 def test_canvas_accepts_singing_audio_edge_role() -> None:
     payload = ProjectCanvasIn(
         nodes=[
@@ -841,6 +896,63 @@ def test_video_can_prioritize_direct_image_assets_over_audio() -> None:
     ) == ["image-asset"]
 
 
+@pytest.fixture
+def previous_clip(tmp_path, monkeypatch):
+    if not shutil.which(get_settings().ffmpeg_bin):
+        pytest.skip("需要 FFmpeg 验证真实尾帧")
+    monkeypatch.setattr(storage, "static_root", lambda: tmp_path)
+    # 红色标记只出现在片尾 0.45 秒，最后 0.1 秒黑场。取 85% 和最后一帧都会错。
+    subprocess.run([
+        get_settings().ffmpeg_bin, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=512x288:r=25:d=4",
+        "-vf", "drawbox=x=0:y=0:w=220:h=120:c=red:t=fill:enable='gte(t,3.55)',fade=out:st=3.84:d=0.04",
+        "-c:v", "libx264", "-preset", "ultrafast", "-an", str(tmp_path / "previous.mp4"),
+    ], check=True, capture_output=True, timeout=20)
+    return tmp_path / "previous.mp4"
+
+
+def assert_last_action(frame):
+    with Image.open(storage.local_path(frame)) as image:
+        assert image.size == (512, 288)
+        r, g, b = image.convert("RGB").getpixel((150, 85))
+        assert r > 210 and g < 30 and b < 30
+
+
+@pytest.mark.asyncio
+async def test_workbench_persists_last_action_instead_of_blackout(previous_clip):
+    from app.services.tasks.handlers import comic
+
+    ctx = SimpleNamespace(task=SimpleNamespace(user_id="owner"))
+    frame = await comic._persist_last_frame(ctx, previous_clip, None)
+    assert frame
+    assert_last_action(frame)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exact,cdn", [(False, None), (True, None), (False, "https://cdn.example.test/video.mp4")])
+async def test_continuity_prefers_final_action_before_blackout(previous_clip, exact, cdn):
+    video = SimpleNamespace(id="prev", url="/static/previous.mp4", cdn_url=cdn, source_params={})
+
+    class Session:
+        async def execute(self, _statement):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [video]))
+
+    frame, audio = await _video_continuity_urls(Session(), "owner", ["prev"], exact_tail=exact, include_audio=False)
+    assert frame and audio is None
+    assert_last_action(frame)
+
+
+def test_blank_tail_is_not_kept_as_a_continuity_anchor(tmp_path, monkeypatch):
+    def blank(_src, dest, **kwargs):
+        Image.new("RGB", (128, 72), "#080808").save(dest)
+        return True
+
+    monkeypatch.setattr(storage, "grab_last_frame", blank)
+    monkeypatch.setattr(storage, "grab_frame_at", blank)
+    dest = tmp_path / "frame.jpg"
+    assert not storage.grab_continuity_frame(tmp_path / "previous.mp4", dest)
+    assert not dest.exists()
+
+
 def test_tail_frame_assets_only_come_from_the_explicit_previous_shot() -> None:
     graph = starter_graph()
     graph["nodes"].extend(
@@ -948,6 +1060,7 @@ async def test_image_frames_reach_their_own_slots_instead_of_reference_list(monk
     assert payload.get("last_frame_url") == "/static/end.png"
     if engine == "comfyui":
         assert payload["first_frame_url"] == ("/static/start.png" if with_start else None)
+        assert payload["canvas_manual_first_frame"] is with_start
         assert payload["ref_asset_ids"] == ["ref"]
     else:
         assert payload["first_frame_url"] is None
@@ -1270,27 +1383,35 @@ async def test_comfyui_engine_routes_inside_media_node(
 
 
 @pytest.mark.asyncio
-async def test_next_shot_uses_saved_capture_without_running_its_source(monkeypatch):
+@pytest.mark.parametrize("capture", [
+    {"run_state": {"stage": "视频截帧"}},
+    {"params": {"size": "原帧", "ratio": "16:9"}, "asset_url": "/static/capture.png"},
+])
+@pytest.mark.parametrize("medium", ["image", "video"])
+async def test_next_shot_uses_saved_capture_without_running_its_source(monkeypatch, capture, medium):
     graph = {
         "nodes": [
+            {"id": "old", "type": "prompt", "data": {"prompt": "列车车厢。乘客：到站了。"}},
             {"id": "previous", "type": "video_generation", "data": {}},
             {
                 "id": "frame",
                 "type": "image_generation",
                 "data": {
                     "asset_id": "saved-frame",
-                    "run_state": {"stage": "视频截帧"},
+                    **capture,
                 },
             },
             {
                 "id": "next",
-                "type": "video_generation",
+                "type": f"{medium}_generation",
                 "data": {"prompt": "推门后走进屋内"},
             },
         ],
         "edges": [
+            {"id": "old-scene", "source": "old", "target": "previous"},
             {"id": "capture", "source": "previous", "target": "frame"},
-            {"id": "continuation", "source": "frame", "target": "next", "role": "first_frame"},
+            {"id": "continuation", "source": "frame", "target": "next",
+             "role": "first_frame" if medium == "video" else None},
         ],
     }
     for node in graph["nodes"]:
@@ -1332,9 +1453,104 @@ async def test_next_shot_uses_saved_capture_without_running_its_source(monkeypat
     assert rows[0].asset_ids == ["saved-frame"]
     assert rows[0].result_json["stage"] == "视频截帧"
     assert len(tasks) == 1
-    assert tasks[0]["domain"] == "video"
+    assert tasks[0]["domain"] == medium
     assert tasks[0]["payload"]["ref_asset_ids"] == ["saved-frame"]
-    assert tasks[0]["payload"]["image_role"] == "first_frame"
+    assert tasks[0]["payload"]["prompt"] == "推门后走进屋内"
+    if medium == "video":
+        assert tasks[0]["payload"]["image_role"] == "first_frame"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["comfyui", "api"])
+@pytest.mark.parametrize("same_scene,anchor", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("script,owner,audio", [
+    ("他转头。", "林一", True),
+    ("他转头。", "林一", None),
+    ("他转头。", "林一", False),
+    ("@苏晚（心声）：他认出我了？", "苏晚", True),
+    ("台词（苏晚）：嗯", "苏晚", True),
+    ("苏晚：他是谁？\n林一：我也不知道。", "", True),
+    ("火车广播：前方到站。", "", True),
+    ("[Shot 1] PA announcement (S3) <d>[Chinese] 下一站。</d>", "", True),
+])
+async def test_video_uses_only_current_shot_inputs(monkeypatch, engine, same_scene, anchor, script, owner, audio):
+    expect_voice = owner and (audio if audio is not None else engine == "comfyui")
+    old_header = ""
+    if script.startswith("台词"):
+        old_header = "本镜唯一主说话人：林一；其他在场角色闭口无声。\n画外音仅保留声音，画面人物闭口，不对口型，不出字幕。\n"
+    elif script.startswith(("@苏晚", "火车广播")):
+        old_header = "音频模式：角色对白，不唱歌。\n本镜唯一主说话人：林一；其他在场角色闭口无声。\n"
+    graph = {
+        "nodes": [
+            {"id": "old", "type": "prompt", "data": {"prompt": "老人：任务交给你。"}},
+            {"id": "room", "type": "project_asset", "data": {"asset_kind": "image"}},
+            {"id": "prev", "type": "video_generation", "data": {"params": {"scene_key": "room", "speaker": "林一"}}},
+            {"id": "sheet", "type": "prompt", "data": {"prompt": "白底角色三视图"}},
+            {"id": "actor", "type": "image_generation", "data": {"production_role": "character", "label": "角色 · 林一"}},
+            {"id": "current", "type": "prompt", "data": {"prompt": "窗外的光线变暗。"}},
+            {"id": "shot", "type": "video_generation", "data": {
+                "prompt": old_header + script,
+                "execution_engine": engine, "workflow_id": "test",
+                "params": {"scene_key": "room" if same_scene else "train", "continuity_reference": anchor,
+                           "speaker": "林一", "audio_mode": "dialogue",
+                           **({"generate_audio": audio} if audio is not None else {})},
+            }},
+        ],
+        "edges": [
+            {"id": "1", "source": "old", "target": "prev"},
+            {"id": "2", "source": "room", "target": "prev", "role": "reference"},
+            {"id": "3", "source": "prev", "target": "shot", "role": "tail_frame"},
+            {"id": "4", "source": "sheet", "target": "actor"},
+            {"id": "5", "source": "actor", "target": "shot", "role": "reference"},
+            {"id": "6", "source": "current", "target": "shot"},
+        ],
+    }
+    run = SimpleNamespace(id="run", user_id="user", project_id="project", graph_json=graph)
+    rows = [
+        SimpleNamespace(node_id=n["id"], status="succeeded", asset_ids=[] if n["type"] == "prompt" else [n["id"]])
+        for n in graph["nodes"][:-1]
+    ] + [SimpleNamespace(node_id="shot", id="r", task_id=None, status="pending")]
+    if not same_scene and not anchor:
+        # 单镜换场时只派发直连素材和本镜，旧镜头仍留在原画布中。
+        rows = [row for row in rows if row.node_id not in {"old", "room", "prev"}]
+    tasks = []
+
+    class Session:
+        async def get(self, _model, key):
+            return SimpleNamespace(id=key)
+
+        async def execute(self, _statement):
+            return SimpleNamespace(rowcount=1)
+
+    async def continuity(_session, _user, ids, **options):
+        assert ids == (["prev"] if same_scene else [])
+        assert not options["include_audio"]
+        return ("/static/tail.png" if ids else None), None
+
+    async def speaker_audio(_session, _project_id, speaker):
+        assert expect_voice and speaker == owner
+        return f"/static/{speaker}.wav"
+
+    async def create_task(_session, _user, **kwargs):
+        tasks.append(kwargs["payload"])
+        return SimpleNamespace(id="task")
+
+    monkeypatch.setattr("app.services.canvas_runtime._video_continuity_urls", continuity)
+    monkeypatch.setattr("app.services.canvas_runtime._speaker_audio_reference", speaker_audio)
+    monkeypatch.setattr("app.services.canvas_runtime.task_svc.create_task", create_task)
+    await _start_runnable_nodes(Session(), run, rows)
+    assert rows[-1].status == "running", getattr(rows[-1], "error", "")
+    payload, = tasks
+    assert payload["prompt"] == "窗外的光线变暗。\n" + script
+    assert payload["ref_audio_urls"] == ([f"/static/{owner}.wav"] if expect_voice else [])
+    assert payload.get("speaker", "") == owner
+    assert payload["ref_asset_ids"] == ["actor"]
+    assert payload["canvas_reference_labels"] == {"actor": "林一"}
+    assert payload["first_frame_url"] == ("/static/tail.png" if same_scene and not anchor else None)
+    assert payload["reference_image_urls"] == (["/static/tail.png"] if same_scene and anchor else [])
+    if not same_scene:
+        assert payload["scene_change"] is True
+        assert not payload.get("continuity_reference")
 
 
 @pytest.mark.asyncio
@@ -1355,7 +1571,12 @@ async def test_h3_v2v_source_video_is_passed_separately_from_references(monkeypa
                     "execution_engine": "comfyui",
                     "connection_pool": "local",
                     "workflow_id": "workflow-v2v",
-                    "params": {"ratio": "9:16"},
+                    "prompt": "镜头向前推。",
+                    "params": {
+                        "ratio": "9:16", "reference_scope": "direct",
+                        "source_video_asset_id": "old-video", "ref_audio_urls": ["old-audio"],
+                        "reference_image_urls": ["old-image"], "prompt": "过期描述",
+                    },
                 },
             },
         ],
@@ -1423,6 +1644,10 @@ async def test_h3_v2v_source_video_is_passed_separately_from_references(monkeypa
 
     payload = captured["payload"]
     assert payload["source_video_asset_id"] == "video-asset"
+    assert payload["ref_audio_urls"] == []
+    assert payload["reference_image_urls"] == []
+    assert payload["prompt"] == "镜头向前推。"
+    assert payload["params"] == {"ratio": "9:16", "reference_scope": "direct"}
     assert "video-asset" not in payload["ref_asset_ids"]
     assert payload["first_frame_url"] is None
     assert rows[1].status == "running"

@@ -10,7 +10,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.models import Asset, ModelEntry
 from app.services import storage
-from app.services.ark import ArkError, get_ark_client
+from app.services.ark import ArkClient, ArkError, get_ark_client
 from app.services.model_catalog import resolve as resolve_model_entry
 from app.services.tasks.context import HandlerError, TaskContext
 from app.services.tasks.error_text import DB_BUSY_TEXT, internal_error_text, is_db_busy
@@ -122,6 +122,17 @@ async def pick_model(ctx: TaskContext, scene: str) -> ModelEntry:
     return entry
 
 
+def check_canvas_model(ctx: TaskContext, entry: ModelEntry, client: ArkClient) -> None:
+    """排队期间模型或渠道可能已失效，不能拿别的服务处理节点素材。"""
+    if not ctx.param("canvas_node_id"):
+        return
+    requested = ctx.param("model_str")
+    if requested and requested not in (entry.model_str, entry.upstream_model):
+        raise HandlerError("画布指定的模型已不可用，请恢复原渠道或在节点上重新选择模型")
+    if getattr(client, "enabled", False) and entry.provider_key and client.provider_key != entry.provider_key:
+        raise HandlerError("画布模型的原渠道不可用，请在模型服务中恢复连接后重试")
+
+
 def model_label(entry: ModelEntry) -> str:
     return entry.display_name or entry.upstream_model
 
@@ -173,7 +184,7 @@ async def ref_urls(ctx: TaskContext) -> list[str]:
 
     rows = (
         await ctx.session.execute(
-            select(Asset).where(Asset.id.in_(ids), Asset.user_id == ctx.task.user_id)
+            select(Asset).where(Asset.id.in_(ids), Asset.user_id == ctx.task.user_id, Asset.deleted_at.is_(None))
         )
     ).scalars().all()
     by_id = {row.id: row for row in rows}
@@ -182,9 +193,7 @@ async def ref_urls(ctx: TaskContext) -> list[str]:
         asset = by_id.get(asset_id)
         if asset is None or asset.type != "image":
             continue
-        out.append(
-            storage.inline_image(storage.absolute_url(asset.cdn_url or asset.url))
-        )
+        out.append(await run_in_threadpool(storage.inline_image, storage.absolute_url(asset.cdn_url or asset.url)))
     return out
 
 

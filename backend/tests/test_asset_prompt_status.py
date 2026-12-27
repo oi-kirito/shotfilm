@@ -11,7 +11,9 @@ from types import SimpleNamespace
 import pytest
 
 from app.api import projects
+from app.api._ser import project_asset_out
 from app.schemas import ProjectAssetPatch
+from app.services.tasks.handlers.comic import asset_image_params
 
 
 class FakeSession:
@@ -21,6 +23,9 @@ class FakeSession:
 
     async def get(self, model, key):
         return self.asset
+
+    async def execute(self, statement):
+        return [("photo", "/static/new.png", None)]
 
     async def flush(self):
         self.flushes += 1
@@ -53,6 +58,11 @@ def _asset(**over):
         name="苏念",
         description="描述",
         prompt="原来的提示词",
+        image_prompt_override=None,
+        asset_id=None,
+        aliases=[],
+        episode_indexes=[],
+        created_at=None,
         status="ready",
         image_url="/static/done.png",
         audio_text=None,
@@ -90,6 +100,7 @@ async def test_saving_without_prompt_change_keeps_ready(monkeypatch):
 
     assert asset.status == "ready"
     assert asset.name == "苏念（新名）"
+    assert asset.image_prompt_override is None
 
 
 @pytest.mark.asyncio
@@ -102,6 +113,38 @@ async def test_changing_prompt_marks_pending(monkeypatch):
 
     assert asset.status == "pending"
     assert asset.prompt == "换一条新的提示词"
+    assert asset_image_params(asset, "电影级写实")[0] == "换一条新的提示词"
+
+
+@pytest.mark.asyncio
+async def test_canvas_and_workspace_share_the_active_asset_prompt(monkeypatch):
+    asset = _asset()
+    manual = "深灰外套，正视镜头，柔和侧光。"
+    await _patch(monkeypatch, asset, ProjectAssetPatch(image_prompt_override=manual))
+    assert project_asset_out(asset)["prompt"] == asset_image_params(asset, "")[0] == manual
+    asset.status = "ready"
+    await _patch(monkeypatch, asset, ProjectAssetPatch(name="阿禾", prompt=manual))
+    assert asset.status == "ready"
+    updated = "只让阿禾穿深灰外套。右手握着黑色行李包。" * 140
+    await _patch(monkeypatch, asset, ProjectAssetPatch(description="黑色短发", prompt=updated))
+    assert project_asset_out(asset)["prompt"] == asset_image_params(asset, "")[0] == updated
+    assert asset.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_clearing_a_custom_prompt_restores_the_current_description(monkeypatch):
+    async def names(*args):
+        return []
+
+    monkeypatch.setattr(projects, "_people_names", names)
+    asset = _asset(image_prompt_override="旧的定制服装", prompt="旧的定制服装")
+    await _patch(monkeypatch, asset, ProjectAssetPatch(description="深蓝雨衣，双手空着"))
+    assert project_asset_out(asset)["prompt"] == "旧的定制服装"
+    await _patch(monkeypatch, asset, ProjectAssetPatch(image_prompt_override=""))
+    assert asset.image_prompt_override is None
+    assert "深蓝雨衣" in project_asset_out(asset)["prompt"]
+    assert "旧的定制服装" not in asset_image_params(asset, "")[0]
+    assert asset.status == "pending"
 
 
 @pytest.mark.asyncio
@@ -226,4 +269,5 @@ async def test_replacing_image_invalidates_dependent_frames_only_on_change(
     await _patch(monkeypatch, asset, ProjectAssetPatch(image_url=url))
     assert invalidated == expected
     assert asset.image_url == url
+    assert asset.asset_id == ("photo" if url == "/static/new.png" else None)
     assert asset.status == "ready"

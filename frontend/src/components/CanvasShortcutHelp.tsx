@@ -56,6 +56,7 @@ export const CANVAS_SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: [['M']], desc: '显示 / 隐藏画布概览（小地图）' },
       { keys: [['.']], desc: '显示 / 隐藏网格点' },
       { keys: [['B']], desc: '显示 / 隐藏连接线' },
+      { keys: [['Shift', 'B']], desc: '只看所选节点的关联线' },
     ],
   },
   {

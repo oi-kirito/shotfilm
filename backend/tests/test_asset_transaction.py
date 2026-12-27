@@ -42,7 +42,7 @@ async def asset_sessions(tmp_path, monkeypatch):
         await session.commit()
 
     async def model(*_args):
-        return SimpleNamespace(provider_key="test", upstream_model="image", capabilities={})
+        return SimpleNamespace(provider_key="test", upstream_model="image", model_str="test:image", capabilities={})
 
     async def make_asset(*_args, **_kwargs):
         return SimpleNamespace(id="generated")
@@ -58,6 +58,48 @@ async def asset_sessions(tmp_path, monkeypatch):
         yield factory
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["codex-local:codex-image", "__comfy_workflow__:" + comic.SHEET_ID, "__comfy_workflow__:missing"])
+async def test_asset_model_unavailable_does_not_leave_a_generating_card(asset_sessions, monkeypatch, model):
+    async def missing(*_):
+        raise HandlerError("没有可用的图像模型")
+
+    monkeypatch.setattr(comic, "pick_model", missing)
+    async with asset_sessions() as session:
+        task = await session.get(TaskRun, "t")
+        task.payload = {**task.payload, "model_str": model}
+        result = await comic.ComicExtractAssets().run(TaskContext(session, task, SimpleNamespace(id="u")))
+        assert result.status == "failed"
+        await session.commit()
+    async with asset_sessions() as session:
+        assert (await session.get(ProjectAsset, "a")).status == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong_client", [False, True])
+async def test_asset_switch_never_sends_references_to_a_fallback_channel(asset_sessions, monkeypatch, wrong_client):
+    calls = []
+
+    async def generate(*args, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(data=b"test", remote_url=None)
+
+    monkeypatch.setattr(comic, "generate_image", generate)
+    if wrong_client:
+        monkeypatch.setattr(comic, "get_ark_client", lambda *_: SimpleNamespace(
+            enabled=True, provider_key="another",
+        ))
+    async with asset_sessions() as session:
+        task = await session.get(TaskRun, "t")
+        task.payload = {**task.payload, "model_str": "test:image" if wrong_client else "codex-local:codex-image"}
+        asset = await session.get(ProjectAsset, "a")
+        asset.image_url = "/static/old.png"
+        result = await comic.ComicExtractAssets().run(TaskContext(session, task, SimpleNamespace(id="u")))
+        assert not calls
+        assert result.status == "failed" and "生图模型" in result.error
+        assert asset.status == "failed" and asset.image_url == "/static/old.png"
 
 
 @pytest.mark.asyncio

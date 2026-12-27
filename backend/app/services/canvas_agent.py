@@ -14,6 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.ark import get_ark_client
 from app.services.ark.text import chat as ark_chat
+from app.services.canvas_graph import shot_cut_reason
+from app.services.dialogue import shot_speech_lines, single_voice_owner
 from app.services.model_catalog import resolve
 from app.services.production_prompts import compile_production_h3
 
@@ -656,7 +658,7 @@ def _prepare_actions(
                     duration,
                     params,
                     prompt=str(data.get("prompt") or (node.get("data") or {}).get("prompt") or ""),
-                    is_music=is_music or bool((node.get("data") or {}).get("params", {}).get("generate_audio")),
+                    is_music=is_music,
                 )
             else:
                 if requested_duration is not None:
@@ -686,7 +688,7 @@ def _prepare_actions(
                     ),
                     params,
                     prompt=str((node.get("data") or {}).get("prompt") or ""),
-                    is_music=is_music or bool(params.get("generate_audio")),
+                    is_music=is_music,
                 )
                 prepared.append(current)
                 continue
@@ -756,8 +758,7 @@ def _prepare_actions(
                         requested_duration,
                         params,
                         prompt=str((node.get("data") or {}).get("prompt") or ""),
-                        is_music=is_music
-                        or bool((node.get("data") or {}).get("params", {}).get("generate_audio")),
+                        is_music=is_music,
                     )
                 )
                 continue
@@ -1002,6 +1003,34 @@ def _without_duration_claims(value: Any) -> str:
     return re.sub(r"[ \t]{2,}", " ", prompt).strip("；;，, ")
 
 
+def _story_shots(source: list[dict], seconds: int) -> list[dict]:
+    """对白镜头不拼接。延长时只接动作和反应，不把同一句话分发到多个节点。"""
+    count = max(len(source), (seconds + 9) // 10)
+    durations = [int(shot.get("duration") or 0) for shot in source]
+    if sum(durations) != seconds or not all(1 <= d <= 10 for d in durations):
+        base, extra = divmod(seconds, count)
+        durations = [base + (i < extra) for i in range(count)]
+    shots = []
+    previous = -1
+    for index, duration in enumerate(durations):
+        position = index * len(source) // count
+        original = source[position]
+        if position != previous:
+            shot = dict(original)
+        else:
+            shot = {key: original[key] for key in ("scene", "scene_key", "characters", "props") if key in original}
+            shot.update(audio_mode="silent", video_prompt=(
+                "从上一段结束的姿态接续，保持人物位置、视线、服装和道具状态。"
+                "只呈现动作余韵与自然反应，保留环境声，全员闭口，不重复对白。"
+            ))
+        shot.setdefault("label", f"第 {index + 1} 段")
+        shot.setdefault("lyrics", "")
+        shot["duration"] = duration
+        shots.append(shot)
+        previous = position
+    return shots
+
+
 def _normalize_workflow_duration(
     action: dict[str, Any],
     total_seconds: int,
@@ -1115,7 +1144,15 @@ def _normalize_workflow_duration(
             lyrics,
         )
     )
-    music = is_music or _is_music_request(source_text)
+    story = any(s.get("audio_mode") in ("dialogue", "voiceover", "silent") or s.get("dialogue") for s in source_shots)
+    music = is_music or (not story and _is_music_request(source_text))
+    if not music and not source_shots and shot_speech_lines("", "", source=video_prompt):
+        source_shots = [{"video_prompt": video_prompt}]
+    if not music and source_shots and len(source_shots) <= exact_seconds:
+        shots = _story_shots(source_shots, exact_seconds)
+        return {**action, "shots": shots, "params": {
+            **(action.get("params") or {}), "duration": max(shot["duration"] for shot in shots),
+        }}
 
     timed_shots = _timed_shots(
         total_seconds,
@@ -1173,12 +1210,11 @@ def _normalize_workflow_duration(
             shot.setdefault("audio_mode", "singing")
             shot["lyrics"] = shot_lyrics
 
-    for index, shot in enumerate(normalized_shots):
-        shot["video_prompt"] = _enrich_shot_video_prompt(
-            shot["video_prompt"],
-            index + 1,
-            shot_count,
-        )
+        for index, shot in enumerate(normalized_shots):
+            if shot["audio_mode"] == "singing":
+                shot["video_prompt"] = _enrich_shot_video_prompt(
+                    shot["video_prompt"], index + 1, shot_count,
+                )
 
     normalized = dict(action)
     normalized["shots"] = normalized_shots
@@ -1206,16 +1242,24 @@ def _replace_video_action(
 ) -> dict[str, Any]:
     data = node.get("data") or {}
     existing_params = dict(data.get("params") or {})
+    if prompt != str(data.get("prompt") or ""):
+        existing_params = {key: value for key, value in existing_params.items() if key in {
+            "ratio", "size", "resolution", "generate_audio", "model_str", "seed", "fps", "reference_scope",
+        }}
     merged = _clean_generation_params({**existing_params, **params})
-    lyrics = str(merged.get("lyrics") or "").strip()
-    if is_music and not lyrics:
-        lyrics = _original_lyrics(prompt)
-    shots = _timed_shots(
-        max(1, min(120, total_seconds)),
-        lyrics,
-        prompt,
-        is_music=is_music,
-    )
+    seconds = max(1, min(120, total_seconds))
+    context = {key: merged.pop(key) for key in (
+        "audio_mode", "scene", "scene_key", "characters", "speaker", "dialogue", "props",
+        "scene_change", "continuity_notes", "continuity_reference",
+    ) if key in merged}
+    lyrics = str(merged.pop("lyrics", "") or "").strip()
+    is_music = is_music or context.get("audio_mode") == "singing" or (not context.get("audio_mode") and bool(lyrics))
+    if is_music:
+        shots = _timed_shots(seconds, lyrics or _original_lyrics(prompt), prompt, is_music=True)
+    elif context or shot_speech_lines("", "", source=prompt):
+        shots = _story_shots([{**context, "video_prompt": prompt}], seconds)
+    else:
+        shots = _timed_shots(seconds, "", prompt)
     merged["duration"] = max(int(shot["duration"]) for shot in shots)
     if is_music:
         merged["generate_audio"] = True
@@ -1253,6 +1297,9 @@ def _split_reply(actions: list[dict[str, Any]]) -> str:
 
 
 def _is_music_request(text: str) -> bool:
+    text = re.sub(r"(?:不要|禁止|不加|不用|不|无)(?:背景)?(?:演唱|唱歌|唱|音乐|配乐|歌词)", "", text)
+    if re.search(r"对白|对话|画外音|内心独白|旁白", text) and not re.search(r"演唱|唱歌|歌曲|歌词|主题曲", text):
+        return False
     return any(
         marker in text
         for marker in ("唱", "歌曲", "音乐", "歌词", "写歌", "作歌", "主题曲", "片头曲", "片尾曲", "插曲", "配乐")
@@ -1347,6 +1394,9 @@ def _local_workflow(message: str) -> dict[str, Any] | None:
         f"延续上游画面中{concept}的主体、造型与环境，动作自然连贯并带有音乐节奏；"
         "表演真实，镜头缓慢推进，舞台光影随节拍轻微变化，保持角色和空间一致，"
         "无突变，无文字。"
+    ) if is_song else (
+        f"{concept}。保持人物身份、服装、位置和光向一致，镜头跟随动作，"
+        "只让正在说话的人对口型，听者以眼神回应，不添加字幕。"
     )
     action: dict[str, Any] = {
         "type": "create_workflow",
@@ -1729,7 +1779,7 @@ def _sanitize_actions(
                         "video_prompt": shot_prompt,
                     }
                     if raw_assets:
-                        refs = string_list(raw_shot.get("reference_keys"))
+                        refs = list(dict.fromkeys(string_list(raw_shot.get("reference_keys"))))
                         image_prompt = str(raw_shot.get("image_prompt") or "").strip()[:4000]
                         if not image_prompt or not refs or len(refs) > 8 or any(key not in keys for key in refs):
                             raise ProductionPlanError("分镜缺少构图提示词或引用了不存在的资产；未提交生成")
@@ -1751,8 +1801,6 @@ def _sanitize_actions(
                     if characters:
                         shot["characters"] = characters
                     speaker = str(raw_shot.get("speaker") or "").strip()[:80]
-                    if speaker:
-                        shot["speaker"] = speaker
                     audio_mode = str(raw_shot.get("audio_mode") or "").strip().lower()
                     if audio_mode in {
                         "singing",
@@ -1762,6 +1810,18 @@ def _sanitize_actions(
                     }:
                         shot["audio_mode"] = audio_mode
                     dialogue = str(raw_shot.get("dialogue") or "").strip()[:2000]
+                    cues = shot_speech_lines(speaker, dialogue, audio_mode, source=shot["video_prompt"], characters=characters)
+                    if cues:
+                        params["generate_audio"] = True
+                        speaker = single_voice_owner(cues)
+                        if all(line.kind != "dialogue" for line in cues):
+                            shot["audio_mode"] = "voiceover"
+                        elif audio_mode == "voiceover":
+                            shot["audio_mode"] = "dialogue"
+                        if not dialogue or (dialogue not in shot_prompt and all(cue.text in shot_prompt for cue in cues)):
+                            dialogue = cues[0].text if len(cues) == 1 else ""
+                    if speaker:
+                        shot["speaker"] = speaker
                     if dialogue:
                         shot["dialogue"] = dialogue
                     props = string_list(raw_shot.get("props"))
@@ -1951,14 +2011,15 @@ async def canvas_agent_reply(
 - 不要只返回节点类型。image_prompt 必须是可直接生图的完整提示：主体、外观、动作、环境、构图、光线、镜头与风格；video_prompt 必须写清连续动作、表演、镜头运动、节奏和需要保持的一致性。
 - 对“狗唱歌”这类简短想法，主动补足合理细节，例如品种与造型、舞台环境、麦克风、灯光、景别和动作；不要先追问显而易见的信息。
 - 当题材是“剑来”或明确提到剑气长城、骊珠洞天、落魄山时，要理解成东方仙侠与少年剑修语境：优先使用风雪长城、青衫旧袍、古剑、烽火、云海和克制坚定的演唱表演；不要自作主张放回现代舞台。可以捕捉题材气质，但不得照搬原作品台词或歌词。
-- 唱歌、说话、配音等声音是成片条件：用户要声音时设置 generate_audio=true，并在 video_prompt 写清嘴型、发声和声音与动作同步；不要只用“唱歌”两个字假装完成声音。
+- 用户要声音时设置 generate_audio=true，并在 video_prompt 写清声源和时机。仅画内对白、演唱要求对应人物口型同步，画外声不驱动画面人物的嘴型。
 - 当用户只提出某部已有作品的“主题曲 / 片头曲 / 片尾曲 / 插曲 / BGM”时，不要擅自创作或替换原歌；返回空 actions，说明可上传有授权的音频，或让用户明确选择“原创同风格”。只有用户明确要求原创、自己写或同风格原创时才提供新歌词和 music_style；不得复用现成歌曲的歌词或旋律。
 - 原创音乐、唱歌和 MV 类请求必须提供中文歌词和明确的 music_style；每段 shots[].lyrics 必须非空。
 - 用户指定总时长超过 10 秒时，必须自动拆成多个视频节点，禁止把 12 秒或 60 秒写进单个节点；params.duration 始终为 1..10 秒，用 shots 按每段最多 10 秒拆分，最多 12 段，并保证各段时长之和等于用户要求的总时长。
 - 用户明确提到 9:16、16:9、1:1、1K、2K、4K、720p 或 1080p 时，必须写入 create_workflow 或 update_node 的 params；提示词里的时长必须使用拆分后的真实单段时长，不能与 params.duration 冲突。
 - shots 中的每一项必须包含 label、duration、lyrics、audio_mode、video_prompt、scene_key、scene、characters、speaker、dialogue、props、scene_change、continuity_notes；video_prompt 要分别写清画面、表演、运镜、灯光、转场和连续性，不能只写“唱歌”或“继续”。
 - 歌曲、主题曲、MV 和演唱镜头必须设置 audio_mode=singing，并在 video_prompt 明确“角色必须按旋律唱出歌词，不是朗读、念白、朗诵或普通说话”，同时写出伴奏、节拍和演唱情绪；普通对白设置 audio_mode=dialogue；画外旁白设置 voiceover；无人声镜头设置 silent。
-- 每个镜头只允许一个主说话人。多人对话必须按说话人拆成连续镜头，不能把多人同时说话塞进同一个视频节点；speaker 写本镜唯一开口的人，dialogue 写本镜实际台词，其他 characters 必须闭口、无口型和发声。
+- 画内对白每镜只允许一个主说话人。多人轮流对话要按发言顺序拆镜，speaker 写本镜唯一开口的人，dialogue 写本镜实际台词，其他人物闭口倾听。
+- 内心独白、心声、OS、旁白和广播保留原声和原词，audio_mode=voiceover。speaker 仅表示音色归属，video_prompt 用眼神或动作表现，全员闭口、不对口型、不出字幕。画内对白和画外音分别拆镜。
 - 同一场景沿用相同 scene_key；只有 scene_key 相同且 scene_change=false 的相邻镜头才允许接上一镜尾帧。换地点、换时间或换空间时 scene_change=true，并填写新的 scene、characters 和 props。
 - 角色增减、服装变化、道具出现/消失/损坏或位置变化时，必须在 continuity_notes 明确写“从什么状态变为什么状态”；props 只列本镜真实可见的道具，不得延续已经消失的道具。
 - 无对白或纯音乐镜头把 speaker、dialogue 设为空字符串，但仍要填写 characters、scene_key、scene、props 和 scene_change。
@@ -2053,13 +2114,14 @@ async def canvas_agent_reply(
                 raise ProductionPlanError("U30 一键整片需要新的分镜分支，请提供本次故事与时长。")
             for action in plans:
                 action["params"].update(video_model=f"__comfy_workflow__:{u30['id']}", connection_pool="remote")
-                previous_scene = None
+                previous = None
                 for shot in action["shots"]:
-                    shot["reference_keys"] = list(dict.fromkeys(shot["reference_keys"]))
                     scene = shot.get("scene_key")
-                    if scene and scene == previous_scene and not shot.get("scene_change"):
+                    # U30 把上镜当参考图，不强制用作首帧。
+                    if (previous and scene and scene == previous.get("scene_key")
+                            and not shot_cut_reason(previous, {**shot, "continuity_reference": True})):
                         shot["continuity_reference"] = True
-                    previous_scene = scene
+                    previous = shot
         try:
             await compile_production_h3(actions, available_workflows or [], client, entry.upstream_model)
         except ValueError as exc:

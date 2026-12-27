@@ -39,7 +39,8 @@ function audio(): HTMLAudioElement {
   return el
 }
 
-export function stopVoice() {
+export function stopVoice(url?: string) {
+  if (url && url !== current) return
   if (el) el.pause()
   if (current) emit('')
 }
@@ -61,6 +62,7 @@ export async function toggleVoice(url: string): Promise<void> {
     a.currentTime = 0
     await a.play()
   } catch (e) {
+    if (current !== url && (e as Error)?.name === 'AbortError') return
     if (current === url) emit('')
     throw e
   }

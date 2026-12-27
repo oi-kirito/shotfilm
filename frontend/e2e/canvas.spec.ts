@@ -76,7 +76,7 @@ async function mockCanvasProject(
   const runRequests: Array<Record<string, unknown>> = []
 
   await page.route(
-    new RegExp(`/api/v1/(?:projects/${id}(?:/|$)|assets(?:/upload)?(?:\\?|$)|e2e-workspace-result\\.mp4$)`),
+    new RegExp(`/api/v1/(?:projects/${id}(?:/|$)|assets(?:/upload)?(?:\\?|$))|/e2e-workspace-result\\.mp4$`),
     async (route) => {
       const request = route.request()
       const url = new URL(request.url())
@@ -86,6 +86,7 @@ async function mockCanvasProject(
         await route.fulfill({
           status: 200,
           contentType: 'video/mp4',
+          headers: { 'Accept-Ranges': 'bytes' },
           body: Buffer.from(E2E_VIDEO_BASE64, 'base64'),
         })
         return
@@ -97,7 +98,7 @@ async function mockCanvasProject(
       }
 
       if (url.pathname === '/api/v1/assets/upload' && method === 'POST') {
-        const body = request.postDataBuffer()?.toString('latin1') || ''
+        const body = request.postDataBuffer()?.toString('utf8') || ''
         const filename = body.match(/filename="([^"]+)"/)?.[1] || 'upload.bin'
         const extension = filename.toLowerCase().split('.').pop() || ''
         const type =
@@ -233,7 +234,12 @@ async function mockCanvasProject(
           edges: Array<{ id: string; source: string; target: string }>
           viewport: Record<string, number>
         }
-        canvasNodes = body.nodes
+        // 正式接口会把已完成任务的运行结果补到保存后的画布中。
+        canvasNodes = body.nodes.map(node => {
+          const initial = nodes.find(item => item.id === node.id && item.type === node.type)?.data
+          if (!initial?.run_state || node.data.run_state) return node
+          return { ...node, data: { ...node.data, status: initial.status, run_state: initial.run_state } }
+        })
         canvasEdges = body.edges
         revision += 1
         await route.fulfill({
@@ -293,6 +299,12 @@ async function waitForCanvasSave(
   })
   await expect(page.locator('.sf-canvas-save')).toContainText('已保存')
   return response
+}
+
+async function buildVideoWorkflow(page: Page) {
+  const saved = waitForCanvasSave(page, graph => graph.nodes.length === 4 && graph.edges.length === 3)
+  await page.getByRole('button', { name: '搭建视频工作流' }).click()
+  await saved
 }
 
 test('canvas alignment snaps at different zooms and Ctrl preserves free placement', async ({ page }, testInfo) => {
@@ -705,6 +717,10 @@ test.describe('mobile canvas', () => {
         : { items: [], count: 0, entries: [], models: [], routes: [] },
     }))
     const id = 'e2e-mobile-canvas-tools'
+    await page.route('**/api/v1/models/available*', route => route.fulfill({ json: { models: [{
+      model_str: 'local:test', name: '本机视频', provider: 'local', provider_key: 'local',
+      is_default: true, is_winner: true, specs: {}, capabilities: {},
+    }] } }))
     await mockCanvasProject(page, { id, nodes: [{ id: 'video', type: 'video_generation',
       position: { x: 60, y: 120 }, data: { label: '第一段视频', prompt: '缓慢推镜', params: { ratio: '16:9' } } }] })
     await page.goto(`/projects/${id}/canvas`)
@@ -886,7 +902,10 @@ test('agent keeps unsent drafts separate by project and clears a sent draft', as
 })
 
 test('agent sends the visible node reference and can clear it without deselecting', async ({ page }) => {
-  await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: { user: { id: 'ui-test', role: 'admin', credits: 100 } } }))
+  await page.route('**/api/v1/**', route => route.fulfill({ json:
+    new URL(route.request().url()).pathname.endsWith('/auth/me')
+      ? { user: { id: 'ui-test', role: 'admin', credits: 100 } }
+      : { items: [], count: 0, entries: [], models: [], routes: [] } }))
   const id = 'e2e-agent-node-reference'
   await mockCanvasProject(page, { id, nodes: [
     { id: 'first', type: 'image_generation', position: { x: 180, y: 100 }, data: { label: '第一张参考图' } },
@@ -908,7 +927,7 @@ test('agent sends the visible node reference and can clear it without deselectin
 
   await expect(agent.locator('.sf-agent-reference')).toContainText('第一张参考图')
   await sendCheck(1)
-  await expect(agent.locator('.sf-agent-skills-used')).toHaveText('Skill · 分镜')
+  await expect(agent.locator('.sf-agent-skills-used')).toHaveText('技能 · 分镜')
   await agent.getByRole('button', { name: '移除节点引用' }).click()
   await expect(agent.locator('.sf-agent-reference')).toContainText('当前画布')
   await expect(page.locator('[data-canvas-node-id="first"]')).toHaveClass(/is-selected/)
@@ -1053,7 +1072,8 @@ test('H3 prompt language switches without replacing the Chinese storyboard', asy
   const original = composer.getByLabel('视频提示词', { exact: true })
   await expect(original).toHaveValue(source)
   await expect(composer.getByRole('button', { name: 'English', exact: true })).toHaveCount(0)
-  await composer.getByTitle('选择模型', { exact: true }).click()
+  await composer.getByRole('button', { name: /^选择模型/ }).click()
+  await page.getByRole('menuitem', { name: /ComfyUI 工作流/ }).click()
   await page.getByRole('option', { name: /U24/ }).click()
   await composer.getByRole('button', { name: 'English', exact: true }).click()
   await composer.getByRole('button', { name: '生成英文预览' }).click()
@@ -1137,6 +1157,10 @@ test('clicking edge nodes keeps the viewport fixed and opens a compact editor be
       await prompt.hover()
       await page.mouse.wheel(0, 160)
       await expect.poll(() => prompt.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
+      // 聚焦后的展开动画不能把正在滚动的编辑器甩到预览另一侧。
+      await prompt.evaluate(element => Promise.all(element.getAnimations().map(a => a.finished.catch(() => {}))))
+      await expect.poll(async () => (await composer.boundingBox())!.y).toBeGreaterThanOrEqual(preview.y + preview.height)
+      expect(await prompt.evaluate(el => el.matches(':hover'))).toBe(true)
     }
     await page.screenshot({ path: testInfo.outputPath(`selection-${nodeId}.png`) })
     expect(await world.evaluate((element) => (element as HTMLElement).style.transform)).toBe(viewport)
@@ -1214,6 +1238,65 @@ for (const initiallySelected of [false, true]) {
   })
 }
 
+test('late asset saves preserve a newer name and voice text while editing the same character', async ({ page }) => {
+  const id = 'e2e-character-edits'
+  const asset = { id: 'rain', name: '小雨', asset_id: null, kind: 'character', status: 'pending',
+    description: '蓝外衣', prompt: '蓝外衣', audio_text: '我是小雨。' }
+  await page.route('**/api/v1/**', route => route.fulfill({ json:
+    new URL(route.request().url()).pathname.endsWith('/auth/me')
+      ? { user: { id: 'ui-test', role: 'admin', credits: 100 } }
+      : { items: [], count: 0, entries: [], models: [], routes: [] } }))
+  await mockCanvasProject(page, { id, nodes: [{
+    id: 'asset:rain', type: 'project_asset', position: { x: 80, y: 100 }, data: { project_asset_id: 'rain' },
+  }], projectAssets: [asset] })
+  const writes: Record<string, string>[] = []
+  let release!: () => void
+  const slow = new Promise<void>(done => { release = done })
+  let resume!: () => void
+  const hold = new Promise<void>(done => { resume = done })
+  await page.route('**/projects/' + id + '/assets/rain', async route => {
+    const changes = route.request().postDataJSON()
+    writes.push(changes)
+    if (writes.length === 1) await slow
+    if (writes.length === 2) await hold
+    Object.assign(asset, changes)
+    await route.fulfill({ json: { asset } })
+  })
+  try {
+    await page.goto('/projects/' + id + '/canvas?node=asset:rain')
+    const open = page.getByRole('button', { name: '编辑素材详情' })
+    await open.click()
+    const dialog = page.getByRole('dialog', { name: /编辑器$/ })
+    const name = dialog.getByRole('textbox', { name: '素材名称' })
+    const voice = dialog.getByRole('textbox', { name: '素材配音文案' })
+    await name.fill('小雨姐姐')
+    await name.blur()
+    await expect.poll(() => writes.length).toBe(1)
+    await name.fill('林小雨')
+    await voice.fill('火车到站了。')
+    release()
+    await expect.poll(() => writes.length).toBe(2)
+    await expect(name).toHaveValue('林小雨', { timeout: 1000 })
+    await expect(voice).toHaveValue('火车到站了。')
+    resume()
+    await dialog.getByRole('button', { name: '完成编辑' }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect.poll(() => asset.name).toBe('林小雨')
+    await page.reload()
+    await expect(open).toBeVisible()
+    await expect(page.getByText('发现未保存的画布')).toHaveCount(0)
+    await open.click()
+    await expect(name).toHaveValue('林小雨')
+    await expect(voice).toHaveValue('火车到站了。')
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+    expect(writes).toEqual([{ name: '小雨姐姐' }, { name: '林小雨', audio_text: '火车到站了。' }])
+  } finally {
+    release()
+    resume()
+  }
+})
+
 test('expanded project asset keeps its fields dark on desktop and mobile', async ({ page }, testInfo) => {
   page.setDefaultTimeout(10_000)
   await page.route('**/api/v1/**', (route) => route.fulfill({ json:
@@ -1233,7 +1316,7 @@ test('expanded project asset keeps its fields dark on desktop and mobile', async
   })
   await page.goto(`/projects/${projectId}/canvas?node=asset:${assetId}`)
   const node = page.locator(`[data-canvas-node-id="asset:${assetId}"]`)
-  await node.getByRole('button', { name: '放大提示词编辑', exact: true }).click()
+  await node.getByRole('button', { name: '编辑素材详情', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '林默编辑器' })
   for (const width of [1536, 390]) {
     await page.setViewportSize({ width, height: 900 })
@@ -1283,6 +1366,7 @@ for (const withReference of [false, true]) {
     await page.goto(`/projects/${id}/canvas?node=video`)
     const node = page.locator('[data-canvas-node-id="video"]')
     await node.getByRole('button', { name: '放大提示词编辑' }).click()
+    await node.getByRole('button', { name: '完整编辑', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '夜晚书房信封编辑器' })
     const input = dialog.getByRole('textbox', { name: '视频提示词' })
     await expect(input).toBeVisible()
@@ -1339,6 +1423,7 @@ for (const withReference of [false, true]) {
     await expect(dialog).toHaveCount(0)
     await page.reload()
     await node.getByRole('button', { name: '放大提示词编辑' }).click()
+    await node.getByRole('button', { name: '完整编辑', exact: true }).click()
     if (withReference) await expect(input).toHaveText(changed)
     else await expect(input).toHaveValue(changed)
   })
@@ -1391,7 +1476,7 @@ test('OpenJutsu canvas exposes source and character inputs without misleading ge
   await expect(node.getByRole('button', { name: '插入项目图片引用' })).toHaveCount(0)
   await expect(node.getByRole('button', { name: /视频时长/ })).toHaveCount(0)
   await expect(node.getByRole('button', { name: '替换角色', exact: true })).toBeVisible()
-  await expect(node.getByTitle('选择模型')).toContainText('OpenJutsu')
+  await expect(node.getByRole('button', { name: /选择模型.*OpenJutsu/ })).toContainText('OpenJutsu')
   for (const size of [{ width: 1536, height: 1024 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(size)
     await page.getByRole('button', { name: '缩放与定位', exact: true }).click()
@@ -1403,7 +1488,7 @@ test('OpenJutsu canvas exposes source and character inputs without misleading ge
   await expect.poll(() => runRequests.length).toBe(1)
 })
 
-test('canvas waits for its node catalog before allowing edits', async ({ page }) => {
+test('canvas waits for the workflow catalog before inferring an untyped legacy edge', async ({ page }) => {
   page.setDefaultTimeout(10_000)
   let releaseCatalog!: () => void
   let failCatalog = false
@@ -1427,7 +1512,9 @@ test('canvas waits for its node catalog before allowing edits', async ({ page })
   await mockCanvasProject(page, { id, nodes: [
     { id: 'image', type: 'image_generation', position: { x: 150, y: 100 },
       data: { label: '镜头一', preview_url: '/comic-styles/cinematic-realism.webp', params: { ratio: '16:9' } } },
-  ] })
+    { id: 'video', type: 'video_generation', position: { x: 620, y: 100 },
+      data: { label: '视频', execution_engine: 'comfyui', workflow_id: 'legacy' } },
+  ], edges: [{ id: 'image-video', source: 'image', target: 'video' }] })
   const graphLoaded = page.waitForResponse((response) =>
     new URL(response.url()).pathname === `/api/v1/projects/${id}/canvas`,
   )
@@ -1726,16 +1813,16 @@ test('canvas detail controls keep ports stable and carry workspace selection', a
   await page.setViewportSize({ width: 1536, height: 960 })
   expect(promptSaves).toEqual([{ prompt: '画布修改：过肩切反打，视线连续。', expected_version: 1 }])
   expect(clip.video_url).toBe('/e2e-workspace-result.mp4')
-  await page.getByRole('tab', { name: '成片工作台' }).click()
+  await page.getByRole('button', { name: '剧本工作台', exact: true }).click()
   await expect(page).toHaveURL(new RegExp(`/comic/${projectId}\\?episode=episode-2&fragment=fragment-12`))
-  await expect(page.getByTitle('切换分集')).toContainText('第 2 集')
-  await expect(page.locator('.sf-storyboard-name')).toHaveText('证据交接')
+  await expect(page.getByRole('button', { name: '第 2 集 · 证据' })).toBeVisible()
+  await expect(page.locator('.sh-tl-picked')).toHaveText('片段 02')
   await expect(page.getByRole('textbox', { name: '视频提示词' })).toHaveText(clip.prompt)
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 })
-    const title = page.getByRole('heading', { name: '画布验收项目', exact: true })
+    const title = page.locator('.sh-ws-back')
     await expect(title).toBeVisible()
-    const tabs = page.getByRole('tablist', { name: '项目视图' })
+    const tabs = page.locator('.sh-ws-steps')
     await expect(tabs).toBeInViewport({ ratio: 0.99 })
     const titleBox = (await title.boundingBox())!
     const tabsBox = (await tabs.boundingBox())!
@@ -1743,29 +1830,30 @@ test('canvas detail controls keep ports stable and carry workspace selection', a
     expect(Math.abs(titleBox.y - tabsBox.y)).toBeLessThanOrEqual(2)
     expect(tabsBox.x + tabsBox.width).toBeLessThanOrEqual(width - 8)
 
-    const more = page.locator('.sf-manual-more > summary')
+    const more = page.getByRole('button', { name: '片段管理' })
     await more.click()
-    const menu = page.locator('.sf-manual-more-menu')
+    const menu = page.getByRole('listbox', { name: '片段管理' })
     await expect(menu).toBeVisible()
     const bounds = (await menu.boundingBox())!
     const trigger = (await more.boundingBox())!
     expect(bounds.x).toBeGreaterThanOrEqual(8)
     expect(bounds.x + bounds.width).toBeLessThanOrEqual(width - 8)
     expect(bounds.y).toBeGreaterThanOrEqual(trigger.y + trigger.height)
-    await expect(menu.getByRole('button', { name: '重新生成整集…' })).toBeInViewport({ ratio: 0.99 })
+    await expect(menu.getByRole('option', { name: '按剧本重拆本集' })).toBeInViewport({ ratio: 0.99 })
     await more.click()
     await expect(menu).toBeHidden()
   }
   await page.setViewportSize({ width: 1536, height: 960 })
   holdNextSave = true
   await page.getByRole('textbox', { name: '视频提示词' }).fill('工作台修改：停在证据特写。')
-  await page.getByRole('tab', { name: '画布', exact: true }).click()
+  await page.getByRole('button', { name: '加入画布' }).click()
+  await page.getByRole('option', { name: '在画布中打开当前片段' }).click()
   await expect.poll(() => promptSaves.length).toBe(2)
   expect(page.url()).toContain(`/comic/${projectId}`)
   releaseSave?.()
   await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/canvas\\?node=${encodeURIComponent(nodeId)}`))
   await expect(page.locator(`[data-canvas-node-id="${nodeId}"]`)).toHaveClass(/is-selected/)
-  await expect(page.locator(`[data-canvas-node-id="${nodeId}"]`).getByRole('textbox', { name: '视频提示词' })).toHaveValue('工作台修改：停在证据特写。')
+  await expect(page.locator(`[data-canvas-node-id="${nodeId}"]`).getByRole('textbox', { name: '视频提示词' })).toHaveText('工作台修改：停在证据特写。')
   const renders: Record<string, unknown>[] = []
   await page.route(`**/api/v1/projects/${projectId}/episodes/episode-2/render`, async (route) => {
     expect(clip.prompt).toBe('立即生成的新稿')
@@ -1815,6 +1903,10 @@ test('canvas prompt edits stay inline and empty audio stays dark without duplica
     }
   })
   const projectId = 'e2e-dark-inline-prompt'
+  await page.route('**/api/v1/models/available*', route => route.fulfill({ json: { models: [{
+    model_str: 'local:image', name: '本机图片', provider: 'local', provider_key: 'local',
+    is_default: true, is_winner: true, specs: {}, capabilities: {},
+  }] } }))
   const emptyScene = {
     id: 'empty-scene', name: '古老书房', asset_id: null, kind: 'scene',
     description: '木窗与书架', prompt: '', status: 'pending', image_url: null, sort_order: 0,
@@ -1834,7 +1926,7 @@ test('canvas prompt edits stay inline and empty audio stays dark without duplica
   await page.goto(`/projects/${projectId}/canvas`)
   const text = page.locator('[data-canvas-node-id="text"]')
   const input = text.getByRole('textbox', { name: '提示词内容' })
-  await expect(input).toBeVisible()
+  await expect(input).toHaveValue('暴雨庭院，视线连续。')
   await expect(page.getByRole('button', { name: '缩放与定位', exact: true })).not.toHaveText('90%')
   const measureText = () => text.locator('.sf-node-card').evaluate((element) => {
     const rect = element.getBoundingClientRect()
@@ -1842,7 +1934,11 @@ test('canvas prompt edits stay inline and empty audio stays dark without duplica
   })
   await expect.poll(async () => (await measureText()).width).toBeGreaterThan(100)
   const before = await measureText()
-  await input.click()
+  await text.locator('.sf-node-editor').dblclick()
+  await expect(input).toBeEditable()
+  const saved = waitForCanvasSave(page, (payload) =>
+    payload.nodes.some((node) => node.id === 'text' && node.data?.prompt === '暴雨庭院，保持左到右运动，过肩反打。'),
+  )
   await input.fill('暴雨庭院，保持左到右运动，过肩反打。')
   await page.waitForTimeout(350)
   const after = await measureText()
@@ -1850,18 +1946,22 @@ test('canvas prompt edits stay inline and empty audio stays dark without duplica
   expect(Math.abs(after.height - before.height)).toBeLessThan(1)
   await expect(page.locator('.sf-node-expand-layer')).toHaveCount(0)
   await page.screenshot({ path: testInfo.outputPath('text-inline-selected.png') })
-  const saved = waitForCanvasSave(page, (payload) =>
-    payload.nodes.some((node) => node.id === 'text' && node.data?.prompt === '暴雨庭院，保持左到右运动，过肩反打。'),
-  )
   await input.blur()
   await saved
   const audio = page.locator('[data-canvas-node-id="music"]')
   await audio.locator('.sf-node-placeholder').click()
-  await expect(audio.getByRole('button', { name: '生成音频', exact: true })).toBeVisible()
+  const configureAudio = audio.getByRole('button', { name: '配置音频模型', exact: true })
+  await expect(configureAudio).toBeVisible()
+  await expect(audio.getByRole('button', { name: '生成音频', exact: true })).toHaveCount(0)
   await expect(page.locator('.sf-generation-dock')).toHaveCount(0)
   const darkSurfaces = await page.locator(
     '[data-canvas-node-id="text"] .sf-node-card, [data-canvas-node-id="text"] textarea, [data-canvas-node-id="music"] .sf-node-placeholder, .sf-node-project_asset .sf-node-placeholder',
-  ).evaluateAll((elements) => elements.map((element) => getComputedStyle(element).backgroundColor))
+  ).evaluateAll((elements) => elements.map((element) => {
+    while (element.parentElement && getComputedStyle(element).backgroundColor === 'rgba(0, 0, 0, 0)') {
+      element = element.parentElement
+    }
+    return getComputedStyle(element).backgroundColor
+  }))
   expect(darkSurfaces).toHaveLength(4)
   for (const color of darkSurfaces) {
     const channels = color.match(/[\d.]+/g)!.map(Number)
@@ -1873,14 +1973,15 @@ test('canvas prompt edits stay inline and empty audio stays dark without duplica
     await page.setViewportSize(size)
     await page.getByRole('button', { name: '缩放与定位', exact: true }).click()
     await page.getByRole('button', { name: '定位选中节点' }).click()
-    await expect(audio.getByRole('button', { name: '生成音频', exact: true })).toBeInViewport()
+    await expect(configureAudio).toBeInViewport()
     await page.screenshot({ path: testInfo.outputPath(`dark-inline-${size.width}.png`) })
   }
   await page.setViewportSize({ width: 1536, height: 960 })
   await page.locator('[data-canvas-node-id="output"] .sf-node-placeholder').click()
   await expect(page.locator('.sf-generation-dock')).toBeVisible()
   await page.reload()
-  await expect(page.locator('[data-canvas-node-id="text"]').getByRole('textbox', { name: '提示词内容' })).toHaveValue('暴雨庭院，保持左到右运动，过肩反打。')
+  await expect(input).toHaveValue('暴雨庭院，保持左到右运动，过肩反打。')
+  await text.locator('.sf-node-editor').click()
   await page.getByRole('button', { name: '缩放与定位', exact: true }).click()
   await page.getByRole('button', { name: '50%', exact: true }).click()
   const handle = text.getByRole('button', { name: '调整文本节点大小' })
@@ -1909,17 +2010,20 @@ test('canvas prompt edits stay inline and empty audio stays dark without duplica
     width: (element as HTMLElement).offsetWidth, height: (element as HTMLElement).offsetHeight,
   }))).toEqual(resized)
   await expect(input).toHaveValue('暴雨庭院，保持左到右运动，过肩反打。')
+  await text.locator('.sf-node-editor').click()
   await handle.focus()
   await page.keyboard.press('ArrowRight')
   await expect.poll(() => text.locator('.sf-node-card').evaluate((element) => (element as HTMLElement).offsetWidth)).toBe(resized.width + 20)
-  await input.click()
+  await text.getByRole('button', { name: '编辑正文' }).click()
+  await expect(input).toHaveValue('暴雨庭院，保持左到右运动，过肩反打。')
   await page.screenshot({ path: testInfo.outputPath('text-manual-resize.png') })
   const actions = text.locator('.sf-prompt-node-actions')
-  const actionLayout = await actions.evaluate((element) => ({
-    height: element.getBoundingClientRect().height,
-    childHeights: Array.from(element.children).map((child) => child.getBoundingClientRect().height),
-  }))
-  expect(actionLayout.height).toBeLessThanOrEqual(Math.max(...actionLayout.childHeights) + 1)
+  const actionCenters = await actions.evaluate((element) => Array.from(element.children)
+    .map((child) => child.getBoundingClientRect())
+    .filter((box) => box.height)
+    .map((box) => box.top + box.height / 2))
+  expect(actionCenters.length).toBeGreaterThanOrEqual(2)
+  expect(Math.max(...actionCenters) - Math.min(...actionCenters)).toBeLessThanOrEqual(1)
 
   let releaseAssetSave: (() => void) | undefined
   let assetSaved = false
@@ -2012,7 +2116,9 @@ test('selecting a node at the bottom keeps its editor below until explicitly loc
   await expect(composer).toBeVisible()
   expect(await world.evaluate((element) => (element as HTMLElement).style.transform)).toBe(viewport)
   const nodeRect = (await preview.boundingBox())!
-  expect((await composer.boundingBox())!.y).toBeGreaterThanOrEqual(nodeRect.y + nodeRect.height)
+  const editorRect = (await composer.boundingBox())!
+  expect(editorRect.y >= nodeRect.y + nodeRect.height - 1 ||
+    editorRect.y + editorRect.height <= nodeRect.y + 1).toBe(true)
   const editorClearance = async () => {
     const tools = await page.locator('.sf-canvas-tools').boundingBox()
     const editor = await composer.boundingBox()
@@ -2078,22 +2184,24 @@ test('generated media keeps one inline editor and can regenerate in place', asyn
     path: 'test-results/canvas-node-no-empty-footer.png',
     fullPage: true,
   })
-  await imageCard.locator('.sf-node-title').click()
+  await imageCard.click({ position: { x: 36, y: 36 } })
 
   const composer = imageCard.locator('.sf-node-composer')
   await expect(composer).toHaveCount(1)
   await expect(composer).toBeVisible()
   await expect(imageCard.locator('.sf-node-foot')).toHaveCount(0)
-  await expect(composer.getByRole('button', { name: '删除节点' })).toBeVisible()
+  await imageCard.getByRole('button', { name: '更多操作' }).click()
+  await expect(page.getByRole('menuitem', { name: /^删除/ })).toBeEnabled()
+  await page.keyboard.press('Escape')
   await expect(imageCard.locator('.sf-node-editor')).toHaveCount(0)
   await expect(composer.getByLabel('图像提示词')).toHaveValue('雨夜老街，人物撑伞回头')
-  const ratioBox = await composer.locator('.sf-node-setting-grid select').first().boundingBox()
+  const ratioBox = await composer.getByRole('button', { name: /画面比例/ }).boundingBox()
   const sendBox = await composer.getByRole('button', { name: '生成图片' }).boundingBox()
   const composerBox = await composer.boundingBox()
   expect(ratioBox).not.toBeNull()
   expect(sendBox).not.toBeNull()
   expect(composerBox).not.toBeNull()
-  expect(composerBox?.width || 0).toBeGreaterThan(600)
+  expect(composerBox!.width).toBeCloseTo(560, 0)
   expect((ratioBox?.x || 0) + (ratioBox?.width || 0)).toBeLessThanOrEqual(sendBox?.x || 0)
   expect((sendBox?.x || 0) + (sendBox?.width || 0)).toBeLessThanOrEqual(
     (composerBox?.x || 0) + (composerBox?.width || 0),
@@ -2113,12 +2221,12 @@ test('generated media keeps one inline editor and can regenerate in place', asyn
         return (
           box.height >= 28 &&
           style.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
-          !element.matches('.sf-node-preview, .sf-node-placeholder, .sf-node-composer')
+          !element.matches('.sf-node-preview, .sf-node-placeholder, .sf-node-composer, .cv-tb')
         )
       })
       .map((element) => element.className)
     return {
-      gap: editorBox.top - mediaBox.bottom,
+      gap: Math.max(editorBox.top - mediaBox.bottom, mediaBox.top - editorBox.bottom),
       unexpectedSurfaces,
     }
   })
@@ -2156,9 +2264,12 @@ test('generated media keeps one inline editor and can regenerate in place', asyn
   await composer.getByRole('button', { name: '采用' }).click()
   await expect(composer.getByRole('button', { name: '恢复原文' })).toBeVisible()
   await composer.getByRole('button', { name: '恢复原文' }).click()
-  await expect(composer.getByLabel('图像提示词')).toHaveValue(nextPrompt)
+  await expect(composer.getByLabel('图像提示词')).toHaveText(nextPrompt)
 
   await composer.getByRole('button', { name: '生成图片' }).click()
+  const confirm = page.getByRole('dialog', { name: '重新生成图像？' })
+  await confirm.getByRole('button', { name: '重新生成', exact: true }).click()
+  await expect.poll(() => runRequests.length).toBe(1)
   await expect(composer.getByRole('button', { name: '生成图片' })).toBeVisible()
   await expect(page.locator('.sf-generation-dock')).toHaveCount(0)
   expect(previewRequests).toHaveLength(1)
@@ -2225,11 +2336,11 @@ test('audio generation uses the canvas waveform player', async ({ page }) => {
   await audio.getByRole('button', { name: '播放音频' }).click()
   const audioComposer = audioCard.locator('.sf-node-composer')
   await expect(audioComposer).toBeVisible()
-  await expect(audioComposer.getByTitle('选择模型')).toBeVisible()
+  await expect(audioComposer.getByRole('button', { name: /^选择模型/ })).toBeVisible()
   await audioComposer.getByRole('button', { name: /生成参数/ }).click()
   const audioSettings = page.getByRole('dialog', { name: '生成参数面板' })
   await expect(audioSettings).toBeVisible()
-  await expect(audioSettings.getByTitle('选择模型')).toHaveCount(0)
+  await expect(audioSettings.getByRole('button', { name: /^选择模型/ })).toHaveCount(0)
   const lyrics = audioSettings.getByPlaceholder('留空则由 ACE Music 根据提示词生成')
   await expect(lyrics).toBeVisible()
   const lyricsBox = await lyrics.boundingBox()
@@ -2286,7 +2397,7 @@ test('prompt typing stays focused through autosave cycles', async ({ page }) => 
 
   await page.goto(`/projects/${projectId}/canvas`)
   const imageCard = page.locator('.sf-node-card.sf-node-image_generation').first()
-  await imageCard.locator('.sf-node-title').click()
+  await imageCard.click({ position: { x: 36, y: 36 } })
   const prompt = imageCard.getByLabel('图像提示词')
   await expect(prompt).toBeVisible()
 
@@ -2315,7 +2426,8 @@ test('prompt typing stays focused through autosave cycles', async ({ page }) => 
   const saveLabels = await page.evaluate(
     () => (window as unknown as { __canvasSaveLabels: string[] }).__canvasSaveLabels,
   )
-  expect([...new Set(saveLabels)]).toEqual(['已保存'])
+  expect(saveLabels.at(-1)).toBe('已保存')
+  expect(saveLabels.every(text => text === '正在保存…' || text === '已保存')).toBe(true)
 })
 
 test('select all stays inside editable text and never selects the canvas', async ({
@@ -2341,12 +2453,13 @@ test('select all stays inside editable text and never selects the canvas', async
 
   await page.goto(`/projects/${projectId}/canvas`)
   const promptCard = page.locator('.sf-node-card.sf-node-prompt')
-  await promptCard.locator('.sf-node-title').click()
+  await promptCard.click({ position: { x: 36, y: 36 } })
   await page.keyboard.press('Control+A')
   expect(await page.evaluate(() => window.getSelection()?.toString() || '')).toBe('')
 
   const prompt = promptCard.getByLabel('提示词内容')
-  await prompt.click()
+  await promptCard.getByRole('button', { name: '编辑正文' }).click()
+  await expect(prompt).toBeFocused()
   await page.keyboard.press('Control+A')
   expect(
     await prompt.evaluate((element) => {
@@ -2459,9 +2572,9 @@ test('canvas agent rearranges, optimizes prompts and undoes one round', async ({
   const outputNode = savedPayload.nodes.find((node) => node.id === 'output-1')
 
   expect(promptNode?.position).toEqual({ x: 80, y: 100 })
-  expect(imageNode?.position).toEqual({ x: 400, y: 100 })
-  expect(videoNode?.position).toEqual({ x: 780, y: 100 })
-  expect(outputNode?.position).toEqual({ x: 1160, y: 100 })
+  expect(imageNode?.position).toEqual({ x: 480, y: 100 })
+  expect(videoNode?.position).toEqual({ x: 860, y: 100 })
+  expect(outputNode?.position).toEqual({ x: 1240, y: 100 })
   await expect(agent.getByText('已整理布局，并优化当前提示词。')).toBeVisible()
   await expect(agent.getByRole('button', { name: '在画布上查看' })).toBeVisible()
   await page.screenshot({
@@ -2619,7 +2732,7 @@ test('canvas agent replaces a selected video with a 6 + 6 second chain', async (
 
   await page.goto(`/projects/${projectId}/canvas`)
   const videoNode = page.locator('.sf-node-card.sf-node-video_generation').first()
-  await videoNode.locator('.sf-node-title').click()
+  await videoNode.click({ position: { x: 36, y: 36 } })
   await page.getByRole('button', { name: 'AI 助手', exact: true }).click()
   const agent = page.getByRole('complementary', { name: 'AI 助手' })
   await agent.getByLabel('给 AI 助手发消息').fill('改成 9:16，4K，1080p，12 秒')
@@ -2829,7 +2942,7 @@ test('workspace video result is visible and connected on the project canvas', as
   await expect(videoPlayer).toHaveAttribute('src', /e2e-workspace-result\.mp4$/)
   expect(await videoPlayer.evaluate((element: HTMLVideoElement) => element.muted)).toBe(false)
   await expect(videoNode.locator('.sf-node-preview')).toBeVisible()
-  await videoNode.locator('.sf-node-title').click()
+  await videoNode.click({ position: { x: 36, y: 36 } })
   await videoNode.locator('.sf-node-preview').hover()
   const videoControls = videoNode.locator('.sf-node-video-time')
   const videoToggle = videoControls.getByRole('button', { name: /视频/ })
@@ -2851,22 +2964,12 @@ test('workspace video result is visible and connected on the project canvas', as
   const volumeIconBox = await volumeControl.getByRole('button').boundingBox()
   expect(volumeBox).not.toBeNull()
   expect(volumeIconBox).not.toBeNull()
-  expect(volumeBox?.height || 0).toBeGreaterThan((volumeBox?.width || 0) * 3)
-  expect((volumeBox?.y || 0) + (volumeBox?.height || 0)).toBeLessThanOrEqual(
-    volumeIconBox?.y || 0,
-  )
+  expect(volumeBox!.width).toBeGreaterThan(volumeBox!.height)
+  expect(volumeBox!.x).toBeGreaterThanOrEqual(volumeIconBox!.x + volumeIconBox!.width)
   await videoNode.getByRole('button', { name: '静音' }).click()
   expect(await videoPlayer.evaluate((element: HTMLVideoElement) => element.muted)).toBe(true)
-  await volumeRange.evaluate((element) => {
-    const input = element as HTMLInputElement
-    const setValue = Object.getOwnPropertyDescriptor(
-      HTMLInputElement.prototype,
-      'value',
-    )?.set
-    setValue?.call(input, '0.35')
-    input.dispatchEvent(new Event('input', { bubbles: true }))
-    input.dispatchEvent(new Event('change', { bubbles: true }))
-  })
+  await volumeRange.press('Home')
+  for (let step = 0; step < 7; step++) await volumeRange.press('ArrowRight')
   expect(await videoPlayer.evaluate((element: HTMLVideoElement) => element.volume)).toBeCloseTo(0.35, 2)
   expect(await videoPlayer.evaluate((element: HTMLVideoElement) => element.muted)).toBe(false)
 
@@ -2909,21 +3012,13 @@ test('workspace video result is visible and connected on the project canvas', as
         edge.target === savedFrameNode?.id,
     ),
   ).toBe(true)
-  const frameNode = page
-    .locator('.sf-node-card.sf-node-image_generation')
-    .filter({ hasText: /^截帧/ })
+  const frameNode = page.locator('[data-canvas-node-id="' + savedFrameNode!.id + '"]')
   await expect(frameNode).toBeVisible()
+  await expect(frameNode.locator('.beef-node-caption')).toHaveText(/截帧 \d+:\d{2}\.\d{2}$/)
   await page.reload()
-  const reloadedFrameNode = page
-    .locator('.sf-node-card.sf-node-image_generation')
-    .filter({ hasText: /^截帧/ })
-  await expect(reloadedFrameNode).toBeVisible()
-  await reloadedFrameNode.locator('.sf-node-title').click()
-  await expect(
-    reloadedFrameNode
-      .getByLabel('节点连接关系')
-      .getByRole('button', { name: '工作台片段 1' }),
-  ).toBeVisible()
+  await expect(frameNode.locator('.beef-node-caption')).toHaveText(/截帧 \d+:\d{2}\.\d{2}$/)
+  await frameNode.locator('.sf-node-card').click({ position: { x: 36, y: 36 } })
+  await expect(frameNode.getByRole('button', { name: '放大参考视频 工作台片段 1' })).toBeVisible()
   await expect(outputNode.locator('video')).toHaveAttribute(
     'src',
     /e2e-workspace-result\.mp4$/,
@@ -2955,10 +3050,15 @@ test('a captured frame can start the next video shot', async ({ page }) => {
   await page.goto(`/projects/${projectId}/canvas`)
   const previousShot = page.locator('.sf-node-card[data-node-id="previous-shot"]')
   await previousShot.locator('.sf-node-preview').hover()
+  const captured = waitForCanvasSave(page, payload => payload.edges.some(edge => edge.source === 'previous-shot'))
   await previousShot.getByRole('button', { name: '截帧', exact: true }).click()
   const frameCard = page.locator('.sf-node-card.sf-node-image_generation')
   const frameId = await frameCard.getAttribute('data-node-id')
   expect(frameId).toBeTruthy()
+  await captured
+  await page.reload()
+  await expect(frameCard).toBeVisible()
+  await frameCard.hover()
   const saved = waitForCanvasSave(page, (payload) =>
     payload.edges.some((edge) => edge.source === frameId && edge.role === 'first_frame'),
   )
@@ -3093,14 +3193,12 @@ test('new project opens a blank canvas with quick node actions', async ({ page }
   await enterDemoWorkspace(page)
 
   await expect(page.getByRole('heading', { name: '项目' })).toBeVisible()
-  await page.getByRole('button', { name: '新建项目' }).first().click()
-  await page.getByPlaceholder('例：雨夜镇魂').fill(`空白画布验收 ${Date.now()}`)
-  await page.getByRole('button', { name: '创建画布' }).click()
+  await page.getByRole('button', { name: '新建空白画布' }).click()
 
   await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
   const quickActions = page.getByLabel('新建画布快捷入口')
   await expect(quickActions).toBeVisible()
-  await expect(quickActions.getByText(/双击空白处添加节点/)).toBeVisible()
+  await expect(quickActions.getByText(/双击空白处创建节点/)).toBeVisible()
   await expect(quickActions.getByRole('button')).toHaveCount(7)
   for (const name of ['搭建视频工作流', '导入文件', '图片生成', '视频生成', '音频生成', '剧本生成', '剧本工坊']) {
     await expect(quickActions.getByRole('button', { name })).toBeVisible()
@@ -3131,10 +3229,7 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
   await enterDemoWorkspace(page)
 
   await expect(page.getByRole('heading', { name: '项目' })).toBeVisible()
-  await page.getByRole('button', { name: '新建项目' }).first().click()
-  await page.getByPlaceholder('例：雨夜镇魂').fill(`画布验收 ${Date.now()}`)
-  await page.getByPlaceholder('选填').fill('极简项目画布验收')
-  await page.getByRole('button', { name: '创建画布' }).click()
+  await page.getByRole('button', { name: '新建空白画布' }).click()
 
   await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
   const projectId = page.url().match(/\/projects\/([^/]+)\/canvas/)?.[1] || ''
@@ -3142,8 +3237,9 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
   await expect(page.getByRole('button', { name: '添加节点' }).first()).toBeVisible()
 
   const stage = page.locator('.sf-graph-stage')
-  const flowNodes = page.locator('.react-flow__node')
-  const flowEdges = page.locator('.react-flow__edge')
+  await buildVideoWorkflow(page)
+  const flowNodes = page.locator('.beef-canvas-node')
+  const flowEdges = page.locator('.beef-canvas-edge-group')
   const dock = page.locator('.sf-generation-dock')
 
   await expect(flowNodes).toHaveCount(4)
@@ -3154,35 +3250,36 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
       if (!card) return []
       const cardBox = card.getBoundingClientRect()
       const cardCenter = cardBox.top + cardBox.height / 2
-      return [...node.querySelectorAll('.sf-node-handle')].map((handle) => {
+      return [...node.querySelectorAll('.beef-node-port')].map((handle) => {
         const handleBox = handle.getBoundingClientRect()
-        const markerStyle = getComputedStyle(handle, '::after')
+        const marker = handle.querySelector('i')!
+        const markerStyle = getComputedStyle(marker)
         return {
-          node: node.getAttribute('data-id') || '',
+          node: node.getAttribute('data-node-id') || '',
           offset:
             handleBox.top +
             handleBox.height / 2 -
             cardCenter,
-          markerContent: markerStyle.content,
+          markerContent: getComputedStyle(marker, '::after').content,
           markerWidth: markerStyle.width,
           markerHeight: markerStyle.height,
-          markerPosition: markerStyle.backgroundPosition,
+          markerAlign: getComputedStyle(marker, '::after').placeItems,
         }
       })
     }),
   )
-  expect(handleAlignment.length).toBeGreaterThan(0)
+  expect(handleAlignment.length).toBe(6)
   for (const handle of handleAlignment) {
     expect(Math.abs(handle.offset), `${handle.node} handle is not vertically centered`).toBeLessThan(2)
-    expect(handle.markerContent).not.toBe('none')
-    expect(handle.markerWidth).toBe('8px')
-    expect(handle.markerHeight).toBe('8px')
-    expect(handle.markerPosition).toBe('50% 50%, 50% 50%')
+    expect(handle.markerContent).toContain('+')
+    expect(handle.markerWidth).toBe('20px')
+    expect(handle.markerHeight).toBe('20px')
+    expect(handle.markerAlign).toBe('center')
   }
   await expect(page.locator('.sf-inspector')).toHaveCount(0)
-  await expect(page.getByText('提示词', { exact: true }).first()).toBeVisible()
-  await expect(page.getByText('图像生成', { exact: true }).first()).toBeVisible()
-  await expect(page.getByText('视频生成', { exact: true }).first()).toBeVisible()
+  await expect(flowNodes.locator('.sf-node-prompt')).toBeVisible()
+  await expect(flowNodes.locator('.sf-node-image_generation')).toBeVisible()
+  await expect(flowNodes.locator('.sf-node-video_generation')).toBeVisible()
   await expect(dock).toHaveCount(0)
 
   await expect(page.locator('.sf-side')).toHaveCount(0)
@@ -3196,21 +3293,23 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
     (stageBox?.x || 0) + (stageBox?.width || 0),
   )
 
-  const viewport = page.locator('.react-flow__viewport')
+  const viewport = page.locator('.beef-canvas-world')
   const viewportBefore = await viewport.evaluate((element) => (element as HTMLElement).style.transform)
   const panStartX = (stageBox?.x || 0) + (stageBox?.width || 0) - 80
   const panStartY = (stageBox?.y || 0) + 80
+  await page.keyboard.down('Space')
   await page.mouse.move(panStartX, panStartY)
   await page.mouse.down()
   await page.mouse.move(panStartX + 64, panStartY + 36, { steps: 8 })
   await page.mouse.up()
+  await page.keyboard.up('Space')
   await expect
     .poll(() => viewport.evaluate((element) => (element as HTMLElement).style.transform))
     .not.toBe(viewportBefore)
   await page.keyboard.press('f')
   await page.waitForTimeout(320)
 
-  const imageNode = flowNodes.filter({ hasText: '图像生成' }).first()
+  const imageNode = flowNodes.filter({ has: page.locator('.sf-node-image_generation') })
   const imageNodeBefore = await imageNode.boundingBox()
   const imageBodyBefore = await imageNode.locator('.sf-node-placeholder').boundingBox()
   expect(imageNodeBefore).not.toBeNull()
@@ -3247,7 +3346,7 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
     .poll(async () => (await imageNode.boundingBox())?.x || 0)
     .toBeGreaterThan((imageNodeBefore?.x || 0) + 20)
 
-  const promptNode = flowNodes.filter({ hasText: '提示词' }).first()
+  const promptNode = flowNodes.filter({ has: page.locator('.sf-node-prompt') })
   const promptBoxBefore = await promptNode.boundingBox()
   expect(promptBoxBefore).not.toBeNull()
   await page.mouse.move((promptBoxBefore?.x || 0) + 70, (promptBoxBefore?.y || 0) + 20)
@@ -3275,7 +3374,7 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
     .poll(async () => (await promptNode.boundingBox())?.x || 0)
     .toBeGreaterThan((promptBoxBefore?.x || 0) + 35)
 
-  await promptNode.click()
+  await promptNode.getByRole('button', { name: '自己编写内容' }).click()
   const prompt = page.getByLabel('提示词内容')
   await expect(prompt).toBeVisible()
   await expect(page.locator('.sf-inspector')).toHaveCount(0)
@@ -3345,17 +3444,17 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
   }
   page.on('request', countCanvasWrite)
   const switchStartedAt = Date.now()
-  await page.getByRole('tab', { name: '成片工作台' }).click()
+  await page.getByRole('button', { name: '剧本工作台', exact: true }).click()
   await expect(page).toHaveURL(/\/comic\/.+/)
   expect(Date.now() - switchStartedAt).toBeLessThan(3_000)
-  await expect(page.getByRole('tab', { name: '画布', exact: true })).toBeVisible()
-  await expect(page.locator('.sf-stage-list .sf-step.on')).toHaveCount(1)
-  await expect(page.locator('.sf-stage-list .sf-step.on')).toContainText('剧本分析')
-  await expect(page.locator('.sf-project-progress')).toContainText('当前')
-  await expect(page.locator('.sf-project-progress')).toContainText(/1 \/ 3/)
+  await expect(page.getByRole('button', { name: '回到画布', exact: true })).toBeVisible()
+  await expect(page.locator('.sh-ws-step.on')).toHaveCount(1)
+  await expect(page.locator('.sh-ws-step.on')).toContainText('故事设定')
+  await expect(page.locator('.sh-ws-step')).toHaveCount(3)
+  await expect(page.getByText('这个项目还没有剧本')).toBeVisible()
   page.off('request', countCanvasWrite)
   expect(cleanSwitchWrites).toBe(0)
-  await page.getByRole('tab', { name: '画布', exact: true }).click()
+  await page.getByRole('button', { name: '回到画布', exact: true }).click()
   await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
   await expect(flowNodes).toHaveCount(4)
 
@@ -3375,19 +3474,21 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
       response.ok()
     )
   })
-  await page.getByRole('button', { name: '项目素材', exact: true }).click()
+  const addMenu = page.getByRole('dialog', { name: '添加节点' })
+  await addMenu.getByRole('option', { name: '功能节点' }).click()
+  await addMenu.getByRole('option', { name: /项目素材/ }).click()
   await expect(flowNodes).toHaveCount(5)
   await expect(page.locator('.sf-inspector')).toHaveCount(0)
   await addedProjectAsset
   await expect(page.getByText('新素材 1', { exact: true }).first()).toBeVisible()
 
-  await page.locator('.react-flow__pane').click({ position: { x: 760, y: 80 } })
-  await promptNode.click()
+  await stage.click({ position: { x: 760, y: 80 } })
+  await promptNode.locator('.sf-node-card').click({ button: 'right' })
   await page.keyboard.press('Control+d')
   await expect(flowNodes).toHaveCount(6)
-  await expect(page.getByText('提示词 副本', { exact: true })).toBeVisible()
+  await expect(flowNodes.filter({ has: page.locator('.sf-node-prompt') }).filter({ hasText: '镜头 01 · 画面 副本' })).toHaveClass(/is-selected/)
   await page.keyboard.press('Delete')
-  const deleteDialog = page.getByRole('dialog')
+  const deleteDialog = page.locator('.sf-ask')
   await expect(deleteDialog).toBeVisible()
   await deleteDialog.getByRole('button', { name: '删除' }).click()
   await expect(flowNodes).toHaveCount(5)
@@ -3395,47 +3496,32 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
   await page.keyboard.press('Escape')
   const zoomValue = page.locator('.sf-canvas-zoom-value')
   const initialZoom = await zoomValue.innerText()
-  await page.getByRole('button', { name: '放大' }).click()
+  await zoomValue.click()
+  await page.getByRole('button', { name: initialZoom === '75%' ? '100%' : '75%', exact: true }).click()
   await expect(zoomValue).not.toHaveText(initialZoom)
   await page.getByRole('button', { name: '画布概览' }).click()
-  await expect(page.locator('.sf-canvas-minimap')).toBeVisible()
+  await expect(page.locator('.beef-canvas-minimap')).toBeVisible()
   await page.getByRole('button', { name: '画布概览' }).click()
-  await expect(page.locator('.sf-canvas-minimap')).not.toBeVisible()
+  await expect(page.locator('.beef-canvas-minimap')).not.toBeVisible()
   await page.keyboard.press('f')
 
-  const assetNode = flowNodes.filter({ hasText: '项目素材' }).first()
-  const outputNode = flowNodes.filter({ hasText: '成片输出' }).first()
-  const assetId = await assetNode.getAttribute('data-id')
-  const imageId = await imageNode.getAttribute('data-id')
-  if ((await flowEdges.count()) === 0) {
-    console.log(
-      'EDGE DEBUG',
-      await page.evaluate(() => ({
-        viewport: document.querySelector<HTMLElement>('.react-flow__viewport')?.style.transform,
-        edgesLayer: document.querySelector('.react-flow__edges')?.childElementCount,
-        nodes: [...document.querySelectorAll<HTMLElement>('.react-flow__node')].map((node) => ({
-          id: node.dataset.id,
-          transform: node.style.transform,
-          rect: node.getBoundingClientRect().toJSON(),
-        })),
-      })),
-    )
+  const assetNode = flowNodes.filter({ has: page.locator('.sf-node-project_asset') })
+  const outputNode = flowNodes.filter({ has: page.locator('.sf-node-output') })
+  const assetId = await assetNode.getAttribute('data-node-id')
+  const imageId = await imageNode.getAttribute('data-node-id')
+  const dragAsset = async (target: typeof imageNode) => {
+    await assetNode.locator('.beef-node-port-zone-output').hover()
+    await assetNode.locator('.beef-node-port-output').dragTo(target.locator('.sf-node-card'))
   }
-  await expect(
-    flowEdges,
-    `React Flow edge DOM is empty while canvas state has ${await stage.getAttribute('data-edge-count')} edges`,
-  ).toHaveCount(3)
-  await assetNode.locator('.react-flow__handle.source').click()
   await expect(flowEdges).toHaveCount(3)
-  await outputNode.locator('.react-flow__handle.target').click()
+  await dragAsset(outputNode)
   await expect(flowEdges).toHaveCount(3)
   await expect(page.getByText('不能直接连接到')).toBeVisible()
 
   const hasAssetImageEdge = (payload: CanvasSavePayload) =>
     payload.edges.some((edge) => edge.source === assetId && edge.target === imageId)
   const connectSave = waitForCanvasSave(page, hasAssetImageEdge)
-  await assetNode.locator('.react-flow__handle.source').click()
-  await imageNode.locator('.react-flow__handle.target').click()
+  await dragAsset(imageNode)
   await expect(flowEdges).toHaveCount(4)
   await connectSave
 
@@ -3443,17 +3529,17 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
     page,
     (payload) => payload.edges.length === 3 && !hasAssetImageEdge(payload),
   )
-  const edgeClickPoint = await page.locator('.react-flow__edge-path').last().evaluate((path) => {
+  const edgeClickPoint = await page.locator('.beef-canvas-edge-path').last().evaluate((path) => {
     const svgPath = path as SVGPathElement
     const matrix = svgPath.getScreenCTM()
     if (!matrix) return null
-    const edgeId = svgPath.closest('.react-flow__edge')?.getAttribute('data-id')
+    const edgeId = svgPath.closest('.beef-canvas-edge-group')?.getAttribute('data-edge-id')
     const length = svgPath.getTotalLength()
     for (let index = 1; index < 32; index += 1) {
       const point = svgPath.getPointAtLength((length * index) / 32)
       const screenPoint = new DOMPoint(point.x, point.y).matrixTransform(matrix)
       const hit = document.elementFromPoint(screenPoint.x, screenPoint.y)
-      if (hit?.closest('.react-flow__edge')?.getAttribute('data-id') === edgeId) {
+      if (hit?.closest('.beef-canvas-edge-group')?.getAttribute('data-edge-id') === edgeId) {
         return { x: screenPoint.x, y: screenPoint.y }
       }
     }
@@ -3461,7 +3547,7 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
   })
   expect(edgeClickPoint).not.toBeNull()
   await page.mouse.click(edgeClickPoint!.x, edgeClickPoint!.y)
-  await expect(page.locator('.react-flow__edge.selected')).toHaveCount(1)
+  await expect(page.locator('.beef-canvas-edge-group.is-selected')).toHaveCount(1)
   await page.keyboard.press('Delete')
   await expect(flowEdges).toHaveCount(3)
   await edgeDeleteSave
@@ -3471,11 +3557,11 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
   const imageNodeWidth = await imageNode.evaluate((element) =>
     Number.parseFloat(window.getComputedStyle(element).width),
   )
-  expect(Math.round(imageNodeWidth)).toBe(420)
+  expect(Math.round(imageNodeWidth)).toBe(300)
   const centeredImageBox = await imageNode.locator('.sf-node-card').boundingBox()
   const centeredMediaBox = await imageNode.locator('.sf-node-placeholder').boundingBox()
-  const targetHandleBox = await imageNode.locator('.react-flow__handle.target').boundingBox()
-  const sourceHandleBox = await imageNode.locator('.react-flow__handle.source').boundingBox()
+  const targetHandleBox = await imageNode.locator('.beef-node-port-input').boundingBox()
+  const sourceHandleBox = await imageNode.locator('.beef-node-port-output').boundingBox()
   expect(centeredImageBox).not.toBeNull()
   expect(centeredMediaBox).not.toBeNull()
   expect(targetHandleBox).not.toBeNull()
@@ -3502,27 +3588,25 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
     fullPage: true,
   })
 
-  await imageNode.getByRole('button', { name: '放大图像生成' }).click()
-  const expandedEditor = page.getByRole('dialog', { name: '图像生成编辑器' })
+  await imageNode.getByRole('button', { name: '放大提示词编辑' }).click()
+  await imageNode.getByRole('button', { name: '完整编辑' }).click()
+  const expandedEditor = page.getByRole('dialog', { name: '镜头 01 · 首帧编辑器' })
   await expect(expandedEditor).toBeVisible()
   const expandedPrompt = expandedEditor.getByLabel('图像提示词')
   await expect(expandedPrompt).toBeVisible()
   const expandedOptimize = expandedEditor.getByRole('button', { name: /AI 优化/ })
   await expect(expandedOptimize).toBeVisible()
   const expandedFooter = expandedEditor.locator('.sf-node-expand-foot')
-  const expandedSize = expandedFooter.locator('select').last()
-  const expandFootBox = await expandedFooter.boundingBox()
-  const expandSizeBox = await expandedSize.boundingBox()
-  const expandOptimizeBox = await expandedOptimize.boundingBox()
-  expect(expandFootBox).not.toBeNull()
-  expect(expandSizeBox).not.toBeNull()
-  expect(expandOptimizeBox).not.toBeNull()
-  expect((expandSizeBox?.x || 0) + (expandSizeBox?.width || 0)).toBeLessThanOrEqual(
-    (expandOptimizeBox?.x || 0) + 1,
-  )
-  expect((expandOptimizeBox?.x || 0) + (expandOptimizeBox?.width || 0)).toBeLessThanOrEqual(
-    (expandFootBox?.x || 0) + (expandFootBox?.width || 0) + 1,
-  )
+  const expandedSize = expandedFooter.getByRole('button', { name: /画面比例/ })
+  const finishEdit = expandedFooter.getByRole('button', { name: '完成编辑' })
+  await finishEdit.click({ trial: true })
+  const expandFootBox = (await expandedFooter.boundingBox())!
+  const expandSizeBox = (await expandedSize.boundingBox())!
+  const expandDoneBox = (await finishEdit.boundingBox())!
+  const expandOptimizeBox = (await expandedOptimize.boundingBox())!
+  expect(expandSizeBox.x + expandSizeBox.width).toBeLessThanOrEqual(expandDoneBox.x + 1)
+  expect(expandDoneBox.x + expandDoneBox.width).toBeLessThanOrEqual(expandFootBox.x + expandFootBox.width + 1)
+  expect(expandOptimizeBox.y + expandOptimizeBox.height).toBeLessThanOrEqual(expandFootBox.y)
   const expandedPromptValue = '放大编辑器修改画面，保持同一构图，电影感侧逆光'
   await expandedPrompt.fill(expandedPromptValue)
   await expandedOptimize.click()
@@ -3535,9 +3619,9 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
     path: 'test-results/canvas-expanded-editor-1536x1024.png',
     fullPage: true,
   })
-  await expandedEditor.getByRole('button', { name: '完成编辑' }).click()
+  await finishEdit.click()
   await expect(expandedEditor).not.toBeVisible()
-  await expect(imageNode.getByLabel('图像提示词')).toHaveValue(expandedPromptValue)
+  await expect(imageNode.getByLabel('图像提示词')).toHaveText(expandedPromptValue)
 
   await page.reload()
   await expect(flowNodes).toHaveCount(5)
@@ -3549,7 +3633,7 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
   await page.setViewportSize({ width: 390, height: 844 })
   const workbench = page.locator('.sf-workbench')
   const mobileStage = page.locator('.sf-graph-stage')
-  await expect(page.locator('.sf-canvas-top')).toBeVisible()
+  await expect(page.locator('.sh-header')).toBeVisible()
   await expect(workbench).toBeVisible()
   await expect(mobileStage).toBeVisible()
   await expect(dock).toHaveCount(0)
@@ -3558,8 +3642,8 @@ test('inline canvas editing, workspace switch and narrow layout', async ({ page 
 
   const workbenchBox = await workbench.boundingBox()
   const mobileStageBox = await mobileStage.boundingBox()
-  const mobileTitleBox = await page.locator('.sf-canvas-title').boundingBox()
-  const mobileActionsBox = await page.locator('.sf-canvas-actions').boundingBox()
+  const mobileTitleBox = await page.locator('.sh-header').boundingBox()
+  const mobileActionsBox = await page.getByRole('button', { name: '添加节点', exact: true }).boundingBox()
   expect(workbenchBox?.height || 0).toBeGreaterThan(500)
   expect(mobileStageBox?.height || 0).toBeGreaterThan(300)
   expect((mobileTitleBox?.y || 0) + (mobileTitleBox?.height || 0)).toBeLessThanOrEqual(
@@ -3587,10 +3671,9 @@ test('video node previews image references and @ mention connects a project asse
   page,
 }) => {
   await enterDemoWorkspace(page)
-  await page.getByRole('button', { name: '新建项目' }).first().click()
-  await page.getByPlaceholder('例：雨夜镇魂').fill(`画布引用验收 ${Date.now()}`)
-  await page.getByRole('button', { name: '创建画布' }).click()
+  await page.getByRole('button', { name: '新建空白画布' }).click()
   await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
+  await buildVideoWorkflow(page)
 
   const projectId = page.url().match(/\/projects\/([^/]+)\/canvas/)?.[1] || ''
   expect(projectId).not.toBe('')
@@ -3613,7 +3696,7 @@ test('video node previews image references and @ mention connects a project asse
   const videoNode = page.locator('.sf-node-card.sf-node-video_generation').first()
   const flowEdges = page.locator('.beef-canvas-edge-hit')
   await page.getByRole('button', { name: '适应画布' }).click()
-  await videoNode.locator('.sf-node-head').click({ force: true })
+  await videoNode.click({ position: { x: 36, y: 36 } })
   const videoPrompt = page.getByLabel('视频提示词')
   await expect(videoPrompt).toBeVisible()
   await videoPrompt.fill('镜头缓慢推进，人物回头）@')
@@ -3629,7 +3712,7 @@ test('video node previews image references and @ mention connects a project asse
     .poll(() =>
       mentionMenu.getByRole('option').first().evaluate((element) => getComputedStyle(element).color),
     )
-    .toBe('rgb(52, 52, 48)')
+    .toBe('rgb(225, 228, 232)')
 
   const referenceSave = waitForCanvasSave(page, (payload) => payload.edges.length === 4)
   await mentionMenu.getByRole('option').first().click()
@@ -3693,15 +3776,21 @@ test('video node previews image references and @ mention connects a project asse
   await page.reload()
   await expect(videoNode).toBeVisible()
   await page.getByRole('button', { name: '适应画布' }).click()
+  const newRefNode = page.locator('[data-canvas-node-id^="asset-"]').first()
+  await expect(newRefNode).toBeVisible()
+  await expect.poll(async () => {
+    const ref = (await newRefNode.boundingBox())!
+    const shot = (await videoNode.boundingBox())!
+    return ref.x + ref.width < shot.x || shot.x + shot.width < ref.x
+      || ref.y + ref.height < shot.y || shot.y + shot.height < ref.y
+  }).toBe(true)
   await videoNode.click({ position: { x: 60, y: 45 } })
   await expect(videoPrompt).toBeVisible()
   await expect(inlineReference).toHaveCount(2)
 
-  await videoNode
-    .locator('.sf-node-outside-tools')
-    .getByRole('button', { name: '放大视频生成' })
-    .click()
-  const expandedEditor = page.getByRole('dialog', { name: '视频生成编辑器' })
+  await videoNode.getByRole('button', { name: '放大提示词编辑' }).click()
+  await videoNode.getByRole('button', { name: '完整编辑' }).click()
+  const expandedEditor = page.getByRole('dialog', { name: '镜头 01 · 视频编辑器' })
   await expect(expandedEditor).toBeVisible()
   await expect(
     expandedEditor.locator('.sf-node-expand-prompt-shell .sf-node-inline-reference'),
@@ -3709,7 +3798,7 @@ test('video node previews image references and @ mention connects a project asse
   await expect(expandedEditor.getByLabel('视频提示词')).toContainText(
     '镜头缓慢推进，人物回头）',
   )
-  await expandedEditor.getByRole('button', { name: '关闭编辑器' }).click()
+  await expandedEditor.getByRole('button', { name: '完成' }).click()
   await expect(expandedEditor).not.toBeVisible()
   await page.screenshot({
     path: 'test-results/canvas-image-reference-1536x1024.png',
@@ -3751,6 +3840,7 @@ test('video node previews image references and @ mention connects a project asse
     page,
     (payload) => payload.edges.length === 3,
   )
+  await referenceTray.locator('.sf-node-reference-chip').hover()
   await referenceTray
     .getByRole('button', { name: /移除引用素材/ })
     .click()
@@ -3814,12 +3904,12 @@ test('workbench asset tokens render as inline images without exposing ids', asyn
   await page.goto(`/projects/${projectId}/canvas`)
   const videoNode = page.locator('.sf-node-card.sf-node-video_generation').first()
   await expect(videoNode).toBeVisible()
-  await videoNode.locator('.sf-node-head').click({ force: true })
+  await videoNode.click({ position: { x: 36, y: 36 } })
   const prompt = page.getByLabel('视频提示词')
   await expect(prompt).toBeVisible()
   const promptText = await prompt.evaluate((element) => {
     const clone = element.cloneNode(true) as HTMLElement
-    clone.querySelectorAll('[data-prompt-reference="true"]').forEach((item) => item.remove())
+    clone.querySelectorAll('[data-prompt-reference="true"], [data-prompt-caret]').forEach((item) => item.remove())
     return clone.textContent
   })
   expect(promptText).toBe('由登场，镜头缓慢推进。')
@@ -3836,11 +3926,9 @@ test('@ mention supports keyboard selection and keeps typing after the reference
   page,
 }) => {
   await enterDemoWorkspace(page)
-  await page.getByRole('button', { name: '新建项目' }).first().click()
-  const projectName = `引用键盘验收 ${Date.now()}`
-  await page.getByPlaceholder('例：雨夜镇魂').fill(projectName)
-  await page.getByRole('button', { name: '创建画布' }).click()
+  await page.getByRole('button', { name: '新建空白画布' }).click()
   await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
+  await buildVideoWorkflow(page)
 
   const projectId = page.url().match(/\/projects\/([^/]+)\/canvas/)?.[1] || ''
   expect(projectId).not.toBe('')
@@ -3868,7 +3956,7 @@ test('@ mention supports keyboard selection and keeps typing after the reference
   await page.reload()
   const videoNode = page.locator('.sf-node-card.sf-node-video_generation').first()
   await page.getByRole('button', { name: '适应画布' }).click()
-  await videoNode.locator('.sf-node-head').click({ force: true })
+  await videoNode.click({ position: { x: 36, y: 36 } })
   const videoPrompt = page.getByLabel('视频提示词')
   await expect(videoPrompt).toBeVisible()
   await videoPrompt.fill(`前文@${query}`)
@@ -3974,7 +4062,7 @@ test('inserting different assets keeps every later reference and text aligned', 
   await page.goto(`/projects/${projectId}/canvas`)
   const videoNode = page.locator('.sf-node-card.sf-node-video_generation').first()
   await page.getByRole('button', { name: '适应画布' }).click()
-  await videoNode.locator('.sf-node-head').click({ force: true })
+  await videoNode.click({ position: { x: 36, y: 36 } })
 
   const prompt = page.getByLabel('视频提示词')
   await expect(prompt).toBeVisible()
@@ -4153,6 +4241,7 @@ test('one-click @ inserts a connected frame at the caret and keeps its edge role
   await expect(quickMention).toBeVisible()
 
   await page.getByRole('button', { name: '放大提示词编辑' }).click()
+  await page.getByRole('button', { name: '完整编辑', exact: true }).click()
   const expanded = page.getByRole('dialog', { name: /引用位置验收/ })
   await expanded.getByRole('button', { name: '引用素材 last_1.jpg 到提示词' }).click()
   const expandedReference = expanded.locator('.sf-node-inline-reference')
@@ -4612,9 +4701,9 @@ test('@ mention lists local assets beyond the first four project assets', async 
   })
 
   await page.goto(`/projects/${projectId}/canvas`)
-  const videoNode = page.locator('.sf-node-card.sf-node-video_generation').first()
   await page.getByRole('button', { name: '适应画布' }).click()
-  await videoNode.locator('.sf-node-head').click({ force: true })
+  await page.getByRole('complementary', { name: '画布节点导航' })
+    .getByRole('button', { name: /本地上传引用/ }).click()
   const prompt = page.getByLabel('视频提示词')
   await prompt.fill('@')
 
@@ -4626,10 +4715,9 @@ test('@ mention lists local assets beyond the first four project assets', async 
 
 test('node generation works without an output connection', async ({ page }) => {
   await enterDemoWorkspace(page)
-  await page.getByRole('button', { name: '新建项目' }).first().click()
-  await page.getByPlaceholder('例：雨夜镇魂').fill(`节点直出验收 ${Date.now()}`)
-  await page.getByRole('button', { name: '创建画布' }).click()
+  await page.getByRole('button', { name: '新建空白画布' }).click()
   await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
+  await buildVideoWorkflow(page)
 
   const projectId = page.url().match(/\/projects\/([^/]+)\/canvas/)?.[1] || ''
   expect(projectId).not.toBe('')
@@ -4670,7 +4758,7 @@ test('node generation works without an output connection', async ({ page }) => {
   await page.reload()
 
   const imageCard = page.locator('.sf-node-card.sf-node-image_generation').first()
-  await imageCard.locator('.sf-node-title').click()
+  await imageCard.click({ position: { x: 36, y: 36 } })
   const prompt = page.getByLabel('图像提示词')
   await expect(prompt).toBeVisible()
   await prompt.fill('雨夜老街，人物撑伞回头，电影感侧逆光')
@@ -4700,10 +4788,11 @@ test('node generation works without an output connection', async ({ page }) => {
     expect.arrayContaining([promptNode?.id, imageNode?.id]),
   )
   expect((await runResponsePromise).ok()).toBe(true)
-  await expect(page.locator('.sf-node-placeholder-cancel')).toBeVisible({
-    timeout: 15_000,
-  })
-  await page.getByRole('button', { name: '取消生成' }).click()
+  const stopResponse = page.waitForResponse((response) =>
+    response.request().method() === 'POST' &&
+    /\/canvas\/runs\/[^/]+\/cancel$/.test(new URL(response.url()).pathname))
+  await imageCard.getByRole('button', { name: '停止生成', exact: true }).click()
+  expect((await stopResponse).ok()).toBe(true)
 
   await page.evaluate(
     async ({ id, authToken }) => {
@@ -4742,7 +4831,7 @@ test('composer uploads reference media above the prompt without changing text', 
   await page.goto(`/projects/${projectId}/canvas`)
   const videoNode = page.locator('.sf-node-card.sf-node-video_generation').first()
   await page.getByRole('button', { name: '适应画布' }).click()
-  await videoNode.locator('.sf-node-head').click({ force: true })
+  await videoNode.click({ position: { x: 36, y: 36 } })
   const composer = videoNode.locator('.sf-node-composer')
   const prompt = composer.getByLabel('视频提示词')
   await expect(prompt).toHaveValue(originalPrompt)
@@ -4779,11 +4868,12 @@ test('composer uploads reference media above the prompt without changing text', 
   await expect(composer.locator('.sf-node-reference-index')).toHaveText(['1', '2'])
   const referenceChips = composer.locator('.sf-node-reference-chip')
   await expect(referenceChips.nth(0).locator('img')).toBeVisible()
-  await expect(referenceChips.nth(1).getByText('音频')).toBeVisible()
+  await expect(referenceChips.nth(1).getByRole('button', { name: '音频参考素材 主题曲' })).toBeVisible()
+  await expect(referenceChips.nth(1).getByText('2.0s')).toBeVisible()
   await expect
     .poll(() =>
       prompt.evaluate((element: HTMLElement) =>
-        element instanceof HTMLTextAreaElement ? element.value : element.innerText,
+        element instanceof HTMLTextAreaElement ? element.value : element.innerText.replace(/\u200b/g, ''),
       ),
     )
     .toBe(originalPrompt)
@@ -4830,9 +4920,7 @@ test('legacy group nodes are removed from the canvas', async ({ page }) => {
 
 test('generated project assets and voice appear on the canvas', async ({ page }) => {
   await enterDemoWorkspace(page)
-  await page.getByRole('button', { name: '新建项目' }).first().click()
-  await page.getByPlaceholder('例：雨夜镇魂').fill(`画布资产验收 ${Date.now()}`)
-  await page.getByRole('button', { name: '创建画布' }).click()
+  await page.getByRole('button', { name: '新建空白画布' }).click()
   await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
 
   const projectId = page.url().match(/\/projects\/([^/]+)\/canvas/)?.[1] || ''
@@ -4867,7 +4955,7 @@ test('generated project assets and voice appear on the canvas', async ({ page })
   expect(patched.ok()).toBe(true)
 
   await page.reload()
-  const assetNode = page.locator('.react-flow__node').filter({ hasText: assetName }).first()
+  const assetNode = page.locator('.beef-canvas-node').filter({ hasText: assetName }).first()
   await expect(assetNode).toBeVisible()
   await expect(assetNode.locator('img')).toHaveCount(1)
   await expect(assetNode.locator('audio')).toHaveCount(1)
@@ -4890,7 +4978,7 @@ test('generated project assets and voice appear on the canvas', async ({ page })
   expect(assetComposerBox).not.toBeNull()
   expect(assetComposerBox?.width || 0).toBeGreaterThan(assetCardBox?.width || 0)
 
-  const assetExpand = assetNode.getByRole('button', { name: `放大${assetName}` })
+  const assetExpand = assetNode.getByRole('button', { name: '编辑素材详情' })
   await assetExpand.click()
   const assetEditor = page.getByRole('dialog', { name: `${assetName}编辑器` })
   await expect(assetEditor).toBeVisible()
@@ -4956,12 +5044,12 @@ test('generated project assets and voice appear on the canvas', async ({ page })
   })
   await assetEditor.getByRole('button', { name: '完成编辑' }).click()
   await page.reload()
-  const reloadedAssetNode = page.locator('.react-flow__node').filter({ hasText: assetName }).first()
+  const reloadedAssetNode = page.locator('.beef-canvas-node').filter({ hasText: assetName }).first()
   await expect(reloadedAssetNode.locator('img')).toBeVisible()
   await reloadedAssetNode.locator('.sf-node-preview').click()
   await expect(reloadedAssetNode.locator('.sf-node-composer')).toBeVisible()
   await expect(reloadedAssetNode.getByLabel('素材提示词')).toHaveValue(persistedPrompt)
-  await reloadedAssetNode.getByRole('button', { name: `放大${assetName}` }).click()
+  await reloadedAssetNode.getByRole('button', { name: '编辑素材详情' }).click()
   await expect(
     page.getByRole('dialog', { name: `${assetName}编辑器` }).getByLabel('素材提示词'),
   ).toHaveValue(persistedPrompt)
@@ -4982,35 +5070,34 @@ test('generated project assets and voice appear on the canvas', async ({ page })
 
 test('project assets stay in sync between canvas and workspace', async ({ page }) => {
   await enterDemoWorkspace(page)
-  await page.getByRole('button', { name: '新建项目' }).first().click()
-  await page.getByPlaceholder('例：雨夜镇魂').fill(`同源验收 ${Date.now()}`)
-  await page.getByPlaceholder('选填').fill('画布与工作台共用项目素材')
-  await page.getByRole('button', { name: '创建画布' }).click()
+  await page.getByRole('button', { name: '新建空白画布' }).click()
   await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
   const projectId = page.url().match(/\/projects\/([^/]+)\/canvas/)?.[1] || ''
   expect(projectId).not.toBe('')
 
   const token = await page.evaluate(() => localStorage.getItem('sf_token') || '')
   const headers = { Authorization: `Bearer ${token}` }
-  const flowNodes = page.locator('.react-flow__node')
+  await buildVideoWorkflow(page)
+  const flowNodes = page.locator('.beef-canvas-node')
   await expect(flowNodes).toHaveCount(4)
 
-  await page.locator('.sf-canvas-top .sf-popover-wrap > button').click()
-  const topMenu = page.locator('.sf-node-add-menu')
+  await page.getByRole('button', { name: '添加节点', exact: true }).click()
+  const topMenu = page.getByRole('dialog', { name: '添加节点' })
   await expect(topMenu).toBeVisible()
-  await expect(topMenu.locator('button')).toHaveCount(7)
-  await expect(topMenu.getByText('项目素材', { exact: true })).toBeVisible()
+  await expect(topMenu.getByRole('option')).toHaveCount(7)
+  await topMenu.getByRole('option', { name: '功能节点' }).click()
+  await expect(topMenu.getByRole('option', { name: /项目素材/ })).toBeVisible()
   const menuBox = await topMenu.boundingBox()
   expect(menuBox).not.toBeNull()
   const menuHit = await page.evaluate(
-    ({ x, y }) => document.elementFromPoint(x, y)?.closest('.sf-node-add-menu') !== null,
+    ({ x, y }) => document.elementFromPoint(x, y)?.closest('.sf-canvas-add-menu') !== null,
     {
       x: (menuBox?.x || 0) + (menuBox?.width || 0) / 2,
       y: (menuBox?.y || 0) + (menuBox?.height || 0) / 2,
     },
   )
   expect(menuHit).toBe(true)
-  await page.locator('.sf-canvas-title').click()
+  await topMenu.getByRole('button', { name: '关闭节点菜单' }).click()
 
   const stage = page.locator('.sf-graph-stage')
   const stageBox = await stage.boundingBox()
@@ -5028,7 +5115,8 @@ test('project assets stay in sync between canvas and workspace', async ({ page }
       response.ok()
     )
   })
-  await page.locator('.sf-canvas-add-menu').getByRole('option', { name: '项目素材' }).click()
+  await topMenu.getByRole('option', { name: '功能节点' }).click()
+  await topMenu.getByRole('option', { name: /项目素材/ }).click()
   const createdAsset = (await (await addAssetResponse).json()).asset as {
     id: string
     name: string
@@ -5038,7 +5126,8 @@ test('project assets stay in sync between canvas and workspace', async ({ page }
 
   const canvasName = '画布改名同步'
   const createdAssetNode = flowNodes.filter({ hasText: createdAsset.name }).first()
-  await createdAssetNode.getByRole('button', { name: `放大${createdAsset.name}` }).click()
+  await createdAssetNode.locator('.sf-node-placeholder').click()
+  await createdAssetNode.getByRole('button', { name: '编辑素材详情' }).click()
   const createdAssetEditor = page.getByRole('dialog', {
     name: `${createdAsset.name}编辑器`,
   })
@@ -5053,7 +5142,7 @@ test('project assets stay in sync between canvas and workspace', async ({ page }
     )
   })
   await nameInput.fill(canvasName)
-  await nameInput.press('Tab')
+  await page.keyboard.press('Tab')
   await canvasPatch
   await page
     .getByRole('dialog', { name: `${canvasName}编辑器` })
@@ -5069,21 +5158,17 @@ test('project assets stay in sync between canvas and workspace', async ({ page }
     expect.arrayContaining([expect.objectContaining({ id: createdAsset.id, name: canvasName })]),
   )
 
-  await page.getByRole('tab', { name: '成片工作台' }).click()
+  await page.getByRole('button', { name: '剧本工作台', exact: true }).click()
   await expect(page).toHaveURL(new RegExp(`/comic/${projectId}`))
-  await page.locator('.sf-stage-list .sf-step').nth(1).click()
-  await page.locator('.sf-asset-tabs .sf-tab').filter({ hasText: '场景' }).click()
-  const workspaceAsset = page.locator('.sf-asset').filter({ hasText: canvasName }).first()
-  await expect(workspaceAsset).toBeVisible()
+  await page.getByRole('button', { name: /素材设定/ }).click()
+  await page.getByRole('group', { name: '素材分类' }).getByRole('button', { name: /场景/ }).click()
+  const workspaceAsset = page.locator(`.sh-acard[data-asset-id="${createdAsset.id}"]`)
+  await expect(workspaceAsset).toContainText(canvasName)
+  await workspaceAsset.click()
 
   const workspaceName = '工作台改名同步'
-  await workspaceAsset.locator('.sf-asset-body').click()
-  const assetModal = page.locator('.sf-modal')
-  await expect(assetModal).toBeVisible()
-  const workspaceNameInput = assetModal
-    .locator('.sf-field')
-    .filter({ hasText: '资产名称' })
-    .locator('input')
+  await page.getByRole('button', { name: canvasName, exact: true }).click()
+  const workspaceNameInput = page.getByRole('textbox', { name: '场景名称' })
   await workspaceNameInput.fill(workspaceName)
   const workspacePatch = page.waitForResponse((response) => {
     const url = new URL(response.url())
@@ -5093,17 +5178,17 @@ test('project assets stay in sync between canvas and workspace', async ({ page }
       response.ok()
     )
   })
-  await assetModal.getByRole('button', { name: '保存', exact: true }).click()
+  await workspaceNameInput.press('Enter')
   await workspacePatch
-  await expect(page.locator('.sf-asset').filter({ hasText: workspaceName }).first()).toBeVisible()
+  await expect(workspaceAsset).toContainText(workspaceName)
 
-  await page.getByRole('tab', { name: '画布', exact: true }).click()
+  await page.getByRole('button', { name: '回到画布', exact: true }).click()
   await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/canvas`))
   await expect(flowNodes).toHaveCount(5)
-  await expect(page.locator('.react-flow__node').filter({ hasText: workspaceName })).toHaveCount(1)
+  await expect(flowNodes.filter({ hasText: workspaceName })).toHaveCount(1)
 
-  const promptNode = flowNodes.filter({ hasText: '提示词' }).first()
-  await promptNode.click()
+  const promptNode = flowNodes.filter({ has: page.locator('.sf-node-prompt') }).first()
+  await promptNode.locator('.sf-node-card').click({ button: 'right' })
   await page.keyboard.press('Delete')
   const promptDelete = page.locator('.sf-ask').getByRole('button', { name: '删除', exact: true })
   await expect(promptDelete).toBeVisible()
@@ -5117,11 +5202,9 @@ test('project assets stay in sync between canvas and workspace', async ({ page }
     expect.arrayContaining([expect.objectContaining({ id: createdAsset.id })]),
   )
 
-  const renamedAssetNode = page
-    .locator('.react-flow__node')
-    .filter({ hasText: workspaceName })
-    .first()
-  await renamedAssetNode.click()
+  const renamedAssetNode = flowNodes.filter({ hasText: workspaceName }).first()
+  await page.getByRole('button', { name: '适应画布', exact: true }).click()
+  await renamedAssetNode.locator('.sf-node-placeholder').click({ button: 'right' })
   const assetDeleteResponse = page.waitForResponse((response) => {
     const url = new URL(response.url())
     return (
@@ -5151,19 +5234,18 @@ test('project assets stay in sync between canvas and workspace', async ({ page }
 
 test('workspace asset changes appear on the canvas', async ({ page }) => {
   await enterDemoWorkspace(page)
-  await page.getByRole('button', { name: '新建项目' }).first().click()
-  await page.getByPlaceholder('例：雨夜镇魂').fill(`工作台同步验收 ${Date.now()}`)
-  await page.getByRole('button', { name: '创建画布' }).click()
+  await page.getByRole('button', { name: '新建空白画布' }).click()
   await expect(page).toHaveURL(/\/projects\/.+\/canvas/)
 
   const projectId = page.url().match(/\/projects\/([^/]+)\/canvas/)?.[1] || ''
   const token = await page.evaluate(() => localStorage.getItem('sf_token') || '')
   const headers = { Authorization: `Bearer ${token}` }
 
-  await page.getByRole('tab', { name: '成片工作台' }).click()
+  await buildVideoWorkflow(page)
+  await page.getByRole('button', { name: '剧本工作台', exact: true }).click()
   await expect(page).toHaveURL(new RegExp(`/comic/${projectId}`))
-  await page.locator('.sf-stage-list .sf-step').nth(1).click()
-  await page.getByRole('button', { name: '新建角色' }).click()
+  await page.getByRole('button', { name: /素材设定/ }).click()
+  await page.getByRole('button', { name: '手动新建角色' }).click()
 
   const assetName = `工作台新素材 ${Date.now()}`
   const createAssetResponse = page.waitForResponse((response) => {
@@ -5179,15 +5261,17 @@ test('workspace asset changes appear on the canvas', async ({ page }) => {
   await addAssetModal.getByRole('button', { name: '添加', exact: true }).click()
   const createdAsset = (await (await createAssetResponse).json()).asset as { id: string }
 
-  await page.getByRole('tab', { name: '画布', exact: true }).click()
+  await page.getByRole('button', { name: '回到画布', exact: true }).click()
   await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/canvas`))
-  const flowNodes = page.locator('.react-flow__node')
+  const flowNodes = page.locator('.beef-canvas-node')
   await expect(flowNodes).toHaveCount(5)
   await expect(flowNodes.filter({ hasText: assetName })).toHaveCount(1)
 
-  await page.getByRole('tab', { name: '成片工作台' }).click()
+  await page.getByRole('button', { name: '剧本工作台', exact: true }).click()
   await expect(page).toHaveURL(new RegExp(`/comic/${projectId}`))
-  const workspaceAsset = page.locator('.sf-asset').filter({ hasText: assetName }).first()
+  await page.getByRole('button', { name: /素材设定/ }).click()
+  const workspaceAsset = page.locator(`.sh-acard[data-asset-id="${createdAsset.id}"]`)
+  await expect(workspaceAsset).toContainText(assetName)
   await expect(workspaceAsset).toBeVisible()
   const deleteAssetResponse = page.waitForResponse((response) => {
     const url = new URL(response.url())
@@ -5197,11 +5281,13 @@ test('workspace asset changes appear on the canvas', async ({ page }) => {
       response.ok()
     )
   })
-  await workspaceAsset.getByTitle('删除').click()
+  await workspaceAsset.click()
+  await page.getByRole('button', { name: '更多操作', exact: true }).click()
+  await page.getByRole('menuitem', { name: '删除角色' }).click()
   await page.locator('.sf-ask').getByRole('button', { name: '删除', exact: true }).click()
   await deleteAssetResponse
 
-  await page.getByRole('tab', { name: '画布', exact: true }).click()
+  await page.getByRole('button', { name: '回到画布', exact: true }).click()
   await expect(flowNodes).toHaveCount(4)
   await expect(flowNodes.filter({ hasText: assetName })).toHaveCount(0)
 

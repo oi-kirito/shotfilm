@@ -54,7 +54,7 @@ test('asset counts include uploads and audio renders as playable media', async (
 
   try {
     expect(created.type).toBe('audio')
-    await page.getByRole('link', { name: '素材库' }).click()
+    await page.getByRole('banner').getByRole('link', { name: '素材库', exact: true }).click()
     await expect(page.getByRole('heading', { name: '素材库' })).toBeVisible()
 
     const statsResponse = await page.request.get('/api/v1/assets/stats', {
@@ -64,26 +64,27 @@ test('asset counts include uploads and audio renders as playable media', async (
     const stats = (await statsResponse.json()) as { total: number }
     expect(stats.total).toBeGreaterThan(0)
 
-    const audioFilter = page.getByRole('button', { name: /^音频 \d+$/ })
+    const audioFilter = page.getByRole('tab', { name: /^音频\s*\d+$/ })
     await expect(audioFilter).toBeVisible()
     const count = Number((await audioFilter.innerText()).match(/\d+/)?.[0] || 0)
     expect(count).toBeGreaterThan(0)
 
     await audioFilter.click()
-    const card = page.locator('.sf-asset').filter({ hasText: title }).first()
+    const card = page.locator('.al-card').filter({ hasText: title })
     await expect(card).toBeVisible()
-    const player = card.locator('audio')
-    await expect(player).toBeVisible()
-    await expect(player).toHaveAttribute('src', /\.wav$/)
+    const loaded = page.waitForResponse(r => new URL(r.url()).pathname.endsWith('.wav') && r.ok())
+    await card.getByRole('button', { name: '试听', exact: true }).click()
+    expect((await loaded).request().resourceType()).toBe('media')
     await page.screenshot({
       path: 'test-results/assets-audio-1536x1024.png',
       fullPage: true,
     })
 
-    await card.locator('.sf-asset-body').click()
+    await card.locator('.al-body').click()
     const dialog = page.locator('.sf-modal')
-    await expect(dialog.getByText('音频素材')).toBeVisible()
+    await expect(dialog.getByText(title, { exact: true }).first()).toBeVisible()
     await expect(dialog.locator('audio')).toBeVisible()
+    await expect(dialog.locator('audio')).toHaveAttribute('src', /\.wav(?:\?|$)/)
     expect(pageErrors).toEqual([])
   } finally {
     await page.evaluate(
@@ -151,9 +152,9 @@ test('project-attached uploads remain visible in the asset library', async ({ pa
   expect(list.items.some((item) => item.id === assetId && item.title === title)).toBe(true)
 
   try {
-    await page.getByRole('link', { name: '素材库' }).click()
-    await page.getByRole('button', { name: /^图片 \d+$/ }).click()
-    await expect(page.locator('.sf-asset').filter({ hasText: title }).first()).toBeVisible()
+    await page.getByRole('banner').getByRole('link', { name: '素材库', exact: true }).click()
+    await page.getByRole('tab', { name: /^图片\s*\d+$/ }).click()
+    await expect(page.locator('.al-card').filter({ hasText: title })).toBeVisible()
   } finally {
     await page.request.delete(`/api/v1/assets/${assetId}`, { headers })
     await page.request.delete(`/api/v1/assets/${assetId}/purge`, { headers })

@@ -35,8 +35,10 @@ export default function ClipReferenceBox({ clipId, children, ...props }: Compone
 
   return (
     <div {...props}
-      onPointerOver={e => {
-        if (e.pointerType !== 'touch' && !e.buttons) setAnchor(reference(e.target))
+      onPointerMove={e => {
+        if (e.pointerType === 'touch' || e.buttons) return
+        const next = reference(e.target)
+        if (next !== anchor) setAnchor(next)
       }}
       onPointerOut={e => {
         if (reference(e.relatedTarget) !== anchor) setAnchor(null)
@@ -57,7 +59,7 @@ function ReferencePreview({ anchor }: { anchor: HTMLElement }) {
   const url = anchor.dataset.previewUrl!
   const title = anchor.dataset.previewTitle
   const rect = anchor.getBoundingClientRect()
-  const grid = anchor.closest('.sh-ref-grid')?.getBoundingClientRect()
+  const grid = anchor.closest('.sh-ref-grid, .sh-shotchar-row')?.getBoundingClientRect()
   const width = Math.min(360, window.innerWidth - 24)
   // 九宫格旁边留空时放在右边。行内引用放在上方或下方，不盖住正在看的那行。
   const beside = grid && grid.right + width + 24 <= window.innerWidth
@@ -77,7 +79,7 @@ function ReferencePreview({ anchor }: { anchor: HTMLElement }) {
           if (image.getAttribute('src') !== mediaUrl(url)) image.src = mediaUrl(url)
           else image.hidden = true
         }} />
-      <div><strong>{title}</strong><span>{anchor.dataset.mentionToken ? '点击放大' : '点击编辑素材'}</span></div>
+      <div><strong>{title}</strong><span>{anchor.dataset.previewHint || (anchor.closest('.sh-shotchar-row') ? '角色定妆图' : anchor.dataset.mentionToken ? '点击放大' : '点击编辑素材')}</span></div>
     </div>
   )
 }

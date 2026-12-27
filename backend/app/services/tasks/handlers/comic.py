@@ -25,8 +25,10 @@ import re
 import uuid
 
 from pathlib import Path
+from typing import NamedTuple
 
 from sqlalchemy import delete, func, or_, select
+from sqlalchemy.orm import load_only
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
@@ -48,6 +50,7 @@ from app.models.project import ASSET_KIND_LABELS
 from app.models.task import ACTIVE_STATUSES
 from app.services import comfyui as comfy_service
 from app.services import storage, generation_review
+from app.services.storage import voice_sample_path as _voice_sample_path
 from app.services.scene_direction import (
     PLAN_SYSTEM,
     bind_directions,
@@ -97,10 +100,18 @@ from app.services.clip_prompt import (
 )
 from app.services.dialogue import (
     NARRATION_NAMES,
+    SPEECH_CPS,
+    SPEECH_PAD_SEC,
+    SpeechLine,
     dialogue_lines,
+    measure_speech,
     speech_lines,
+    speech_direction,
+    fragment_speech_lines,
+    split_inline_speech,
     voice_text,
 )
+from app.services.h3_official import SCENE_TRANSITION, VOICEOVER_CLOSURE, scene_heading_parts
 from app.services.clip_versions import (
     invalidate_asset_visuals, invalidate_following_clips, mark_video_stale, snapshot_clip, snapshot_clip_video,
 )
@@ -143,6 +154,7 @@ from app.services.tasks.context import (
     TaskContext,
     TaskOutcome,
 )
+from app.services.krea_sheet import WORKFLOW_ID as SHEET_ID
 from app.services.tasks.handlers._shared import (
     download_to_local,
     fail_outcome,
@@ -707,11 +719,6 @@ def _storyboard_token_budget(chars: int, *, batched: bool) -> int:
         return _SHOT_MAX_TOKENS
     return max(_STORYBOARD_BATCH_MIN_TOKENS, min(_STORYBOARD_BATCH_MAX_TOKENS, int(chars or 0) * 8))
 
-# 中文 TTS 的语速（字/秒）与台词外的固定余量（起口 / 收尾 / 动作铺垫）。
-# 用来核「这一镜的时长装不装得下台词」—— 拆镜模型只管剧情，不看台词长短。
-SPEECH_CPS = 4.5
-SPEECH_PAD_SEC = 0.8
-
 # 旁白语速上限。文档给的窗口常常装不下旁白（实测 90 字旁白只给 8.14 秒），
 # 顶不住就会被 -shortest 切尾、并且念到对白头上把人声盖掉。语速快一点比缺句好。
 _VO_MAX_SPEED = 1.8
@@ -1020,7 +1027,7 @@ def _shot_duration(raw: object) -> float:
 
 def speech_seconds(body: str | None) -> float:
     """这一镜的台词按中文 TTS 语速大约要念多久（秒）；没台词就是 0。"""
-    n = len(voice_text(body or "").replace("\n", "").replace(" ", ""))
+    n = len(voice_text(body, fragment=True).replace("\n", "").replace(" ", ""))
     return n / SPEECH_CPS + SPEECH_PAD_SEC if n else 0.0
 
 
@@ -1063,10 +1070,39 @@ def _duration_at_least(voice_sec: float, want: float, tiers) -> float:
     return float(tiers[-1])
 
 
-def _is_speech_only(fields: dict) -> bool:
-    """纯台词镜：正文每一行都是台词（没有 △ 动作行、没有场景描写）。"""
-    lines = [ln.strip() for ln in str(fields.get("body") or "").splitlines() if ln.strip()]
-    return bool(lines) and all(dialogue_lines(ln) for ln in lines)
+def _speech_channel(fields: dict) -> tuple[str, str] | None:
+    """只合并同一人的同类纯台词镜，保留反打、动作和画外声切换。"""
+    channels = set()
+    for line in split_inline_speech(fields.get("body")).splitlines():
+        if not line.strip():
+            continue
+        cues = speech_lines(line, shot=True)
+        if not cues:
+            return None
+        channels.update((cue.speaker, cue.kind) for cue in cues)
+    return channels.pop() if len(channels) == 1 else None
+
+
+def _fragment_voice_block(cues: list[SpeechLine]) -> str:
+    if len(cues) == 1 and cues[0].kind == "dialogue" and cues[0].speaker:
+        return f"【台词】只有{cues[0].speaker}开口，其他人闭口倾听，不出字幕：{cues[0].text}"
+    return "【台词】按顺序发声，不出字幕。\n" + "\n".join(
+        f"第{i}句，{speech_direction(cue)}：{cue.text}" for i, cue in enumerate(cues, 1)
+    )
+
+
+def _sync_fragment_voice_block(fields: dict) -> None:
+    """自动拆并镜之后只更新模板里的台词块，保留画面和音效。"""
+    visual, marker, rest = (fields.get("video_prompt") or "").partition("\n【台词】")
+    if not marker:
+        return
+    _, sound, effects = rest.partition("\n【音效】")
+    block = _fragment_voice_block(fragment_speech_lines(fields["body"]))
+    fields["prompt"] = fields["video_prompt"] = (visual + "\n" + block + sound + effects)[:2000]
+
+
+def _shot_staging(shot: dict) -> list[str]:
+    return re.findall(r"^【(?:景别|运镜|音效)】.*", shot.get("video_prompt") or "", re.M)
 
 
 def merge_voiceover_shots(shots: list[dict]) -> list[dict]:
@@ -1082,11 +1118,15 @@ def merge_voiceover_shots(shots: list[dict]) -> list[dict]:
     out: list[dict] = []
     for shot in shots:
         prev = out[-1] if out else None
-        if prev is not None and _is_speech_only(prev) and _is_speech_only(shot):
+        if (prev is not None and prev.get("continuity_key") == shot.get("continuity_key")
+                and prev.get("voice_key") == shot.get("voice_key")
+                and prev.get("kind") == shot.get("kind") and _shot_staging(prev) == _shot_staging(shot)
+                and (channel := _speech_channel(prev)) and channel == _speech_channel(shot)):
             body = f"{prev.get('body') or ''}\n{shot.get('body') or ''}"
             need = speech_seconds(body)
             if need <= MERGED_SHOT_DURATIONS[-1]:
                 prev["body"] = body
+                _sync_fragment_voice_block(prev)
                 prev["duration_sec"] = _duration_at_least(
                     need, float(prev.get("duration_sec") or 0), MERGED_SHOT_DURATIONS
                 )
@@ -1101,17 +1141,18 @@ _SENTENCE_CUT = re.compile(r"(?<=[。！？!?；;…])")
 # 「绣着深蓝色的｜鲸鱼。」跨镜断句，念出来是半句话 —— 所以先找停顿位下刀。
 _SOFT_CUT_RE = re.compile(r"[，,、；;…—]")
 _SOFT_CUT_MIN = 8  # 停顿位太靠前时不切（切出三四个字的碎片更难听）
-_SPEAKER_PREFIX = re.compile(r"^(?P<prefix>.*?[：:])(?P<text>.+)$")
 # 一片台词里有没有「真内容」：只剩标点 / 空白的不算（它们不该单独成一镜）
 _SPEECH_TEXT_RE = re.compile(r"[^\s。！？!?…，,、；;：:\.\-—·「」『』（）()\u3000]")
 
 
 def _split_speech_line(line: str) -> list[str]:
     """把一条「说话人：台词」按句切开，每片带上同一个说话人前缀。只切不改字。"""
-    m = _SPEAKER_PREFIX.match(line.strip())
-    if m is None:
-        return [line.strip()]
-    prefix, text = m.group("prefix"), m.group("text")
+    raw = line.strip()
+    cues = speech_lines(raw, shot=True)
+    if not cues:
+        return [raw]
+    text = cues[0].text
+    prefix = raw.removesuffix(text)
     out: list[str] = []
     for piece in _SENTENCE_CUT.split(text):
         if not piece:
@@ -1136,40 +1177,6 @@ def _split_speech_line(line: str) -> list[str]:
     return [f"{prefix}{p}" for p in out] or [line.strip()]
 
 
-# 动作行和台词挤在同一行的切点：句读之后紧跟着「短名字（情绪）：」
-_INLINE_SPEECH_CUT = re.compile(r"(?<=[。！？!?…])(?=[^：:。！？\n]{1,8}[：:])")
-
-
-def split_inline_speech(body: str | None) -> str:
-    """把「△ 动作。陈磊（轻声）：台词。」这种一行里塞了两样的正文拆开。
-
-    `dialogue_lines` 只认行首的说话人：动作和台词写在同一行时，整句台词会被当成
-    动作描写，配音直接漏掉（实测拆镜模型会这么写）。只有切出来的后半段真的能被
-    认成台词才切，否则原样返回 —— 不乱动正文。
-    """
-    out: list[str] = []
-    for line in (body or "").splitlines():
-        if dialogue_lines(line):
-            out.append(line)
-            continue
-        cuts = [m.start() for m in _INLINE_SPEECH_CUT.finditer(line)]
-        if not cuts:
-            out.append(line)
-            continue
-        pieces: list[str] = []
-        prev = 0
-        for cut in cuts + [len(line)]:
-            piece = line[prev:cut].strip()
-            if piece:
-                pieces.append(piece)
-            prev = cut
-        if len(pieces) > 1 and any(dialogue_lines(p) for p in pieces[1:]):
-            out.extend(pieces)
-        else:
-            out.append(line)
-    return "\n".join(out)
-
-
 def split_shot_for_speech(fields: dict) -> list[dict]:
     """一镜的台词装不下就按句拆成多镜；只切正文，画面提示词沿用原镜。
 
@@ -1184,8 +1191,8 @@ def split_shot_for_speech(fields: dict) -> list[dict]:
 
     keep: list[str] = []      # 动作行：不念，跟着第一镜
     units: list[str] = []     # 要念的行，已按句拆过
-    for line in body.splitlines():
-        if dialogue_lines(line):
+    for line in split_inline_speech(body).splitlines():
+        if speech_lines(line, shot=True):
             units.extend(_split_speech_line(line))
         elif line.strip():
             keep.append(line)
@@ -1196,7 +1203,7 @@ def split_shot_for_speech(fields: dict) -> list[dict]:
     chunks: list[list[str]] = [[]]
     used = 0
     for u in units:
-        n = sum(len(t) for _, t in dialogue_lines(u)) or len(u)
+        n = sum(len(cue.text) for cue in speech_lines(u, shot=True)) or len(u)
         if chunks[-1] and used + n > MAX_SPEECH_CHARS:
             chunks.append([])
             used = 0
@@ -1214,16 +1221,23 @@ def split_shot_for_speech(fields: dict) -> list[dict]:
         if i:
             base = str(fields.get("shot_no") or "").strip()
             part["shot_no"] = f"{base}-{i + 1}" if base else f"镜头-{i + 1}"
-            spoken = dialogue_lines(part["body"])
-            part["kind"] = "对白" if any(who for who, _text in spoken) else "旁白"
+            cues = fragment_speech_lines(part["body"])
+            has_dialogue = any(cue.kind == "dialogue" for cue in cues)
+            part["kind"] = "对白" if has_dialogue else "旁白"
+            performance = (
+                "画内对白只让当前说话人对口型，听者闭口；心声及画外声音期间全员闭口。"
+                if has_dialogue else "本镜只保留画外声音，所有人自然闭口，用眼神和呼吸反应。"
+            )
             # 拆出来的后续镜只接着说话，不再重复第一镜的整段动作。
             continuation = (
                 "承接上一镜结尾，保持相同的人物位置、机位、景别、构图、光线和服装；"
-                "只表现本段台词对应的口型、表情和轻微呼吸，不重复上一镜的动作。"
+                f"{performance}不出字幕，不重复上一镜的动作。"
             )
             part["frame_prompt"] = continuation + "固定机位。"
-            part["video_prompt"] = "【画面】" + continuation
+            part["video_prompt"] = "【画面】" + continuation + "\n" + _fragment_voice_block(cues)
             part["prompt"] = part["video_prompt"]
+        else:
+            _sync_fragment_voice_block(part)
         out.append(part)
     return out
 
@@ -1658,15 +1672,81 @@ async def _clip_episode_index(session, clip) -> int | None:
     return int(value) if value is not None else None
 
 
+def _h3_extra_images(members, assets=()) -> list[str]:
+    """按分镜顺序保留附加图，先对原图去重，再裁切角色半身像。"""
+    used = {storage.absolute_url(str(a.image_url).strip()) for a in assets}
+    urls = dict.fromkeys(
+        storage.absolute_url(url) for member in members
+        for url in (getattr(member, "ref_image_urls", None) or []) if url
+    )
+    return [url for url in urls if url not in used]
+
+
 def _h3_asset_limit(capacity: int | None, members) -> int | None:
     """附加图与定妆图共用 Picture 槽位，写稿、预编译和出片用同一份预算。"""
     if capacity is None:
         return None
-    extras = {
-        storage.absolute_url(url) for member in members
-        for url in (getattr(member, "ref_image_urls", None) or []) if url
-    }
-    return max(0, capacity - len(extras))
+    return max(0, capacity - len(_h3_extra_images(members)))
+
+
+async def _clip_assets_with_images(session, clip, rows):
+    """先按片段或分集选形象，主图为空的角色仍可能有可用的指定造型。"""
+    from app.services.clip_looks import apply_clip_looks
+
+    episode = await _clip_episode_index(session, clip) if any(getattr(a, "look_plans", None) for a in rows) else None
+    return [a for a in apply_clip_looks(rows, clip, episode) if (a.image_url or "").strip()]
+
+
+async def _clip_character_override(session, clip, members) -> list[str] | None:
+    """整段共用一组图片。先留手选角色，再补其他镜头实际出场的角色。"""
+    if not any(getattr(m, "character_asset_ids", None) for m in members):
+        return None
+    project_id = getattr(clip, "project_id", None)
+    if not project_id or session is None:
+        return None
+    cast = (await session.execute(select(ProjectAsset).where(
+        ProjectAsset.project_id == project_id, ProjectAsset.kind == "character",
+    ).order_by(ProjectAsset.sort_order, ProjectAsset.id))).scalars().all()
+    by_id = {a.id: a for a in await _clip_assets_with_images(session, clip, cast)}
+    shots = clip.shots or []
+    candidates = clip.referenced_asset_ids or ([] if clip.prompt_edited else list(by_id))
+    pinned, automatic = [], []
+    for i, member in enumerate(sorted(members, key=lambda m: m.index or 0)):
+        chosen = [aid for aid in (getattr(member, "character_asset_ids", None) or []) if aid in by_id]
+        if chosen:
+            pinned.extend(chosen)
+            continue
+        shot = shots[i] if i < len(shots) and isinstance(shots[i], dict) else {}
+        if "character_states" in shot:
+            automatic.extend(_visual_clip_asset_ids([shot], candidates, list(by_id.values())))
+        else:
+            text = "\n".join(str(shot.get(k) or "") for k in ("body", "visual_content")).strip() or str(member.body or "")
+            automatic.extend(aid for aid in candidates if aid in by_id and (
+                _name_mentioned(text, by_id[aid].name) or f"creative-asset:{aid}" in text
+            ))
+    return list(dict.fromkeys(pinned + automatic)) if pinned else None
+
+
+async def _reference_candidates(session, clip, override_character_ids, *, recover=False):
+    """手选只接受本项目有定妆图的角色。全部失效时恢复原本的自动匹配。"""
+    ids = list(dict.fromkeys(str(x) for x in (getattr(clip, "referenced_asset_ids", None) or []) if x))
+    project_id = getattr(clip, "project_id", None)
+    requested = list(dict.fromkeys(override_character_ids or [])) if project_id else []
+    recover = recover and not ids and project_id and getattr(clip, "shots", None) and _manual_clip_refs(clip) != []
+    if session is None or not (ids or requested or recover):
+        return [], [], []
+    query = select(ProjectAsset)
+    if project_id:
+        query = query.where(ProjectAsset.project_id == project_id)
+    if not recover:
+        query = query.where(ProjectAsset.id.in_(ids + requested))
+    rows = (await session.execute(query.order_by(ProjectAsset.sort_order, ProjectAsset.id))).scalars().all()
+    rows = await _clip_assets_with_images(session, clip, rows)
+    if recover:
+        ids = [a.id for a in rows]
+    valid = {a.id for a in rows if a.kind == "character"}
+    selected = [aid for aid in requested if aid in valid]
+    return ids, rows, selected
 
 
 async def _h3_reference_assets(
@@ -1675,48 +1755,51 @@ async def _h3_reference_assets(
     *,
     limit: int | None = None,
     text: str = "",
+    override_character_ids: list[str] | None = None,
+    overflow: list[ProjectAsset] | None = None,
+    members=(),
 ) -> list[ProjectAsset]:
     """Reference assets in the exact order their pictures are submitted."""
-    ids = [
-        str(item)
-        for item in (getattr(clip, "referenced_asset_ids", None) or [])
-        if item
-    ]
-    if not ids or session is None:
+    ids, rows, override_ids = await _reference_candidates(session, clip, override_character_ids)
+    if not rows:
         return []
-    rows = (
-        await session.execute(
-            select(ProjectAsset).where(
-                ProjectAsset.id.in_(ids),
-                ProjectAsset.image_url.isnot(None),
-            )
-        )
-    ).scalars().all()
-    # 11-28：片段给角色单独指定了形象时，参考图换成那一套（只在内存里换，不改素材）
-    from app.services.clip_looks import apply_clip_looks
-
-    rows = apply_clip_looks(rows, clip, await _clip_episode_index(session, clip))
+    ids = list(dict.fromkeys(override_ids + ids))
     by_id = {asset.id: asset for asset in rows}
     shots = [
         shot
         for shot in (getattr(clip, "shots", None) or [])
         if isinstance(shot, dict)
     ]
-    visible_cast = _shots_in_frame_names(shots)
+    role_names = _role_name_map(rows)
+    visible_cast = {role_names.get(name, name) for name in _shots_in_frame_names(shots)}
+    cast_declared = bool(shots) and all(isinstance(shot.get("character_states"), list) for shot in shots)
     visual_text = json.dumps(shots, ensure_ascii=False)
+    prompt = str(getattr(clip, "prompt", "") or "")
+    numbered = bool(re.search(r"<Picture \d+>", prompt))
+    scene_ids = None if numbered else _shot_scene_ids(shots, rows)
+    spoken_only = _automatic_voice_refs(clip, rows)
+    manual = set()
+    if getattr(clip, "prompt_edited", False):
+        manual.update(_official_mention_ids(prompt, rows))
+        manual.update(re.findall(r"\[creative-asset:([^\]]+)\]", prompt))
 
     def reference_rank(asset: ProjectAsset) -> int | None:
         name = str(asset.name or "").strip()
         kind = str(asset.kind or "prop")
         if kind == "character":
+            if override_ids and asset.id in override_ids:
+                # 本镜显式选中：强制保留且排最前，不受「是否在在场名单里」影响。
+                return 0
             if not visible_cast:
-                return 1
-            if any(_reference_names_match(name, cast) for cast in visible_cast):
+                return None if cast_declared else 1
+            if name in visible_cast:
                 return 0
             # 画外音角色没有视觉参考需求；带上定妆图反而会把 ta 画进画面。
             return None
         mentioned = bool(name) and _name_mentioned(visual_text, name)
         if kind == "scene":
+            if scene_ids is not None and asset.id not in scene_ids and asset.id not in manual:
+                return None
             return 1 if mentioned else 2
         return 2 if mentioned else 3
 
@@ -1725,7 +1808,14 @@ async def _h3_reference_assets(
         asset = by_id.get(item)
         if asset is None:
             continue
-        if text and not _name_mentioned(text, asset.name or ""):
+        is_override_char = bool(override_ids) and asset.kind == "character" and asset.id in override_ids
+        if override_ids and asset.kind == "character" and not is_override_char:
+            # 本镜已经显式选过角色：没选中的角色不再靠文字/在场名单推断带入，
+            # 避免同一个片段里别的角色的脸被意外塞进这一镜的参考图。
+            continue
+        if not is_override_char and item in spoken_only:
+            continue
+        if text and not is_override_char and not _name_mentioned(text, asset.name or ""):
             continue
         rank = reference_rank(asset)
         if rank is not None:
@@ -1735,10 +1825,13 @@ async def _h3_reference_assets(
     effective_limit = MAX_ASSET_REFS if limit is None else min(MAX_UPSTREAM_IMAGES, max(0, limit))
     ranked.sort(key=lambda item: (item[0], item[1]))
     assets = [asset for _rank, _index, asset in ranked]
+    unique = _unique_reference_assets(assets)
+    reserved = set(_h3_extra_images(members)) if limit is not None else set()
+    free = _h3_asset_limit(effective_limit, members) if reserved else effective_limit
+    needed = sum(storage.absolute_url(a.image_url.strip()) not in reserved for a in unique) if reserved else len(unique)
     # 轻量分镜没有 character_states，素材顺序也不是开口顺序。只在图位不足时重排，
     # 已手写 Picture 编号的稿件沿用原顺序，否则会把指定的人物换成另一张图。
-    prompt = str(getattr(clip, "prompt", "") or "")
-    if shots and len(assets) > min(MAX_ASSET_REFS, effective_limit) and not re.search(r"<Picture \d+>", prompt):
+    if shots and (len(unique) > MAX_ASSET_REFS or needed > free) and not numbered:
         speakers: list[str] = []
         for shot in shots:
             if shot.get("speech"):
@@ -1747,18 +1840,16 @@ async def _h3_reference_assets(
             else:
                 body = strip_asset_refs(str(shot.get("body") or ""))
                 speakers.extend(who for who, _ in dialogue_lines(body) if who)
-        scenes = {str(s.get("scene_name") or "").strip() for s in shots} - {""}
+        speakers = [role_names.get(name, name) for name in speakers]
         action = "\n".join(str(s.get("body") or s.get("visual_content") or "") for s in shots)
-        manual = set(_official_mention_ids(prompt, assets)) if getattr(clip, "prompt_edited", False) else set()
-        # 扩容后也不能把上个场景的旧图顺带送入新场景。
-        if any(a.kind == "scene" and a.name in scenes for a in assets):
-            assets = [a for a in assets if a.kind != "scene" or a.name in scenes or a.id in manual]
 
         def priority(asset: ProjectAsset) -> tuple[int, int]:
             name = str(asset.name or "").strip()
+            if asset.id in override_ids:
+                return -1, override_ids.index(asset.id)
             if asset.kind == "character" and name in speakers:
                 return 0, speakers.index(name)
-            if asset.kind == "scene" and (name in scenes or (not scenes and _name_mentioned(visual_text, name))):
+            if asset.kind == "scene" and (asset.id in scene_ids if scene_ids is not None else _name_mentioned(visual_text, name)):
                 return 1, 0
             if asset.id in manual:
                 return 2, 0
@@ -1767,7 +1858,22 @@ async def _h3_reference_assets(
             return 4, 0
 
         assets.sort(key=priority)
-    # ComfyUI 的参考图数组会按 URL 去重；提示词里的编号必须跟最终数组一致。
+        unique = _unique_reference_assets(assets)
+    # 与附加图相同的素材保留名称和角色绑定，只消费它已预留的那个图位。
+    selected = []
+    for asset in unique:
+        shared = bool(reserved) and storage.absolute_url(asset.image_url.strip()) in reserved
+        if len(selected) < effective_limit and (shared or free):
+            selected.append(asset)
+            if not shared:
+                free -= 1
+        elif overflow is not None:
+            overflow.append(asset)
+    return selected
+
+
+def _unique_reference_assets(assets) -> list[ProjectAsset]:
+    """提交时会按 URL 去重，须在分配图位和编写编号之前做同样的去重。"""
     unique: list[ProjectAsset] = []
     seen_urls: set[str] = set()
     for asset in assets:
@@ -1779,7 +1885,7 @@ async def _h3_reference_assets(
             continue
         seen_urls.add(image_url)
         unique.append(asset)
-    return unique[:effective_limit]
+    return unique
 
 
 async def _h3_reference_images(
@@ -1789,6 +1895,9 @@ async def _h3_reference_images(
     limit: int | None = None,
     text: str = "",
     crop_bust: bool = False,
+    override_character_ids: list[str] | None = None,
+    members=(),
+    extra_images: list[str] | None = None,
 ) -> list[str]:
     """H3 实际上传图，顺序与 _assemble_h3_prompt 的编号严格一致。"""
     assets = await _h3_reference_assets(
@@ -1796,7 +1905,11 @@ async def _h3_reference_images(
         clip,
         limit=limit,
         text=text,
+        override_character_ids=override_character_ids,
+        members=members,
     )
+    if extra_images is not None:
+        extra_images.extend(_h3_extra_images(members, assets))
     urls: list[str] = []
     for asset in assets:
         url = str(asset.image_url or "").strip()
@@ -1814,7 +1927,8 @@ async def _h3_reference_images(
 
 from app.services.asset_looks import record_new_look  # noqa: E402 —— 11-27 素材多套形象
 from app.services.asset_aliases import (  # noqa: E402 —— 11-25 P7-A 素材别名
-    alias_name_map, alias_note, alias_owner_map, aliases_from_bio, canonical_mentions, normalize_aliases,
+    alias_name_map, alias_note, alias_owner_map, aliases_from_bio, asset_vocabulary, canonical_mentions,
+    mentioned_names, normalize_aliases, opposite_scene_light, scene_light, scene_period, scene_variant,
     official_mention_ids as _official_mention_ids,
 )
 
@@ -1849,18 +1963,25 @@ def _official_alias_refs(members, assets) -> list[str]:
     )
     found: list[str] = []
     # 11-25 P7-A：登记过的别名（剧本分析 / 手填）优先于按名字推出来的尾部简称
-    aliases = {**_character_tail_aliases(assets), **alias_owner_map(assets)}
+    vocabulary = asset_vocabulary(assets)
+    aliases = {tail: aid for tail, aid in _character_tail_aliases(assets).items() if tail not in vocabulary}
+    aliases.update(alias_owner_map(assets))
+    hits = mentioned_names(texts, vocabulary.union(aliases))
     for tail, aid in sorted(aliases.items(), key=lambda kv: -len(kv[0])):
-        if tail in texts and aid not in found:
+        if tail in hits and aid not in found:
             found.append(aid)
     return found
 
 
-def _merge_official_mentions(clip, text: str, assets) -> bool:
+def _merge_official_mentions(clip, text: str, assets, *, spoken_only=None) -> bool:
     """11-24：英文稿写了 @素材 但分镜正文没写素材全名时，referenced_asset_ids 是空的，
     界面显示「图片 0」，提交时 @名称 也因为找不到图被删掉、云机收不到参考图。这里按 @名称 补进去。"""
     found = _official_mention_ids(text, assets)
     old = [str(x) for x in (getattr(clip, "referenced_asset_ids", None) or []) if x]
+    if any(aid not in old for aid in found):
+        if spoken_only is None:
+            spoken_only = _automatic_voice_refs(clip, assets)
+        found = [aid for aid in found if aid not in spoken_only]
     merged = list(dict.fromkeys([*old, *found]))
     if merged != old:
         clip.referenced_asset_ids = merged
@@ -1868,20 +1989,34 @@ def _merge_official_mentions(clip, text: str, assets) -> bool:
     return False
 
 
-async def _official_submit_text(session, clip, text: str, *, project, limit: int | None, offset: int) -> str:
+async def _official_submit_text(session, clip, text: str, *, project, limit: int | None, offset: int,
+                                override_character_ids: list[str] | None = None,
+                                members=None, audio_refs=None) -> str:
     """官方模式 @ 版英文稿 → 提交稿：编号与 _h3_reference_images 的上传顺序、去重完全一致。"""
     from app.services import h3_official
 
     names: list[str] = []
+    characters = []
     if session is not None and getattr(project, "id", None):
         project_assets = (await session.execute(select(ProjectAsset).where(
             ProjectAsset.project_id == project.id))).scalars().all()
-        names = [str(a.name) for a in project_assets if a.name]
-        text = canonical_mentions(text, project_assets)  # 11-25 P7-A：@别名 → @正式名，否则绑不上图
-        if clip is not None and _merge_official_mentions(clip, text, project_assets):
+        names = list(asset_vocabulary(project_assets))
+        fixed = getattr(clip, "prompt_edited", False) or re.search(r"<Picture \d+>", text)
+        shots = () if fixed else getattr(clip, "shots", None)
+        text = canonical_mentions(text, project_assets, shots=shots)
+        characters = [a for a in project_assets if a.kind == "character"]
+        spoken_only = _automatic_voice_refs(clip, project_assets).difference(override_character_ids or ())
+        text = h3_official.omit_unseen_cast(text, {a.name for a in characters if a.id in spoken_only})
+        if clip is not None and _merge_official_mentions(clip, text, project_assets, spoken_only=spoken_only):
             logger.info("片段%s官方英文稿按 @名称 补上引用素材 %d 个", getattr(clip, "index", "?"),
                         len(clip.referenced_asset_ids or []))
-    assets = await _h3_reference_assets(session, clip, limit=limit) if session is not None else []
+    if members is not None:
+        aliases = alias_name_map(characters)
+        script = [[line._replace(speaker=aliases.get(line.speaker, line.speaker)) for line in group]
+                  for _, _, group in _clip_script(clip, members, characters=characters)]
+        text = h3_official.direct_voiceovers(text, script, audio_refs or [])
+    assets = await _h3_reference_assets(session, clip, limit=limit, override_character_ids=override_character_ids,
+                                       members=members or ())
     seen: dict[str, int] = {}
     bindings: list[tuple[str, str, int]] = []
     for asset in assets:
@@ -2163,9 +2298,12 @@ def _assemble_h3_prompt(
 
     dialogue_by_shot: dict[int, list[str]] = {}
     speaker_ids: dict[str, str] = {}
-    visible_cast = _shots_in_frame_names(
-        [raw for raw in shots if isinstance(raw, dict)]
-    )
+    role_names = _role_name_map(assets)
+
+    def cast_of(rows):
+        return list(dict.fromkeys(role_names.get(name, name) for name in _shots_in_frame_names(rows)))
+
+    visible_cast = cast_of([raw for raw in shots if isinstance(raw, dict)])
     off_screen_speakers: list[str] = []
 
     def target_shot(cue: dict) -> int:
@@ -2185,6 +2323,7 @@ def _assemble_h3_prompt(
         cues.sort(key=lambda cue: (target_shot(cue), cue.get("source_order", 1e9)))
     for item in cues:
         speaker = str(item.get("who") or "speaker").strip()
+        speaker = role_names.get(speaker, speaker)
         text = str(item.get("text") or "").strip()
         if not text:
             continue
@@ -2193,21 +2332,14 @@ def _assemble_h3_prompt(
         shot_index = target_shot(item)
         current_shot = shot_rows[shot_index]["shot"] if shot_index >= 0 else {}
         current_cast = (
-            _shots_in_frame_names([current_shot])
+            cast_of([current_shot])
             if "character_states" in current_shot else visible_cast
         )
         cast_declared = "character_states" in current_shot or bool(visible_cast)
-        subject = subject_by_name.get(speaker) or next(
-            (
-                candidate
-                for name, candidate in subject_by_name.items()
-                if _name_mentioned(speaker, name) or _name_mentioned(name, speaker)
-            ),
-            None,
-        )
-        is_visible_speaker = any(
-            _reference_names_match(speaker, cast) for cast in current_cast
-        )
+        subject = subject_by_name.get(speaker)
+        if subject and subject["kind"] != "character":
+            subject = None
+        is_visible_speaker = speaker in current_cast
         who = (
             f"the off-screen speaker {speaker} ({speaker_id})"
             if is_voiceover or (cast_declared and not is_visible_speaker)
@@ -2219,13 +2351,14 @@ def _assemble_h3_prompt(
         if (
             (is_voiceover or (cast_declared and not is_visible_speaker))
             and item.get("kind") != "inner"
-            and not any(_reference_names_match(speaker, cast) for cast in visible_cast)
+            and speaker not in visible_cast
             and speaker not in off_screen_speakers
         ):
             off_screen_speakers.append(speaker)
-        line = (
-            f"{who} {'says in an off-screen voiceover' if is_voiceover else 'says'}: <d>[Chinese] {text}</d>"
-        )
+        off_camera = is_voiceover or (cast_declared and not is_visible_speaker)
+        line = f"{who} {'says in an off-screen voiceover' if off_camera else 'says'}: <d>[Chinese] {text}</d>"
+        if off_camera:
+            line += VOICEOVER_CLOSURE
         if item.get("start") is not None and item.get("end") is not None:
             line += (
                 f" Speak only within {float(item['start']):.2f}-"
@@ -2320,14 +2453,14 @@ def _assemble_h3_prompt(
 
     def subject_intro(shot: dict) -> str:
         shot_text = json.dumps(shot, ensure_ascii=False)
-        local_cast = _shots_in_frame_names([shot])
+        local_cast = cast_of([shot])
         labels = [
             f"{subject['label']} ({subject['name']})"
             for subject in subjects
-            if _name_mentioned(shot_text, subject["name"])
-            and (
-                subject["kind"] != "character" or "character_states" not in shot
-                or any(_reference_names_match(subject["name"], name) for name in local_cast)
+            if (
+                subject["name"] in local_cast
+                if subject["kind"] == "character" and "character_states" in shot
+                else _name_mentioned(shot_text, subject["name"])
             )
         ]
         if not labels:
@@ -2348,7 +2481,7 @@ def _assemble_h3_prompt(
         for row_index, row in enumerate(shot_rows):
             shot = row["shot"]
             insert = (shot.get("direction") or {}).get("coverage") == "insert"
-            cast = _shots_in_frame_names([shot])
+            cast = cast_of([shot])
             pieces = []
             if cast:
                 names = ", ".join(cast)
@@ -2963,10 +3096,10 @@ async def _save_last_frame(ctx: TaskContext, video_path) -> str | None:
 
     末帧负责「接戏」（下一段从上一段最后一个画面接着演）；**场景**另靠一张参考图带过去
     （见 _prev_clip_scene_frame）—— 实测 Agnes 首帧 + 参考图同时发是认的。
-    grab_last_frame 是 ffmpeg 阻塞调用，丢线程池（handler 跑在主事件循环上）。
+    抽帧和空帧检测放在线程池，避免阻塞其他任务。
     """
     dest = storage.user_dir(ctx.task.user_id) / f"lastframe_{uuid.uuid4().hex[:16]}.jpg"
-    if not await _in_thread(storage.grab_last_frame, video_path, dest):
+    if not await _in_thread(storage.grab_continuity_frame, video_path, dest):
         return None
     return storage.public_url(dest)
 
@@ -3018,7 +3151,7 @@ async def _prev_clip_row(session, clip: ProjectClip | None) -> ProjectClip | Non
 async def _prev_clip_scene_frame(
     session, ctx: TaskContext, clip: ProjectClip | None
 ) -> str | None:
-    """上一段的**场景帧**（该段 30% 处那一帧）本地 URL，给这一段当参考图锁场景。
+    """优先取上一段末镜中部的场景帧，给这一段当参考图锁场景。
 
     首帧只能给一张（上一段的末帧，负责接戏），场景就靠这张参考图带过去 —— 实测
     Agnes 首帧 + 参考图同时发是认的（原来以为互斥，只发首帧时模型会把整条街重编一遍）。
@@ -3075,7 +3208,13 @@ async def _prev_clip_scene_frame(
     dest = storage.user_dir(ctx.task.user_id) / f"sceneframe_{uuid.uuid4().hex[:10]}.jpg"
     start = _h3_time(previous_shot.get("start_sec"))
     end = _h3_time(previous_shot.get("end_sec"))
-    position = {"at_sec": (start + end) / 2} if whole_clip and end > start else {"fraction": 0.3}
+    position = {"fraction": 0.3}
+    if whole_clip and end > start:
+        position = {"at_sec": (start + end) / 2}
+    elif whole_clip:
+        durations = [_h3_time(s.get("duration")) for s in (getattr(prev, "shots", None) or []) if isinstance(s, dict)]
+        if len(durations) > 1 and all(d > 0 for d in durations):
+            position = {"fraction": 1 - durations[-1] / (2 * sum(durations))}
     if not await _in_thread(storage.grab_frame_at, src, dest, **position):
         return None
     return storage.public_url(dest)
@@ -3084,8 +3223,7 @@ async def _prev_clip_scene_frame(
 async def _persist_last_frame(ctx: TaskContext, video_path, upstream_url: str | None) -> str | None:
     """把这一段的接戏帧落到本地，返回可直接给下一段用的 URL。
 
-    本地从成片里抽**最后一帧**（往结尾前 0.1 秒，避开收尾黑帧，见
-    storage.grab_last_frame）；抽不到才用上游附赠的末帧兜底。
+    从本地成片里抽取最后一张有效画面，抽不到才用上游附赠的末帧兜底。
     两条都失败返回 None —— 接戏是加分项，不挡出片。
     """
     local = Path(video_path)
@@ -3098,7 +3236,8 @@ async def _persist_last_frame(ctx: TaskContext, video_path, upstream_url: str | 
             _path, last_url = await download_to_local(
                 ctx, upstream_url, ext=".jpg", prefix="lastframe"
             )
-            return last_url
+            if await _in_thread(storage.frame_has_content, _path):
+                return last_url
         except Exception:  # noqa: BLE001
             logger.warning("上游末帧下载失败，接戏帧缺失")
     return None
@@ -3227,6 +3366,23 @@ def _manual_clip_refs(clip: ProjectClip | None) -> list[str] | None:
     return getattr(clip, "referenced_asset_ids", None) if getattr(clip, "prompt_edited", False) else None
 
 
+async def _visual_reference_assets(session, clip, text, limit, override_character_ids):
+    """图片上传和文字编号共用过滤顺序，先替换角色再计算剩余图位。"""
+    ids, rows, selected = await _reference_candidates(session, clip, override_character_ids, recover=True)
+    by_id = {a.id: a for a in rows}
+    ids = _visual_clip_asset_ids(getattr(clip, "shots", None), ids, rows)
+    result = [by_id[i] for i in selected]
+    for aid in ids:
+        asset = by_id.get(aid)
+        if not asset or (selected and asset.kind == "character"):
+            continue
+        if text and not _name_mentioned(text, asset.name or ""):
+            continue
+        result.append(asset)
+    result = _unique_reference_assets(result)
+    return result if limit is None else result[:max(0, min(MAX_ASSET_REFS, limit))]
+
+
 async def _clip_asset_images_named(
     session,
     clip_id: str | None,
@@ -3235,6 +3391,7 @@ async def _clip_asset_images_named(
     crop_bust: bool = False,
     limit: int | None = MAX_ASSET_REFS,
     strict_character_crop: bool = False,
+    override_character_ids: list[str] | None = None,
 ) -> list[tuple[str, str, str]]:
     """这一镜要带的定妆图，**连资产名与外观一句话一起返回**：[(图片地址, 名字, 外观), …]。
 
@@ -3242,43 +3399,18 @@ async def _clip_asset_images_named(
     实测只给图不给名字时，模型会把 A 的脸安到 B 身上（镜头 4 的鲸鱼布片戏：
     该是杨小槿抓着衣领，出来是个男孩），或者把定妆板上的多个视角各画成一个人
     （镜头 3 出来两个独眼首领 + 两个杨小槿）。名字和图片对上号才压得住。
+
+    `override_character_ids`：12-24 新增，跨镜头角色参考的显式选择（人物一致性）——
+    本镜用户明确选中的角色资产 id。给了之后，人物引用只按这份清单走，不再靠本镜
+    文字/跨镜头在场名单推断；场景、道具不受影响，仍按旧逻辑自动判定。None=未选择，
+    完全按旧逻辑走（向下兼容）。
     """
     if not clip_id:
         return []
     clip = await session.get(ProjectClip, clip_id)
-    if _manual_clip_refs(clip) == []:
-        return []
-    raw_ids = getattr(clip, "referenced_asset_ids", None) if clip else None
-    ids = list(dict.fromkeys(str(x) for x in (raw_ids or []) if x))
-    project_id = getattr(clip, "project_id", None)
-    recover_refs = not ids and bool(getattr(clip, "shots", None)) and bool(project_id)
-    if not ids and not recover_refs:
-        return []
-    criteria = (
-        ProjectAsset.project_id == project_id
-        if recover_refs else ProjectAsset.id.in_(ids)
-    )
-    rows = (
-        await session.execute(
-            select(ProjectAsset).where(criteria, ProjectAsset.image_url.isnot(None))
-            .order_by(ProjectAsset.sort_order, ProjectAsset.id)
-        )
-    ).scalars().all()
-    if recover_refs:
-        ids = [asset.id for asset in rows]
-    by_id = {a.id: a for a in rows}
-    ids = _visual_clip_asset_ids(getattr(clip, "shots", None), ids, rows)
-    # Muse checks the complete, deduplicated image sequence against its own cap.
-    if limit is not None:
-        ids = ids[: min(MAX_ASSET_REFS, limit)]
-    # 按 ids 原顺序取（文档里人物在前），别让数据库返回顺序把它打乱
+    assets = await _visual_reference_assets(session, clip, text, limit, override_character_ids)
     picked: list[tuple[str, str, str]] = []
-    for i in ids:
-        asset = by_id.get(i)
-        if asset is None or not asset.image_url:
-            continue
-        if text and not _name_mentioned(text, asset.name or ""):
-            continue
+    for asset in assets:
         url = asset.image_url
         if asset.kind == "character":
             # 旧的拼版才需要硬裁左侧；从 PDF 原图整理的 *_single_ref 已是单人图，
@@ -3310,11 +3442,13 @@ async def _muse_video_references(
     session, clip, first_frame: str | None, *, text: str = "",
     extra_urls: list[str] | None = None,
     project_id: str | None = None,
+    override_character_ids: list[str] | None = None,
 ) -> tuple[list[str], str]:
     """Generate picture numbering from the exact submitted reference sequence."""
     named = await _clip_asset_images_named(
         session, getattr(clip, "id", None), text,
         crop_bust=False, limit=None,
+        override_character_ids=override_character_ids,
     )
     project_id = project_id or getattr(clip, "project_id", None)
     extra_named = (
@@ -3359,6 +3493,7 @@ async def _muse_video_references(
 async def _agnes_video_references(
     session, clip, *, entry, first_frame, scene_anchor, audio_refs,
     project_id, extra_urls, crop_bust, text="",
+    override_character_ids: list[str] | None = None,
 ):
     """Number the same images, in the same order, that Agnes will receive."""
     if first_frame and not audio_refs:
@@ -3366,6 +3501,7 @@ async def _agnes_video_references(
     cap = _openai_ref_limit(entry.upstream_model)
     named = await _clip_asset_images_named(
         session, getattr(clip, "id", None), text, crop_bust=crop_bust, limit=None,
+        override_character_ids=override_character_ids,
     )
     extra = await _fragment_ref_images_named(
         session, project_id, extra_urls, crop_bust=crop_bust,
@@ -3456,6 +3592,7 @@ async def _clip_asset_images(
     *,
     limit: int | None = None,
     crop_bust: bool = False,
+    override_character_ids: list[str] | None = None,
 ) -> list[str]:
     """这一镜要带的定妆图：片段引用到的资产 → 收窄到本镜文字真提到的那些。
 
@@ -3463,6 +3600,7 @@ async def _clip_asset_images(
     出问题：实测把别的角色的脸（以及把构图钉死的场景图）一起塞进去，模型就照着参考图
     摆位，提示词写的走位 / 在场关系全被盖掉。所以这里再按**本镜文字**筛一遍。
     text 为空时不过滤（保持调用方没给文本时的旧行为）。
+    `override_character_ids`：跨镜头角色参考的显式选择，见 _clip_asset_images_named。
     """
     return [
         u
@@ -3472,6 +3610,7 @@ async def _clip_asset_images(
             text,
             limit=MAX_ASSET_REFS if limit is None else limit,
             crop_bust=crop_bust,
+            override_character_ids=override_character_ids,
         )
     ]
 
@@ -3522,18 +3661,56 @@ def _clip_primary_shot(clip: ProjectClip | None) -> str:
 # character_states 里的「人其实不在画面里」标记：写提示词模型偶尔把画外音角色
 # 也塞进这个字段（实测镜4 徐有容「未出现在画面中，仅以画外音形式存在」）——
 # 照单全收的话【人物】会点名一个镜头根本没给的人，模型就真把她画进来。
-_NOT_IN_FRAME_MARKS = ("未出现", "不在画面", "未入画", "不入画", "未入镜", "缺席", "画外音")
+_NOT_IN_FRAME_MARKS = ("未出现", "不在画面", "未入画", "不入画", "未入镜", "不出镜", "缺席", "只闻其声", "仅闻其声")
+_OFFSCREEN_STATE = re.compile(
+    r"(?:^|[，,；;（(、。])\s*(?:(?:仅|只)?(?:在|以|为)?画外(?:音|声)?(?:形式存在)?|(?:仅|只)(?:有)?声音)"
+    r"\s*(?:[，,；;。)）、]|$)"
+)
 
 
 def _shot_state_in_frame(state: dict) -> bool:
-    text = f"{state.get('character_name') or ''} {state.get('state') or ''}"
-    state_text = str(state.get("state") or "")
-    offscreen = re.search(r"(?:^|[，,；;（(])\s*(?:在)?画外(?:[，,；;。)）]|$)", state_text)
-    return not offscreen and not any(mark in text for mark in _NOT_IN_FRAME_MARKS)
+    # “听见画外音”描述听者的动作，只有独立的画外标记才把此人排除。
+    for field in ("character_name", "state"):
+        text = str(state.get(field) or "")
+        if _OFFSCREEN_STATE.search(text) or any(mark in text for mark in _NOT_IN_FRAME_MARKS):
+            return False
+    return True
 
 
-def _reference_names_match(left: str, right: str) -> bool:
-    return _name_mentioned(left, right) or _name_mentioned(right, left)
+def _role_name_map(assets) -> dict[str, str]:
+    """正式名优先，登记的别名次之，最后才认唯一的两、三字简称。两个全名同尾不等于同人。"""
+    actors = [a for a in assets if getattr(a, "kind", "character") == "character" and a.name]
+    aliases = alias_name_map([a for a in actors if getattr(a, "id", None)])
+    reserved = {a.name for a in actors}
+    tails: dict[str, set[str]] = {}
+    for actor in actors:
+        reserved.update(normalize_aliases(getattr(actor, "aliases", None), name=actor.name))
+        for size in (2, 3):
+            if len(actor.name) > size:
+                tails.setdefault(actor.name[-size:], set()).add(actor.name)
+    for tail, names in tails.items():
+        if len(names) == 1 and tail not in reserved and tail not in _ALIAS_STOP:
+            aliases[tail] = next(iter(names))
+    return aliases
+
+
+def _shot_scene_ids(shots, assets) -> set[str] | None:
+    """没有场景信息时沿用引用。地点明确但没有匹配图时留空，不能带入上一场。"""
+    scenes = [a for a in assets if a.kind == "scene"]
+    ids: set[str] = set()
+    declared = False
+    for shot in shots:
+        linked = shot.get("scene_asset_ids")
+        name = str(shot.get("scene_name") or "").strip()
+        if isinstance(linked, list) and linked:
+            ids.update(str(aid) for aid in linked)
+            declared = True
+        elif name:
+            declared = True
+            match = _official_scene_field("", scenes, name, str(shot.get("scene_time") or "").strip())
+            if match:
+                ids.add(match)
+    return ids if declared else None
 
 
 def _shots_in_frame_names(shots: list[dict]) -> list[str]:
@@ -3543,7 +3720,7 @@ def _shots_in_frame_names(shots: list[dict]) -> list[str]:
         for state in shot.get("character_states") or []:
             if not isinstance(state, dict) or not _shot_state_in_frame(state):
                 continue
-            name = str(state.get("character_name") or "").strip()
+            name = strip_asset_refs(str(state.get("character_name") or "")).strip().lstrip("@")
             if name and name not in names:
                 names.append(name)
     return names
@@ -3555,8 +3732,9 @@ def _visual_clip_asset_ids(shots, wanted, assets) -> list[str]:
     wanted = list(dict.fromkeys(wanted or []))
     if not shots:
         return wanted
-    cast = _shots_in_frame_names(shots)
-    scenes = [str(s.get("scene_name") or "").strip() for s in shots]
+    role_names = _role_name_map(assets)
+    cast = {role_names.get(name, name) for name in _shots_in_frame_names(shots)}
+    scene_ids = _shot_scene_ids(shots, assets)
     visual = json.dumps([
         {key: s.get(key) for key in (
             "visual_content", "composition", "opening_composition", "spatial_blocking",
@@ -3574,9 +3752,9 @@ def _visual_clip_asset_ids(shots, wanted, assets) -> list[str]:
         name = str(asset.name or "").strip()
         kind = getattr(asset, "kind", "")
         if kind == "character" and has_cast:
-            visible = any(_reference_names_match(name, item) for item in cast)
-        elif kind == "scene" and any(scenes):
-            visible = any(_reference_names_match(name, scene) for scene in scenes if scene)
+            visible = name in cast
+        elif kind == "scene" and scene_ids is not None:
+            visible = aid in scene_ids
         else:
             visible = bool(name) and _name_mentioned(visual, name)
         if visible:
@@ -3591,40 +3769,28 @@ def _shots_cast_names(shots: list[dict], base_settings: dict | None = None) -> l
     片段级角色清单，只在镜头数据里真的提到名字时才补进来 —— 清单里写了但没出场的
     角色不能算进人数，否则点名会和画面互相打架。
     """
-    names: list[str] = []
-
-    def add(raw) -> None:
-        name = str(raw or "").strip()
-        if name and name not in names:
-            names.append(name)
-
-    for shot in shots:
-        for st in shot.get("character_states") or []:
-            if isinstance(st, dict) and _shot_state_in_frame(st):
-                add(st.get("character_name"))
+    names = _shots_in_frame_names(shots)
     declared = [
         str(c.get("name") or "").strip()
         for c in ((base_settings or {}).get("characters") or [])
         if isinstance(c, dict)
     ]
-    # 查「镜头里有没有提到这个名字」时，先把非入画的状态条目摘掉 —— 否则画外音
-    # 角色会从这条兜底路重新混进名单（实测镜4 徐有容：character_states 剔掉了，
-    # 名单里还是照旧 3 个）。
-    visible = [
-        {
-            **shot,
-            "character_states": [
-                st
-                for st in (shot.get("character_states") or [])
-                if not (isinstance(st, dict) and not _shot_state_in_frame(st))
-            ],
+    # 只从画面和表演补漏。台词、音效、连戏说明里提到的人不能因此入画。
+    if not declared:
+        return names
+    visible = []
+    for shot in shots:
+        outside = {
+            str(st.get("character_name") or "").strip() for st in shot.get("character_states") or []
+            if isinstance(st, dict) and not _shot_state_in_frame(st)
         }
-        for shot in shots
-    ]
-    blob = json.dumps(visible, ensure_ascii=False)
+        action = "\n".join(str(shot.get(key) or "") for key in (
+            "visual_content", "composition", "opening_composition", "performance_flow",
+        ))
+        visible.append((_OFFICIAL_QUOTED.sub("", action), outside))
     for name in declared:
-        if name and name not in names and name in blob:
-            add(name)
+        if name and name not in names and any(name in action and name not in outside for action, outside in visible):
+            names.append(name)
     return names
 
 
@@ -4032,16 +4198,16 @@ def _speech_key(text: object) -> str:
     return re.sub(r"\s+", "", str(text or ""))
 
 
-def _body_speech_maps(members):
+def _body_speech_maps(members, *, names: set[str] | None = None):
     voiceover: set[str] = set()
     dialogue: set[tuple[str, str]] = set()
     for fragment in members:
-        for who, text in dialogue_lines(strip_asset_refs(fragment.body or "")):
-            key = _speech_key(text)
+        for line in fragment_speech_lines(strip_asset_refs(fragment.body or ""), names=names):
+            key = _speech_key(line.text)
             if not key:
                 continue
-            if who:
-                dialogue.add((who.strip(), key))
+            if line.kind == "dialogue" and line.speaker:
+                dialogue.add((line.speaker, key))
             else:
                 voiceover.add(key)
     return voiceover, dialogue
@@ -4065,7 +4231,8 @@ def _normalize_shot_speech(shots: list[dict], members) -> list[dict]:
             if index < len(ordered_members)
             else ordered_members
         )
-        voiceover_texts, dialogue_keys = _body_speech_maps(local_members)
+        names = _shot_speaker_names(shot)
+        voiceover_texts, dialogue_keys = _body_speech_maps(local_members, names=names)
         item = dict(shot)
         speech = []
         for line in shot.get("speech") or []:
@@ -4093,6 +4260,14 @@ def _normalize_shot_speech(shots: list[dict], members) -> list[dict]:
                 line2["speaker"] = "旁白"
                 line2["speech_type"] = "voice_over"
             speech.append(line2)
+        # 原稿逐句吻合时按位置核准角色与声源，保留时间码。相同的字也可能先想后说。
+        if speech and index < len(ordered_members):
+            source = fragment_speech_lines(strip_asset_refs(ordered_members[index].body), names=names)
+            if [_speech_key(cue.text) for cue in source] == [_speech_key(row.get("text")) for row in speech]:
+                for row, cue in zip(speech, source):
+                    spoken = cue.kind == "dialogue"
+                    row["speaker"] = cue.speaker if spoken else "旁白"
+                    row["speech_type"] = "dialogue" if spoken else "voice_over"
         item["speech"] = speech
         out.append(item)
     return out
@@ -4103,7 +4278,7 @@ def _shot_speech_source_issues(shots: list[dict], members) -> list[str]:
     issues = []
     ordered = sorted(members, key=lambda member: member.index or 0)
     for index, (shot, member) in enumerate(zip(shots, ordered), 1):
-        voiceover, dialogue = _body_speech_maps([member])
+        voiceover, dialogue = _body_speech_maps([member], names=_shot_speaker_names(shot))
         actual_dialogue = set()
         actual_voiceover = set()
         for line in shot.get("speech") or []:
@@ -4185,6 +4360,8 @@ async def _reference_definition_block(
     *,
     limit: int | None = None,
     character_reference_mode: str = "bust",
+    text: str = "",
+    override_character_ids: list[str] | None = None,
 ) -> str:
     """把这一片段的参考图写成带编号的定义段，顺序与 extra_ref_urls 严格一致。
 
@@ -4192,31 +4369,11 @@ async def _reference_definition_block(
     实测得不给标签时，上游拿到一堆无名字的图只会自己猜——道具特写被当成人物、
     场景板被当成要复刻的房间，结果人物、场景、道具全串味。
     """
-    raw_ids = getattr(clip, "referenced_asset_ids", None) if clip else None
-    ids = [str(x) for x in (raw_ids or []) if x]
-    if not ids:
-        return ""
-    if session is None:
-        # 纯函数单测会拿 session=None 直接调本函数（见 test_agnes_video_prompt）
-        return ""
-    rows = (
-        await session.execute(
-            select(ProjectAsset).where(
-                ProjectAsset.id.in_(ids), ProjectAsset.image_url.isnot(None)
-            )
-        )
-    ).scalars().all()
-    by_id = {a.id: a for a in rows}
-    ids = _visual_clip_asset_ids(getattr(clip, "shots", None), ids, rows)
-    if limit is not None:
-        ids = ids[: max(0, limit)]
+    assets = await _visual_reference_assets(session, clip, text, limit, override_character_ids)
     cn = {"character": "主体", "scene": "场景", "prop": "道具"}
     counters: dict[str, int] = {}
     lines: list[str] = []
-    for i in ids:
-        a = by_id.get(i)
-        if a is None or not a.image_url:
-            continue
+    for a in assets:
         kind = a.kind or "prop"
         counters[kind] = counters.get(kind, 0) + 1
         label = f"{cn.get(kind, '道具')}{counters[kind]}"
@@ -4268,7 +4425,7 @@ def _merge_body_speech(dialogue, voiceover, members):
     out_dialogue = []
     out_voiceover = []
     consumed = set()
-    source = [speech_lines(strip_asset_refs(m.body)) for m in sorted(members, key=lambda f: f.index or 0)]
+    source = [fragment_speech_lines(strip_asset_refs(m.body)) for m in sorted(members, key=lambda f: f.index or 0)]
     remaining = Counter(
         (line.speaker, _speech_key(line.text)) for lines in source for line in lines if line.kind == "dialogue"
     )
@@ -4342,6 +4499,7 @@ async def _clip_video_prompt(
     include_reference_definitions: bool = True,
     include_saved_edits: bool = False,
     audio_refs: list[tuple[str, str]] | None = None,
+    override_character_ids: list[str] | None = None,
 ) -> tuple[str, str]:
     """片段级出片的 (prompt, speech)。
 
@@ -4369,15 +4527,18 @@ async def _clip_video_prompt(
             # 母提示词原样格式（@ 版）提交前把 @名称 换成 <Picture N>，加中文对照句（与轻语一致）
             from app.services.h3_official import direct_voiceovers, is_header_format, reinforce_no_subtitles
 
-            text = direct_voiceovers(str(clip.prompt).strip(),
-                                     [strip_asset_refs(f.body or "") for f in ordered], audio_refs or [])
+            text = str(clip.prompt).strip()
             if is_header_format(text):
                 text = await _official_submit_text(session, clip, text, project=project,
-                                                   limit=reference_limit, offset=reference_offset)
+                                                   limit=reference_limit, offset=reference_offset,
+                                                   override_character_ids=override_character_ids,
+                                                   members=ordered, audio_refs=audio_refs)
             else:
-                text = reinforce_no_subtitles(text)
+                script = [lines for _, _, lines in _clip_script(clip, ordered)]
+                text = reinforce_no_subtitles(direct_voiceovers(text, script, audio_refs or []))
             return text, speech
-        assets = await _h3_reference_assets(session, clip, limit=reference_limit)
+        assets = await _h3_reference_assets(session, clip, limit=reference_limit, members=ordered,
+                                            override_character_ids=override_character_ids)
         duration = float(getattr(clip, "duration_sec", 0) or 0) if clip is not None else 0
         if duration <= 0:
             duration = max(
@@ -4410,6 +4571,7 @@ async def _clip_video_prompt(
         await _reference_definition_block(
             session, clip, limit=reference_limit,
             character_reference_mode=character_reference_mode,
+            override_character_ids=override_character_ids,
         )
         if include_reference_definitions and profile is not MUSE else ""
     )
@@ -4576,16 +4738,51 @@ def _cue_window(cue: dict, slot: tuple[float, float] | None) -> tuple[float, flo
     return authored
 
 
-def _voice_sample_path(key: str | None) -> Path | None:
-    """音色 key → 本地试听样本。内置音色在根目录，素材包音色在 pack/ 下。"""
-    name = (key or "").strip()
-    if not name:
-        return None
-    root = storage.static_root().parents[1] / "frontend" / "public" / "voice_samples"
-    for path in (root / f"{name}.mp3", root / "pack" / f"{name}.mp3"):
-        if path.is_file():
-            return path
-    return None
+def _shot_speaker_names(shot: dict) -> set[str]:
+    return {
+        strip_asset_refs(str(row[field])).strip()
+        for key, field in (("character_states", "character_name"), ("speech", "speaker"))
+        for row in shot.get(key) or [] if isinstance(row, dict) and row.get(field)
+    }
+
+
+def _voice_names(characters) -> set[str]:
+    names = {a.name for a in characters if a.name}
+    for asset in characters:
+        names.update(normalize_aliases(getattr(asset, "aliases", None), name=asset.name))
+    return names
+
+
+def _shot_script_lines(fragment, shot: dict, *, names=None) -> list[SpeechLine]:
+    """音色分配只需确定原句与归属。旧稿只有 speech、没有时间码也能逐句核对。"""
+    body = getattr(fragment, "body", None) or shot.get("body") or ""
+    lines = fragment_speech_lines(strip_asset_refs(body), names=_shot_speaker_names(shot) | (names or set()))
+    if lines:
+        return lines
+    for line in shot.get("speech") or []:
+        if not isinstance(line, dict):
+            continue
+        who = strip_asset_refs(str(line.get("speaker") or "")).strip() or "旁白"
+        off = line.get("speech_type") == "voice_over"
+        text = _strip_spoken_prefix(strip_asset_refs(str(line.get("text") or "")).strip(), who, off)
+        if not text:
+            continue
+        for cue in speech_lines(f"{who}：{text}", shot=True, names={who}):
+            lines.append(cue._replace(kind="offscreen") if off and cue.kind == "dialogue" else cue)
+    return lines
+
+
+def _clip_script(clip, members, *, shot=None, characters=()):
+    names = _voice_names(characters)
+    ordered = sorted(members, key=lambda f: f.index or 0)
+    shots = [shot] if shot is not None else (getattr(clip, "shots", None) or [])
+    # 只重出部分分镜、拆镜或并镜后，不能再用旧的全片下标给当前角色配音。
+    if ordered and len(shots) != len(ordered):
+        shots = []
+    for i in range(len(ordered) or len(shots)):
+        member = ordered[i] if ordered else None
+        item = shots[i] if shots and isinstance(shots[i], dict) else {}
+        yield member, item, _shot_script_lines(member, item, names=names)
 
 
 def _audio_speakers(
@@ -4593,29 +4790,126 @@ def _audio_speakers(
     members: list[ProjectFragment],
     *,
     shot: dict | None = None,
-    limit: int = 3,
+    limit: int | None = 3,
+    include_narrator: bool = False,
+    characters=(),
 ) -> list[str]:
-    cues = (
-        _shot_voice_cues(shot, voiceover_texts=_body_voiceover_texts(members))
-        if shot is not None
-        else _voice_cues(clip, members)
-    )
-    speakers: list[str] = []
-    for cue in cues:
-        who = str(cue.get("speaker") or "").strip()
-        if who and who not in speakers:
-            speakers.append(who)
-        if len(speakers) >= limit:
-            break
-    if shot is not None and len(speakers) < limit:
-        for fragment in sorted(members, key=lambda f: f.index or 0):
-            for who, _text in dialogue_lines(strip_asset_refs(fragment.body)):
-                speaker = (who or "").strip()
-                if speaker and speaker not in speakers:
-                    speakers.append(speaker)
-                if len(speakers) >= limit:
-                    return speakers
-    return speakers
+    lines = [line for _, _, group in _clip_script(clip, members, shot=shot, characters=characters) for line in group]
+    # 对白先占槽，心声复用本人的音色，广播与无归属的声音共用旁白槽。
+    names = [line.speaker for line in lines if line.kind == "dialogue" and line.speaker]
+    if include_narrator:
+        names.extend(line.speaker for line in lines if line.speaker and line.kind != "broadcast")
+        if any(not line.speaker or line.kind == "broadcast" for line in lines):
+            names.append("旁白")
+    return list(dict.fromkeys(names))[:limit]
+
+
+class _PlannedVoice(NamedTuple):
+    speaker: str
+    asset: ProjectAsset | None
+    source: str
+    voice_key: str | None
+    sample: Path | None
+    aliases: tuple[str, ...] = ()
+
+
+async def _voice_characters(session, clip):
+    return (await session.execute(select(ProjectAsset).where(
+        ProjectAsset.project_id == clip.project_id, ProjectAsset.kind == "character",
+    ))).scalars().all()
+
+
+async def _clip_voice_plan(
+    session,
+    clip: ProjectClip | None,
+    members: list[ProjectFragment],
+    *,
+    shot: dict | None = None,
+    include_narrator: bool = False,
+    characters=None,
+    episode_index: int | None = None,
+) -> list[_PlannedVoice]:
+    """核对和正式出片共用同一份有序名单。这里只选声音，不转码、不上传。"""
+    if clip is None:
+        return []
+    # 纯动作镜头没有台词标记或结构化语音，省去整部剧的角色查询。
+    shots = [shot] if shot is not None else (getattr(clip, "shots", None) or [])
+    if not any(re.search(r"[:：【\[]", m.body or "") for m in members) and not any(
+        isinstance(s, dict) and (s.get("speech") or re.search(r"[:：【\[]", s.get("body") or "")) for s in shots
+    ):
+        return []
+    rows = characters if characters is not None else await _voice_characters(session, clip)
+    speakers = _audio_speakers(clip, members, shot=shot, limit=None, include_narrator=include_narrator, characters=rows)
+    narration = "旁白" in speakers
+    speakers = [who for who in speakers if who != "旁白"]
+    if not speakers and not (include_narrator and narration):
+        return []
+    # 11-28：角色有形象规划（幼年 / 成年）时，声音也按这一段用的那套换（童声 / 青年男声）
+    from app.services.clip_looks import voice_asset
+
+    if episode_index is None and any(getattr(a, "look_plans", None) for a in rows):
+        episode_index = await _clip_episode_index(session, clip)
+    aliases = _role_name_map(rows)
+    # 正式名优先。先合并已登记的称呼，再按独立角色计算音轨数量。
+    names = {a.name for a in rows}
+    for who in speakers:
+        if who not in names and who not in aliases and any(
+            who in normalize_aliases(getattr(a, "aliases", None), name=a.name) for a in rows
+        ):
+            raise HandlerError(f"说话人「{who}」对应多个角色，请在分镜里改用正式名")
+    roles = list(dict.fromkeys(aliases.get(who, who) for who in speakers))
+    if len(roles) > 3:
+        raise HandlerError("同一视频片段超过3位说话人，请拆分片段后绑定音色")
+    plan: list[_PlannedVoice] = []
+    for who in roles:
+        called = tuple(name for name in speakers if aliases.get(name) == who)
+        display = who if who in speakers else called[0]
+        matches = [a for a in rows if a.name == who]
+        if not matches and len(who) in (2, 3) and who not in _ALIAS_STOP:
+            matches = [a for a in rows if a.name and a.name.endswith(who)]
+        if not matches:
+            # 未建素材的路人由模型按稿子出声，不能借用其他角色的音色。
+            continue
+        if len(matches) != 1:
+            raise HandlerError(f"说话人「{who}」无法唯一对应角色资产，请修正说话人后生成")
+        asset = voice_asset(matches[0], clip, episode_index)
+        if uploaded_voice_url(asset):
+            plan.append(_PlannedVoice(display, asset, "upload", None, None, called))
+            continue
+        # 未指定角色音色时，优先用该角色单人对白镜里明确选过的声音。
+        # 旧分镜自动填的默认值、多人同镜和互相冲突的选择都不能用来推断角色音色。
+        key = (getattr(asset, "voice_key", "") or "").strip()
+        source = "character" if key else "automatic"
+        sample = None
+        if not key:
+            keys = {
+                m.voice_key for m in members
+                if getattr(m, "prompt_edited", False)
+                and getattr(m, "voice_key", None) in VOICE_KEYS and m.voice_key != DEFAULT_VOICE_KEY
+                and {aliases.get(name, name) for name in _official_speakers(m.body)} == {who}
+            }
+            if len(keys) == 1:
+                key = keys.pop()
+                sample = _voice_sample_path(key)
+                if sample:
+                    source = "fragment"
+        if not sample:
+            sample = _native_voice_sample(asset)
+            if source == "automatic":
+                key = _usable_voice(asset)
+        plan.append(_PlannedVoice(display, asset, source, key, sample, called))
+    if include_narrator and narration and len(plan) < 3:
+        # 只用项目配置的旁白音色，没配就用内置中性旁白音色；不沿用主角音色
+        # （42d9689d 主角陆云是童声 child，套到第三人称旁白上不对）。
+        project_row = await session.get(Project, clip.project_id) if getattr(clip, "project_id", None) else None
+        key = str(((getattr(project_row, "config_json", None) or {}).get("narrator_voice_key")) or "").strip()
+        sample = _voice_sample_path(key)
+        if sample is None:
+            key = NEUTRAL_VOICE_KEY
+            sample = _voice_sample_path(key)
+        if sample is not None:
+            plan.append(_PlannedVoice("旁白", None, "narrator", key, sample))
+    return plan
 
 
 async def _clip_audio_refs(
@@ -4626,6 +4920,7 @@ async def _clip_audio_refs(
     shot: dict | None = None,
     public_samples: bool = False,
     include_narrator: bool = False,
+    bind_to_assets: bool = False,
 ) -> list[tuple[str, str]]:
     """本片段说话人的原生音色参考：[(角色名, data URL)]，最多 3 个。
 
@@ -4635,62 +4930,14 @@ async def _clip_audio_refs(
     视频模型只认音频素材，不认界面的 voice_key。这里把角色资产上选的音色映射到
     试听样本，截成 2 秒后内联；口型和声音由模型同一次生成，避免后期 TTS 错位。
     """
-    if clip is None:
-        return []
-    speakers = _audio_speakers(clip, members, shot=shot, limit=5)
-    narration = any(who in NARRATION_NAMES for who in speakers)
-    speakers = [who for who in speakers if who not in NARRATION_NAMES]
-    if include_narrator:
-        # 画外声音没有画面说话人，但有时有明确的音色归属。对白先占槽，
-        # 角色心声复用自己的声音，广播与无归属的旁白使用独立旁白槽。
-        voice_lines = [
-            line for member in members for line in speech_lines(strip_asset_refs(member.body))
-            if line.kind != "dialogue"
-        ]
-        owners = {line.speaker for line in voice_lines if line.speaker and line.kind != "broadcast"}
-        for line in voice_lines:
-            if line.speaker in owners and line.speaker not in speakers and len(speakers) < 3:
-                speakers.append(line.speaker)
-        cues = (
-            _shot_voice_cues(shot, voiceover_texts=_body_voiceover_texts(members))
-            if shot is not None else _voice_cues(clip, members)
-        )
-        owned = {_speech_key(line.text) for line in voice_lines if line.speaker in owners}
-        narration = narration or any(line.speaker not in owners for line in voice_lines) or any(
-            not cue["speaker"] and _speech_key(cue["text"]) not in owned for cue in cues)
-    if len(speakers) > 3:
-        raise HandlerError("同一视频片段超过3位说话人，请拆分片段后绑定音色")
-    if not speakers and not (include_narrator and narration):
-        return []
-    rows = (
-        await session.execute(
-            select(ProjectAsset).where(
-                ProjectAsset.project_id == clip.project_id,
-                ProjectAsset.kind == "character",
-            )
-        )
-    ).scalars().all()
-    # 11-28：角色有形象规划（幼年 / 成年）时，声音也按这一段用的那套换（童声 / 青年男声）
-    from app.services.clip_looks import voice_asset
-
-    episode_index = await _clip_episode_index(session, clip) if any(getattr(a, "look_plans", None) for a in rows) else None
-    by_name = {a.name: voice_asset(a, clip, episode_index) for a in rows if a.name}
-    aliases = alias_name_map(rows)
+    plan = await _clip_voice_plan(session, clip, members, shot=shot, include_narrator=include_narrator)
     refs: list[tuple[str, str]] = []
-    for who in speakers:
-        asset = by_name.get(aliases.get(who, who))
-        if asset is None:
-            matches = [a for name, a in by_name.items() if _reference_names_match(who, name)]
-            if not matches:
-                # 11-27：「收音机（唱）」这类声源、「年轻急救员」这类没建素材的路人：不绑音色，照常出片，
-                # 声音由视频模型按稿子自己出（以前直接报错，连续生成时后面几段全被挡住）。
-                # 名字能对上多个角色（歧义）仍然报错，免得把台词配给错的人。
-                logger.info("片段%s说话人「%s」没有对应角色素材，不绑音色参考", getattr(clip, "index", "?"), who)
-                continue
-            if len(matches) != 1:
-                raise HandlerError(f"说话人「{who}」无法唯一对应角色资产，请修正说话人后生成")
-            asset = matches[0]
-        if uploaded_voice_url(asset):
+    for ref in plan:
+        who, asset, source, sample = ref.speaker, ref.asset, ref.source, ref.sample
+        # 普通台词稿沿用原称呼；H3 英文稿的 @别名会统一替换成正式名，音色跟同一张图。
+        if bind_to_assets and who in ref.aliases and asset is not None:
+            who = asset.name
+        if source == "upload":
             # p13（用户 11-25 选「补上」）：上传过声音的角色优先用上传的那段（同样截 2 秒）；
             # 找不到 / 截不出来就报错，绝不悄悄换成音色库里别的声音
             try:
@@ -4700,19 +4947,6 @@ async def _clip_audio_refs(
             except UploadedVoiceError as exc:
                 raise HandlerError(f"角色「{who}」：{exc}（还没提交出片，没花钱）") from exc
             continue
-        # 未指定角色音色时，优先用该角色单人对白镜里明确选过的声音。
-        # 旧分镜自动填的默认值、多人同镜和互相冲突的选择都不能用来推断角色音色。
-        sample = None
-        if not getattr(asset, "voice_key", None):
-            keys = {
-                m.voice_key for m in members
-                if getattr(m, "prompt_edited", False)
-                and getattr(m, "voice_key", None) in VOICE_KEYS and m.voice_key != DEFAULT_VOICE_KEY
-                and set(_official_speakers(m.body)) == {who}
-            }
-            if len(keys) == 1:
-                sample = _voice_sample_path(keys.pop())
-        sample = sample or _native_voice_sample(asset)
         url = None
         if sample is not None:
             if public_samples:
@@ -4721,7 +4955,7 @@ async def _clip_audio_refs(
                 url = await _in_thread(storage.voice_sample_data_url, sample)
         if url:
             refs.append((who, url))
-        else:
+        elif source != "narrator":
             # 11-25：截取 2 秒试听片段要 ffmpeg；本机没有时说清原因，不再只说「没有可用音色参考」
             why = None
             if sample is not None and not public_samples:
@@ -4732,17 +4966,6 @@ async def _clip_audio_refs(
                 f"角色「{who}」没有可用音色参考，未提交视频生成"
                 + (f"：{why}" if why else "：请在素材侧栏给这个角色选一个音色后再出片")
             )
-    if include_narrator and narration and len(refs) < 3:
-        # 只用项目配置的旁白音色，没配就用内置中性旁白音色；不沿用主角音色
-        # （42d9689d 主角陆云是童声 child，套到第三人称旁白上不对）。
-        project_row = await session.get(Project, clip.project_id) if getattr(clip, "project_id", None) else None
-        key = str(((getattr(project_row, "config_json", None) or {}).get("narrator_voice_key")) or "").strip()
-        sample = _voice_sample_path(key) or _voice_sample_path(NEUTRAL_VOICE_KEY)
-        if sample is not None:
-            url = (storage.public_voice_sample_url(sample) if public_samples
-                   else await _in_thread(storage.voice_sample_data_url, sample))
-            if url:
-                refs.append(("旁白", url))
     return refs
 
 
@@ -4791,8 +5014,8 @@ def _audio_reference_block(refs: list[tuple[str, str]]) -> str:
     return (
         "\n【原生音色｜必须由视频模型直接生成】\n"
         + "\n".join(rows)
-        + "\n对白必须由对应角色用该音色直接说出，声音与口型来自同一次生成；"
-        "不要配成旁白、不要换声、不要念错台词，也不要只做口型不出声。\n"
+        + "\n画内对白由当前说话人用对应音色逐字说出，声音与口型来自同一次生成，听者闭口。"
+        "心声、旁白、广播和画外音保留声音，全员闭口。全程不出字幕。\n"
     )
 
 
@@ -6571,18 +6794,13 @@ class ComicExtractAssets:
         *,
         project: Project,
         project_asset: ProjectAsset,
-        workflow_id: str,
+        workflow: ComfyWorkflow,
         prompt: str,
         ratio: str,
         size: str,
         progress: int,
         reference_urls: list[str],
     ) -> TaskOutcome:
-        workflow = await ctx.session.get(ComfyWorkflow, workflow_id)
-        if workflow is None or workflow.user_id != ctx.task.user_id:
-            raise HandlerError("ComfyUI 工作流不存在")
-        if workflow.output_type != "image":
-            raise HandlerError("素材提取只能选择 ComfyUI 图片工作流")
         child = await create_task_run(
             ctx.session,
             ctx.user,
@@ -6714,19 +6932,45 @@ class ComicExtractAssets:
                 stage=f"资产就绪 {ready}/{total}",
             )
 
-        if not plan_only:
-            nxt.status = "generating"
-        await session.flush()
         source_asset = nxt
         # 补出另一套形象时拿主图当参考保持同一张脸；但年龄段不同（幼年 / 老年）时不带，免得把年龄也照抄过去
         use_main_ref = bool(plan_only and source_asset.image_url and not plan_changes_age(source_asset, plan or {}))
+        # 先验证任务选定的渠道，再领取素材。模型失效时不能把卡片留在「生成中」。
+        try:
+            workflow_id = await self._comfy_workflow_id(ctx)
+            if workflow_id:
+                if workflow_id == SHEET_ID:
+                    if nxt.kind != "character":
+                        raise HandlerError("本地角色三视图只支持角色，请为场景和道具另选模型")
+                    if use_main_ref or nxt.ref_urls:
+                        raise HandlerError("本地角色三视图为文生图，使用参考图时请切换图片模型")
+                workflow = await session.get(ComfyWorkflow, workflow_id)
+                if workflow is None or workflow.user_id != ctx.task.user_id or not workflow.enabled:
+                    raise HandlerError("ComfyUI 工作流不存在或已停用")
+                if workflow.output_type != "image":
+                    raise HandlerError("素材提取只能选择 ComfyUI 图片工作流")
+            else:
+                entry = await pick_model(ctx, "image_generation")
+                client = get_ark_client(entry.provider_key)
+                requested = ctx.param("model_str") or (ctx.param("models") or {}).get("image_generation")
+                if (requested and requested not in (entry.model_str, entry.upstream_model)) or (
+                    getattr(client, "enabled", False) and entry.provider_key and client.provider_key != entry.provider_key
+                ):
+                    raise HandlerError("指定的生图模型或渠道已不可用，请恢复连接或重新选择生图模型")
+        except HandlerError:
+            if not plan_only:
+                source_asset.status = "failed"
+            raise
+        if not plan_only:
+            source_asset.status = "generating"
+        await session.flush()
         if plan is not None:
             nxt = _PlanAsset(nxt, plan_description(nxt, plan))
 
         # 画幅由 kind 决定：角色出三视图（横屏），其余保持 1:1。调用方不再硬编码
         # ratio，单个资产重出时也能按 kind 自动选对。
         # 出图 prompt 只由服务端模板拼装；元素提取模板是给文本模型的，不往这里塞
-        style_ref_url = storage.style_reference_url(_style_key_of(project))
+        style_ref_url = None if workflow_id == SHEET_ID else storage.style_reference_url(_style_key_of(project))
         prop_names = tuple((await session.execute(
             select(ProjectAsset.name).where(
                 ProjectAsset.project_id == project.id, ProjectAsset.kind == "prop"
@@ -6750,14 +6994,16 @@ class ComicExtractAssets:
         prompt = retarget_asset_prompt(prompt, nxt.kind, ratio)
         size = size_for(ctx.param("size", "2K"), ratio)
         tier = ctx.param("size", "2K")
-        workflow_id = await self._comfy_workflow_id(ctx)
+        if workflow_id == SHEET_ID:
+            size = ctx.param("size") or "1K"
+            ratio = "16:9"
         if workflow_id:
             scope_done, scope_total = await self._scope_counts(session, project.id, only_ids, total)
             outcome = await self._queue_comfy_asset(
                 ctx,
                 project=project,
                 project_asset=source_asset,
-                workflow_id=workflow_id,
+                workflow=workflow,
                 prompt=prompt,
                 ratio=ratio,
                 size=size,
@@ -6773,11 +7019,7 @@ class ComicExtractAssets:
                                    "look_plan_label": plan.get("label") or ""}
             return outcome
 
-        entry = await pick_model(ctx, "image_generation")
-        if (
-            image_protocol_of(entry) == "muse2api"
-            or getattr(get_ark_client(entry.provider_key), "protocol", "") == "muse2api"
-        ):
+        if image_protocol_of(entry) == "muse2api" or getattr(client, "protocol", "") == "muse2api":
             prompt, _ = asset_image_params(
                 nxt, _style_of(project), _style_negative_of(project),
                 await _character_names(session, project.id),
@@ -6797,7 +7039,6 @@ class ComicExtractAssets:
             if u
         ]
         scope_done, scope_total = await self._scope_counts(session, project.id, only_ids, total)
-        client = get_ark_client(entry.provider_key)
         live_upstream = bool(getattr(client, "enabled", False))
         expected = expected_image_seconds(
             entry.upstream_model, image_protocol_of(entry),
@@ -7076,7 +7317,7 @@ def shot_fragment_fields(shot: dict, i: int, *, voice_key: str | None = None) ->
     if not frame_prompt:
         return None  # 一条提示词都没有的镜头没法生成，直接丢掉
     # 这一镜有没有要念的台词 —— 由正文抽出来，不是整段丢给 TTS（名字不会被读出来）
-    voice = voice_text(body)
+    voice = fragment_speech_lines(body)
     # 固定标签拼装：景别 / 运镜 / 画面 / 台词 / 音效 各占一行（对齐 Toonflow 的七列表）。
     # 以前这四样只能指望模型写进 video_prompt 的一句话里，权重太低 —— 实测写了
     # 「缓慢推近」，模型照样不执行。拆成独立标签后，运镜和景别不再被大段画面描述淹没。
@@ -7087,7 +7328,7 @@ def shot_fragment_fields(shot: dict, i: int, *, voice_key: str | None = None) ->
         labeled.append(f"【运镜】{_s(shot.get('camera_movement'))}")
     labeled.append(f"【画面】{raw_video or frame_prompt}")
     if voice:
-        labeled.append(f"【台词】{voice}")
+        labeled.append(_fragment_voice_block(voice))
     if _s(shot.get("sound_effects")):
         labeled.append(f"【音效】{_s(shot.get('sound_effects'))}")
     video_prompt = "\n".join(labeled)
@@ -7135,21 +7376,23 @@ async def _clear_episode_storyboard(session, episode: ProjectEpisode) -> None:
 
 
 def _storyboard_dialogue_issues(source: str, bodies: list[str]) -> list[str]:
-    """拆镜可以改变句子分组，不能丢台词、换说话人或减少重复台词次数。"""
+    """拆镜允许重新分句，保留每句的说话人、声音来源和重复次数。"""
     normalize = lambda text: re.sub(r"[\W_]+", "", strip_asset_refs(text))
-    expected: dict[tuple[str, str], int] = {}
-    for who, line in dialogue_lines(strip_asset_refs(source)):
-        key = (who, normalize(line))
-        if key[1]:
+    expected: dict[tuple[str, str, str], int] = {}
+    for cue in speech_lines(strip_asset_refs(source)):
+        key = (cue.speaker, cue.kind, normalize(cue.text))
+        if key[2]:
             expected[key] = expected.get(key, 0) + 1
-    actual: dict[str, str] = {}
+    actual: dict[tuple[str, str], str] = {}
     for body in bodies:
-        for who, line in dialogue_lines(strip_asset_refs(body)):
-            actual[who] = actual.get(who, "") + normalize(line)
+        for cue in speech_lines(strip_asset_refs(body)):
+            channel = (cue.speaker, cue.kind)
+            actual[channel] = actual.get(channel, "") + normalize(cue.text)
+    labels = {"inner": "（心声）", "offscreen": "（画外音）", "narration": "（旁白）", "broadcast": "（广播）"}
     return [
-        f"{who or '旁白'}的台词遗漏或改写：{line}"
-        for (who, line), count in expected.items()
-        if actual.get(who, "").count(line) < count
+        f"{who}{labels.get(kind, '')}的台词遗漏或改写：{line}"
+        for (who, kind, line), count in expected.items()
+        if actual.get((who, kind), "").count(line) < count
     ]
 
 
@@ -7195,15 +7438,15 @@ def _h3_group_min_shots(group_sec: float) -> int:
     return 4 if float(group_sec) >= H3_GROUP_MAX_SEC else 2
 
 
-def _h3_dialogue_counts(body: str):
-    """只估算需要角色开口的中文对白，旁白、心声和表演注释不占口型时间。"""
-    for who, line in dialogue_lines(split_inline_speech(body)):
-        if not who:
+def _h3_dialogue_timings(body: str):
+    """只估算需要角色开口的对白，旁白、心声和表演注释不占口型时间。"""
+    for cue in fragment_speech_lines(body):
+        if cue.kind != "dialogue" or not cue.speaker:
             continue
-        for sentence in re.split(r"[。！？!?]", line):
-            count = len(re.findall(r"[一-鿿]", sentence))
-            if count:
-                yield who, count
+        for sentence in re.split(r"[。！？!?]|\.(?=\s)", cue.text):
+            seconds, chars, words = measure_speech(sentence)
+            if seconds:
+                yield cue.speaker, seconds, chars, words
 
 
 def _h3_dialogue_budget(text: str, group_sec: float) -> str:
@@ -7211,14 +7454,15 @@ def _h3_dialogue_budget(text: str, group_sec: float) -> str:
     from math import ceil
 
     groups, used = 1, 0.0
-    longest, speaker, longest_sec = 0, "", 0.0
-    for who, count in _h3_dialogue_counts(text):
-        seconds = ceil(2 * (count / SPEECH_CPS + SPEECH_PAD_SEC)) / 2
+    longest, speaker, longest_sec, longest_spoken = "", "", 0.0, 0.0
+    for who, spoken, chars, words in _h3_dialogue_timings(text):
+        seconds = ceil(2 * (spoken + SPEECH_PAD_SEC)) / 2
         if used and used + seconds > group_sec:
             groups, used = groups + 1, 0.0
         used += seconds
-        if count > longest:
-            longest, speaker, longest_sec = count, who, seconds
+        if spoken > longest_spoken:
+            longest = "、".join(f"{n} {unit}" for n, unit in [(chars, "字"), (words, "词")] if n)
+            speaker, longest_sec, longest_spoken = who, seconds, spoken
     if not longest:
         return ""
     if longest_sec > group_sec:
@@ -7226,11 +7470,11 @@ def _h3_dialogue_budget(text: str, group_sec: float) -> str:
     else:
         allocation = f"约需 {longest_sec:g} 秒，在同组内至少 {ceil(longest_sec / 5)} 镜。"
     return (
-        f"\n\n【对白时长自检】仅计中文角色对白，建议 {groups} 组成片，动作另留时间。"
-        f"按每秒 {SPEECH_CPS:g} 字、每句留 {SPEECH_PAD_SEC:g} 秒起收，逐镜核对"
+        f"\n\n【对白时长自检】仅计画内角色对白，建议 {groups} 组成片，动作另留时间。"
+        f"按每秒 {SPEECH_CPS:g} 字或 2.5 个英文词、每句留 {SPEECH_PAD_SEC:g} 秒起收，逐镜核对"
         f"（3 秒约 {int((3 - SPEECH_PAD_SEC) * SPEECH_CPS)} 字，5 秒约 {int((5 - SPEECH_PAD_SEC) * SPEECH_CPS)} 字）。"
         "新拆的对白镜优先一镜一人，换人就切镜，先给说话人留足时间，再排听者的无声反应。"
-        f"最长一句来自{speaker}，共 {longest} 字，{allocation}"
+        f"最长一句来自{speaker}，共 {longest}，{allocation}"
         "超过单镜时长的对白在同组相邻镜按自然停顿接续，每镜 body 标原说话人且只写本镜说的部分，"
         "原字、标点与顺序不变。不同完整句放不下就另开成片组，不抢读、不让听者接话或对口型。"
     )
@@ -8367,7 +8611,7 @@ async def _save_episode_shots(
             fields["clip_index"] = shot["production_group"]
             # 只提示连起收余量都不计也说不完的新镜头，不改手工切点或额外请求重拆。
             if not preserve_boundaries and (
-                sum(n for _, n in _h3_dialogue_counts(fields["body"])) > fields["duration_sec"] * SPEECH_CPS
+                sum(s for _, s, _, _ in _h3_dialogue_timings(fields["body"])) > fields["duration_sec"] + 1e-6
             ):
                 over.append(fields["shot_no"])
             prepared.append(fields)
@@ -8687,7 +8931,9 @@ class ComicAutoEpisode:
             target_fragments = (
                 (
                     await session.execute(
-                        select(ProjectFragment).where(ProjectFragment.id.in_(target_ids))
+                        select(ProjectFragment).where(
+                            ProjectFragment.episode_id == episode.id, ProjectFragment.id.in_(target_ids),
+                        )
                     )
                 ).scalars().all()
                 if target_ids
@@ -8697,6 +8943,7 @@ class ComicAutoEpisode:
                 await session.execute(
                     select(ProjectClip).where(
                         ProjectClip.episode_id == episode.id,
+                        ProjectClip.is_current.is_(True),
                         ProjectClip.index >= start_clip_index,
                     )
                 )
@@ -8758,7 +9005,7 @@ class ComicAutoEpisode:
                 await session.execute(
                     select(func.count())
                     .select_from(ProjectClip)
-                    .where(ProjectClip.episode_id == episode.id)
+                    .where(ProjectClip.episode_id == episode.id, ProjectClip.is_current.is_(True))
                 )
             ).scalar() or 0
             goto("prompts")
@@ -8775,7 +9022,7 @@ class ComicAutoEpisode:
             clip_rows = (
                 await session.execute(
                     select(ProjectClip)
-                    .where(ProjectClip.episode_id == episode.id)
+                    .where(ProjectClip.episode_id == episode.id, ProjectClip.is_current.is_(True))
                     .order_by(ProjectClip.index.asc())
                 )
             ).scalars().all()
@@ -8967,16 +9214,16 @@ async def reset_episode_renders(session, episode) -> int:
     「旧的上一镜末帧 + 旧提示词」合成的，重跑时当参考图发过去，把上一轮的错误
     （多画的人、漂移的场景）又带回来。
     """
+    current = (ProjectClip.episode_id == episode.id, ProjectClip.is_current.is_(True))
     frags = (
         await session.execute(
-            select(ProjectFragment).where(ProjectFragment.episode_id == episode.id)
+            select(ProjectFragment).where(
+                ProjectFragment.episode_id == episode.id,
+                or_(ProjectFragment.clip_id.is_(None), ProjectFragment.clip_id.in_(select(ProjectClip.id).where(*current))),
+            )
         )
     ).scalars().all()
-    clips = (
-        await session.execute(
-            select(ProjectClip).where(ProjectClip.episode_id == episode.id)
-        )
-    ).scalars().all()
+    clips = (await session.execute(select(ProjectClip).where(*current))).scalars().all()
     for f in frags:
         f.video_url = None
         f.last_frame_url = None
@@ -9021,6 +9268,7 @@ async def release_dead_renders(session, episode) -> int:
         await session.execute(
             select(ProjectClip).where(
                 ProjectClip.episode_id == episode.id,
+                ProjectClip.is_current.is_(True),
                 ProjectClip.video_status == "rendering",
             )
         )
@@ -9082,6 +9330,14 @@ def _mark_clip_for_rerender(clip) -> None:
     只写 pending 不够：video_url 还在，选择器会把它当成已完成。
     """
     clip.video_status = "stale" if clip.video_url else "pending"
+
+
+def _render_fragment_ids(ctx: TaskContext) -> set[str]:
+    # 老任务可能只有 fragment_id，重置、选镜和调度必须使用同一范围。
+    ids = set(ctx.param("fragment_ids") or [])
+    if single := ctx.param("fragment_id"):
+        ids.add(single)
+    return ids
 
 
 def _ordered_chain(task) -> bool:
@@ -9614,11 +9870,12 @@ _OFFICIAL_SCENE_HEADING = re.compile(
     r"第[一二三四五六七八九十百零〇\d]+场"
     r"|场次\s*\d"
     r"|场景\s*[:：]"
+    rf"|{SCENE_TRANSITION}"
     r"|(?:INT|EXT)\.?[\s/]"
     r"|(?:内|外)景\s*[·．.。，,、\s]"
     r"|\d+\s*[-—.、]\s*\d*\s*\S{1,12}\s+(?:日|夜|晨|昏)?\s*(?:内|外)景?(?=[\s。，,.、]|$)"
     # 「△ 苍风岭·山间，历年，外景。」这种地点 + 时段 + 内外景的场景行
-    r"|[^，,。\n]{1,24}[，,]\s*[^，,。\n]{1,12}[，,]\s*(?:内|外)景?(?=[\s。，,.、]|$)"
+    r"|[^：:，,。\n]{1,24}[，,]\s*[^：:，,。\n]{1,12}[，,]\s*(?:内|外)景?(?=[\s。，,.、]|$)"
     r")",
     re.I,
 )
@@ -9628,44 +9885,29 @@ _OFFICIAL_TIME_JUMP = re.compile(
 )
 # 时间跳跃只看叙述 / 动作 / 旁白：台词里的「三天后我就走」「像梦境一样」不算（p11 修误判）
 _OFFICIAL_SPEAKER_LINE = re.compile(r"^\s*([^\s：:△▲，,。]{1,12})(?:\s*[（(][^）)\n]{0,16}[）)])?\s*[：:]")
-_OFFICIAL_NARRATOR = re.compile(r"旁白|画外|字幕|OS|VO|V\.O|解说", re.I)
 _OFFICIAL_QUOTED = re.compile(r"「[^」]*」|“[^”]*”|『[^』]*』|\"[^\"]*\"")
 
 
 def _official_narration(text: str) -> str:
     """去掉角色台词行和引号里的话，只留叙述、动作和旁白（判断时间跳跃用）。"""
     out = []
-    for line in str(text or "").splitlines():
-        speaker = _OFFICIAL_SPEAKER_LINE.match(line)
-        if speaker and not _OFFICIAL_NARRATOR.search(speaker.group(1)):
+    for line in split_inline_speech(text).splitlines():
+        cues = speech_lines(strip_asset_refs(line), shot=True)
+        if cues:
+            if cues[0].kind != "narration" and not (cues[0].kind == "offscreen" and not cues[0].speaker):
+                continue
+        elif (_OFFICIAL_SPEAKER_LINE.match(line) and not line.lstrip().startswith("字幕")
+              and not _OFFICIAL_TIME_JUMP.match(line.lstrip())):
             continue
         out.append(_OFFICIAL_QUOTED.sub("", line))
     return "\n".join(out).strip()
 
 
 # p12 长链拆分 B：对白正反打（上一段最后是 A 在说，本段一开口换 B 说）按同场切镜处理，不接上一段尾帧。
-# 「角色：」开头但其实是标注的行不算说话人
-_NOT_SPEAKER_LABELS = frozenset({
-    "场景", "地点", "时间", "时段", "人物", "出场", "镜头", "画面", "景别", "机位", "运镜", "备注", "注", "注意",
-    "字幕", "音效", "声音", "音乐", "动作", "道具", "服装", "特写", "内景", "外景", "转场", "提示", "说明",
-})
-
-
 def _official_speakers(text: str) -> list[str]:
     """正文里依次开口说话的角色（「角色（情绪）：台词」行；旁白 / 画外音 / OS 和标注行不算）。"""
-    out: list[str] = []
-    for line in str(text or "").splitlines():
-        if any(cue.kind != "dialogue" for cue in speech_lines(line)):
-            continue
-        match = _OFFICIAL_SPEAKER_LINE.match(line)
-        if not match:
-            continue
-        # 「外婆（笑）：」的括号会被名字那一段一起吃进去：去掉括号里的情绪 / 动作，只留名字
-        name = re.split(r"[（(]", match.group(1), maxsplit=1)[0].strip()
-        if not name or name in _NOT_SPEAKER_LABELS or _OFFICIAL_NARRATOR.search(match.group(0)):
-            continue
-        out.append(name)
-    return out
+    return [line.speaker for line in fragment_speech_lines(strip_asset_refs(text))
+            if line.kind == "dialogue" and line.speaker]
 
 
 def dialogue_reverse_cut(prev_tail_body: str, cur_head_body: str) -> tuple[str, str] | None:
@@ -9678,7 +9920,7 @@ def dialogue_reverse_cut(prev_tail_body: str, cur_head_body: str) -> tuple[str, 
     return prev[-1], cur[0]
 
 
-_SCENE_NAME_SPLIT = re.compile(r"[·・•\-—–_/（）()\[\]【】\s,，、:：]+")
+_SCENE_NAME_SPLIT = re.compile(r"[·・•\-—–_/／|｜（）()\[\]【】\s,，、:：]+")
 
 
 def _scene_name_aliases(name: str, extra=()) -> set[str]:
@@ -9744,12 +9986,60 @@ def official_chain_decision(prev_tail_body: str, cur_head_body: str, *, prev_sce
     return True, "同场景、时间连续"
 
 
-async def _official_auto_chain(session, cur_clip, prev_clip):
+def _official_boundary_cut(current: dict, previous: dict) -> str:
+    if current.get("transition_type") == "scene_change":
+        return "本段分镜明确换场"
+    now = scene_period(current.get("scene_time"))
+    last = scene_period(previous.get("scene_time"))
+    if current.get("transition_type") == "time_jump" or (now and last and now != last) or opposite_scene_light(previous, current):
+        return "本段分镜有时间跳跃"
+    return ""
+
+
+def _official_framing_cut(previous: dict, current: dict, assets, prev_refs, cur_refs) -> str:
+    """同场换构图只断开首尾帧，保留光线、站位等连戏信息。"""
+    before_insert = (previous.get("direction") or {}).get("coverage") == "insert"
+    after_insert = (current.get("direction") or {}).get("coverage") == "insert"
+    if before_insert != after_insert:
+        return "切换局部特写"
+    if "character_states" in previous and "character_states" in current:
+        names = _role_name_map(assets)
+        before = {names.get(name, name) for name in _shots_in_frame_names([previous])}
+        after = {names.get(name, name) for name in _shots_in_frame_names([current])}
+        # 已离场的人不能随尾帧带回；只新增人物时仍可从原画面走入。
+        if before - after:
+            return "上一镜有人不再入画"
+    elif "character_states" not in previous and "character_states" not in current:
+        actors = {a.id for a in assets if a.kind == "character"}
+        before, after = actors.intersection(prev_refs), actors.intersection(cur_refs)
+        if before and after and before.isdisjoint(after):
+            return "前后片段的出镜角色完全不同"
+    return ""
+
+
+class JunctionEpisode(NamedTuple):
+    """整集衔接检查已载入的只读数据，避免每个接点重复取相邻镜头和全部素材。"""
+    project: Project
+    index: int
+    assets: list[ProjectAsset]
+    members: dict[str, list]
+    previous: dict[str, ProjectClip]
+
+
+async def load_junction_episode(session, project, index, clips, members) -> JunctionEpisode:
+    assets = list((await session.scalars(select(ProjectAsset).where(
+        ProjectAsset.project_id == project.id, ProjectAsset.kind.in_(("character", "scene")),
+    ).options(load_only(ProjectAsset.id, ProjectAsset.kind, ProjectAsset.name, ProjectAsset.aliases,
+                        ProjectAsset.image_url, ProjectAsset.looks, ProjectAsset.look_plans)))).all())
+    return JunctionEpisode(project, index, assets, members, {cur.id: prev for prev, cur in zip(clips, clips[1:])})
+
+
+async def _official_auto_chain(session, cur_clip, prev_clip, *, loaded: JunctionEpisode | None = None):
     """官方 H3 模式的自动衔接；不是官方模式（或读不到项目）返回 None，走原来的镜头级规则。"""
     if session is None or cur_clip is None or prev_clip is None:
         return None
     try:
-        project = await session.get(Project, getattr(cur_clip, "project_id", None))
+        project = loaded.project if loaded else await session.get(Project, getattr(cur_clip, "project_id", None))
     except Exception:  # noqa: BLE001
         return None
     if project is None:
@@ -9765,45 +10055,60 @@ async def _official_auto_chain(session, cur_clip, prev_clip):
             or (not mode and video_model.startswith("__comfy_workflow__"))
             or official.is_official_prompt(project, getattr(cur_clip, "prompt", ""))):
         return None
+    previous, current = _clip_edge_shot(prev_clip, first=False), _clip_edge_shot(cur_clip, first=True)
+    cut = _official_boundary_cut(current, previous)
+    if cut:
+        return False, cut
     try:
         async def edge(clip, first):
+            if loaded:
+                rows = loaded.members.get(clip.id)
+                return str(rows[0 if first else -1].body or "") if rows else ""
             order = ProjectFragment.index.asc() if first else ProjectFragment.index.desc()
             row = (await session.execute(
                 select(ProjectFragment).where(ProjectFragment.clip_id == clip.id).order_by(order).limit(1)
             )).scalars().first()
             return str(getattr(row, "body", "") or "")
         prev_body, cur_body = await edge(prev_clip, False), await edge(cur_clip, True)
-        # p12：一次查出本项目全部场景素材（id, 名字），既用来认引用，也用来从正文认场景名
-        scene_rows = (await session.execute(
-            select(ProjectAsset.id, ProjectAsset.name, ProjectAsset.aliases).where(
-                ProjectAsset.project_id == project.id, ProjectAsset.kind == "scene")
+        assets = loaded.assets if loaded else (await session.execute(
+            select(ProjectAsset.id, ProjectAsset.name, ProjectAsset.aliases, ProjectAsset.kind).where(
+                ProjectAsset.project_id == project.id, ProjectAsset.kind.in_(("scene", "character")))
         )).all()
-        scene_list = [(str(row[0]), str(row[1] or ""), list(row[2]) if isinstance(row[2], list) else [])
-                      for row in scene_rows]
+        scene_list = [(str(a.id), str(a.name or ""), a.aliases or []) for a in assets if a.kind == "scene"]
         scenes = {row[0] for row in scene_list}
         prev_ids = [x for x in (prev_clip.referenced_asset_ids or []) if x in scenes]
         cur_ids = [x for x in (cur_clip.referenced_asset_ids or []) if x in scenes]
+        if len(prev_ids) == 1 and not previous.get("scene_name") and not previous.get("scene_time"):
+            old_name = next(name for aid, name, _ in scene_list if aid == prev_ids[0])
+            if opposite_scene_light({"scene_name": old_name}, current):
+                return False, "本段分镜有时间跳跃"
         cur_hint: set[str] = set()
         prev_hint: set[str] = set()
         if not cur_ids and scene_list:
             cur_hint = scene_ids_named_in(cur_body, scene_list, limit=80)
         if cur_hint and not prev_ids:
-            prev_hint = await _official_run_scene_hint(session, prev_clip, prev_body, scene_list, scenes)
+            prev_hint = await _official_run_scene_hint(session, prev_clip, prev_body, scene_list, scenes, loaded=loaded)
     except Exception:  # noqa: BLE001 —— 读不到分镜就按原规则
         return None
-    return official_chain_decision(
+    decision = official_chain_decision(
         prev_body, cur_body,
         prev_scene_ids=prev_ids,
         cur_scene_ids=cur_ids,
-        prev_scene_name=str(_clip_edge_shot(prev_clip, first=False).get("scene_name") or ""),
-        cur_scene_name=str(_clip_edge_shot(cur_clip, first=True).get("scene_name") or ""),
+        prev_scene_name=str(previous.get("scene_name") or ""),
+        cur_scene_name=str(current.get("scene_name") or ""),
         prev_scene_hint_ids=prev_hint,
         cur_scene_hint_ids=cur_hint,
         dialogue_cut=not (isinstance(cfg, dict) and cfg.get("chain_dialogue_cut") is False),
     )
+    if decision[0]:
+        framing = _official_framing_cut(previous, current, assets, prev_clip.referenced_asset_ids or [], cur_clip.referenced_asset_ids or [])
+        if framing:
+            return False, "同场切镜：" + framing
+    return decision
 
 
-async def _official_run_scene_hint(session, clip, tail_body: str, scene_list, scene_ids, *, max_back: int = 6) -> set[str]:
+async def _official_run_scene_hint(session, clip, tail_body: str, scene_list, scene_ids, *, max_back: int = 6,
+                                   loaded: JunctionEpisode | None = None) -> set[str]:
     """上一段自己没引用场景素材时，推它在哪个场景：先看它最后一个分镜的叙述里点没点场景名；
     再往前找同一场（中间没有新场次行 / 时间跳跃）里最近一个引用了场景素材的段。最多往前看 max_back 段。"""
     named = scene_ids_named_in(tail_body, scene_list)
@@ -9811,10 +10116,14 @@ async def _official_run_scene_hint(session, clip, tail_body: str, scene_list, sc
         return named
     current = clip
     for _ in range(max_back):
-        head = (await session.execute(
-            select(ProjectFragment.body).where(ProjectFragment.clip_id == current.id)
-            .order_by(ProjectFragment.index.asc()).limit(1)
-        )).scalar_one_or_none()
+        if loaded:
+            rows = loaded.members.get(current.id)
+            head = rows[0].body if rows else ""
+        else:
+            head = (await session.execute(
+                select(ProjectFragment.body).where(ProjectFragment.clip_id == current.id)
+                .order_by(ProjectFragment.index.asc()).limit(1)
+            )).scalar_one_or_none()
         head = str(head or "").strip()
         if current is not clip:
             own = {x for x in (current.referenced_asset_ids or []) if x in scene_ids}
@@ -9826,7 +10135,7 @@ async def _official_run_scene_hint(session, clip, tail_body: str, scene_list, sc
         # 这一段开头就是新场次 / 时间跳跃：同一场到这里为止，再往前就是别的场了
         if _OFFICIAL_SCENE_HEADING.search(head) or _OFFICIAL_TIME_JUMP.search(_official_narration(head)[:60]):
             return set()
-        current = (await session.execute(select(ProjectClip).where(
+        current = loaded.previous.get(current.id) if loaded else (await session.execute(select(ProjectClip).where(
             ProjectClip.episode_id == current.episode_id,
             ProjectClip.index < current.index,
             ProjectClip.is_current.is_(True),
@@ -9836,11 +10145,13 @@ async def _official_run_scene_hint(session, clip, tail_body: str, scene_list, sc
     return set()
 
 
-async def official_auto_verdict(session, cur_clip, prev_clip) -> dict | None:
+async def official_auto_verdict(session, cur_clip, prev_clip, *, loaded: JunctionEpisode | None = None) -> dict | None:
     """给衔接标记 / 抽帧核验用的自动衔接类型（和出片同一口径）；不是官方模式返回 None。"""
-    decided = await _official_auto_chain(session, cur_clip, prev_clip)
+    decided = await _official_auto_chain(session, cur_clip, prev_clip, loaded=loaded)
     if decided is None:
         return None
+    if decided[0] and await _clip_look_switched(session, cur_clip, prev_clip, loaded=loaded):
+        return official_verdict(False, "同场切镜：角色更换了造型")
     return official_verdict(*decided)
 
 
@@ -9848,19 +10159,19 @@ def official_verdict(ok: bool, reason: str) -> dict:
     """official_chain_decision 的结果 → 衔接标记用的 {kind, source, reason}（纯函数）。"""
     if ok:
         return {"kind": "continuous", "source": "inferred", "reason": "官方模式：" + reason + "，自动接上一段尾帧"}
-    if "正反打" in reason:
-        # p12 B：同一场里换人说话 = 同场切镜：不接上一段尾帧、不用等上一段出完
-        return {"kind": "cut", "source": "inferred",
-                "reason": "官方模式：" + reason + "，按同场切镜出（不接上一段尾帧，不用等上一段出完）"}
+    if "正反打" in reason or reason.startswith("同场切镜"):
+        return {"kind": "cut", "source": "inferred", "reason": reason + "，不接上一段尾帧"}
     kind = "time_jump" if "时间跳跃" in reason else "scene_change"
     return {"kind": kind, "source": "inferred", "reason": "官方模式：" + reason}
 
 
-async def _clip_look_switched(session, cur_clip, prev_clip) -> bool:
+async def _clip_look_switched(session, cur_clip, prev_clip, *, loaded: JunctionEpisode | None = None) -> bool:
     from app.services.clip_looks import look_map, look_switched
 
     if session is None or cur_clip is None or prev_clip is None:
         return False
+    if loaded:
+        return bool(look_switched(cur_clip, prev_clip, loaded.assets, loaded.index, loaded.index))
     ids = {str(x) for x in (getattr(cur_clip, "referenced_asset_ids", None) or [])} & {
         str(x) for x in (getattr(prev_clip, "referenced_asset_ids", None) or [])}
     if not ids:
@@ -9877,18 +10188,22 @@ async def _clip_look_switched(session, cur_clip, prev_clip) -> bool:
                               await _clip_episode_index(session, prev_clip)))
 
 
-async def _requires_previous_frame(session, cur_clip, prev_clip) -> bool:
+async def _requires_previous_frame(session, cur_clip, prev_clip, *, loaded: JunctionEpisode | None = None,
+                                   auto: dict | None = None) -> bool:
     # 手动指定的衔接类型优先：改成同机位连续 → 必须等上一镜尾帧（串行）；改成切镜 / 换场 → 不接
     # p12：设了断点的边界 _junction_override 返回 cut（见 _effective_override）→ 不接，比自动判断优先
-    override = await _junction_override(session, cur_clip)
+    override = _junction_override_from(loaded.project, cur_clip.id) if loaded else await _junction_override(session, cur_clip)
     if override:
         return override == "continuous" and prev_clip is not None
+    # 工作台已经按同一套规则判断过（含换装），不再重复解析两段脚本。
+    if auto is not None:
+        return auto["kind"] == "continuous"
     # 11-28：同一个角色这一段换了形象（按片段选的），不接上一段尾帧，免得上一段的衣服被首帧带进来
-    if await _clip_look_switched(session, cur_clip, prev_clip):
+    if await _clip_look_switched(session, cur_clip, prev_clip, loaded=loaded):
         return False
     # 11-25 晚：官方 H3（U24 片段级）按片段边界判断，放在镜头级 transition_type 之前：官方模式的 clip.shots
     # 没有场景名、拆镜几乎每镜换机位组号，旧中文拆镜还给每段开头写了 cut，旧规则在官方模式下永远判「不接」
-    official_first = await _official_auto_chain(session, cur_clip, prev_clip)
+    official_first = await _official_auto_chain(session, cur_clip, prev_clip, loaded=loaded)
     if official_first is not None:
         return official_first[0]
     # 调度依赖只看分镜，不看前镜是否正在重出；旧末帧不能让依赖链提前开跑。
@@ -9900,6 +10215,12 @@ async def _requires_previous_frame(session, cur_clip, prev_clip) -> bool:
     # （官方 H3 的判断已挪到上面 transition_type 之前；p11 去掉这里重复的第二次调用，少查一轮库）
     if not can_hold_previous_frame(cur_clip, prev_clip):
         return False
+    if loaded:
+        members = loaded.members.get(cur_clip.id)
+        previous = loaded.members.get(prev_clip.id)
+        return bool(members and previous and continuity_keys_allow_previous_frame(
+            members[0].continuity_key, previous[-1].continuity_key,
+        ))
     cur_key = await _clip_edge_continuity_key(session, cur_clip, first=True)
     prev_key = await _clip_edge_continuity_key(session, prev_clip, first=False)
     return continuity_keys_allow_previous_frame(cur_key, prev_key)
@@ -9913,30 +10234,47 @@ _CHAIN_PROMPT_WAIT_SEC = 20 * 60
 _CHAIN_PROMPT_POLL_SEC = 10
 
 
-async def _prompt_being_written(session, ctx, episode_id, clip_id) -> bool:
-    """这一段的提示词是不是正被（进行中的）写提示词 / 一键成片任务写着。读不到按「没在写」。"""
-    try:
-        rows = (await session.execute(select(TaskRun).where(
-            TaskRun.user_id == ctx.user.id,
-            TaskRun.task_type.in_(("generate_clip_prompt", "auto_episode")),
-            TaskRun.status.in_(ACTIVE_STATUSES),
-            TaskRun.payload["episode_id"].as_string() == episode_id,
-        ))).scalars().all()
-    except Exception:  # noqa: BLE001
-        return False
+async def _chain_prompt_tasks(session, ctx, episode_id, clips) -> dict[int, tuple[str, bool]]:
+    """片段序号 → (写稿任务 ID, 还在写)。追踪上轮等的任务，避免失败或取消后退回旧稿。"""
+    previous = (ctx.task.result or {}).get("chain_prompt_task_id")
+    scope = TaskRun.status.in_(ACTIVE_STATUSES)
+    if previous:
+        scope = or_(scope, TaskRun.id == previous)
+    rows = (await session.execute(select(TaskRun).where(
+        TaskRun.user_id == ctx.user.id,
+        TaskRun.task_type.in_(("generate_clip_prompt", "auto_episode")),
+        scope, TaskRun.payload["episode_id"].as_string() == episode_id,
+    ))).scalars().all()
+    writers: dict[int, tuple[str, bool]] = {}
     for task in rows:
-        payload = task.payload if isinstance(task.payload, dict) else {}
-        result = task.result if isinstance(task.result, dict) else {}
-        if payload.get("h3_preview_workflow"):
+        payload, result = task.payload or {}, task.result or {}
+        if payload.get("h3_preview_workflow") or task.id == ctx.task.id:
             continue
-        ids = {str(x) for x in (payload.get("clip_ids") or result.get("clip_ids") or []) if x}
-        done = {str(x) for x in (result.get("done_ids") or []) if x}
-        if (not ids or str(clip_id) in ids) and str(clip_id) not in done:
-            return True
-    return False
+        if getattr(task, "task_type", None) == "auto_episode":
+            if result.get("phase") != "prompts":
+                continue
+            ids = result.get("prompt_target_ids")
+            done = set(result.get("prompt_done_ids") or [])
+        elif getattr(task, "task_type", None) == "generate_clip_prompt":
+            ids = set(payload.get("clip_ids") or result.get("clip_ids") or [])
+            if payload.get("clip_id"):
+                ids.add(payload["clip_id"])
+            done = set(result.get("done_ids") or [])
+        else:
+            continue
+        failed = result.get("prompt_failures") or {}
+        active = task.status in ACTIVE_STATUSES
+        for clip in clips:
+            if ids and clip.id not in ids:
+                continue
+            if clip.id in failed or (not active and task.status != "succeeded" and clip.id not in done):
+                writers.setdefault(clip.index, (task.id, False))
+            elif clip.id not in done and active:
+                writers[clip.index] = (task.id, True)
+    return writers
 
 
-async def _extend_follow_chain(session, ctx, episode_id, clips, fragments, only_ids, notes=None):
+async def _extend_follow_chain(session, ctx, episode_id, clips, by_clip, only_ids, notes=None, *, writers=None):
     """连续生成：从这次范围的最后一段往后，把已经写好提示词的段带进来。
 
     11-26（用户选 A：换场 / 切镜的段也接着出）：以前遇到「不接上一段尾帧」的段就停；现在
@@ -9945,13 +10283,13 @@ async def _extend_follow_chain(session, ctx, episode_id, clips, fragments, only_
     - 不接尾帧、已经出好的段：跳过它、链接着往后看（不重出，不花钱）；
     - 不接尾帧、成片过期的段：停（重出要再花一次钱，让用户自己决定）。
     其余停的条件不变：正在出 / 别的任务在出、没提示词（正在写就等它）。
-    返回 (新的范围, 正在等写提示词的那一段的序号或 None)；notes 传进来时把停下的原因追加进去。
+    返回 (新的范围, 正在等写提示词的那一段的序号或 None)；notes 记录停止位置和原因。
     """
-    in_scope = [f.clip_index for f in fragments if f.id in only_ids and f.clip_index]
-    if not in_scope:
+    previous = next((c for c in reversed(clips) if any(f.id in only_ids for f in by_clip.get(c.id, ()))), None)
+    if previous is None or previous is clips[-1]:
         return only_ids, None
-    last = max(in_scope)
-    previous = next((c for c in clips if c.index == last), None)
+    last = previous.index
+    loaded = None
     other_scope = await _other_render_scope(session, ctx, episode_id)
     added: set[str] = set()
     waiting = None
@@ -9960,33 +10298,44 @@ async def _extend_follow_chain(session, ctx, episode_id, clips, fragments, only_
         if following.index <= last:
             continue
         no = f"{int(following.index):02d}"
-        members = [f for f in fragments if f.clip_id == following.id]
+        members = by_clip.get(following.id, [])
+        if not members:
+            stop = f"片段 {no} 缺少分镜，请先检查分镜再从这一段继续"
+            break
         if following.video_status == "rendering" or "*" in other_scope or any(f.id in other_scope for f in members):
             stop = f"片段 {no} 正在被别的出片任务出，连续生成到这里停"
             break
-        if not str(following.prompt or "").strip():
-            if await _prompt_being_written(session, ctx, episode_id, following.id):
-                waiting = following.index
+        if writers and following.index in writers:
+            waiting = following.index
+            break
+        if not _reusable_clip_prompt(following):
+            if getattr(following, "prompt_stale", False):
+                stop = f"片段 {no} 提示词已过期，请更新后从这一段继续"
             else:
                 stop = f"片段 {no} 还没有提示词，连续生成到这里停"
             break
-        follows = await _follows_previous_tail(session, following, previous, members)
-        if not follows:
-            status = str(following.video_status or "")
-            if status == "ready":
-                previous = following  # 已经出好、又不接上一段：不重出，接着往后看
-                continue
-            if status == "stale":
+        # 待生成的段无论接不接尾帧都会加入队列。只有已有成片时才需要提前判断衔接。
+        status = following.video_status
+        if status in ("ready", "stale"):
+            if loaded is None and getattr(following, "project_id", None):
+                project = await session.get(Project, following.project_id)
+                if project:
+                    episode = await session.get(ProjectEpisode, episode_id)
+                    loaded = await load_junction_episode(session, project, episode.index, clips, by_clip)
+            if not await _follows_previous_tail(session, following, previous, members, loaded=loaded):
+                if status == "ready":
+                    previous = following  # 已经出好、又不接上一段：不重出，接着往后看
+                    continue
                 stop = f"片段 {no} 不接上一段、成片已过期，重出要再花一次钱，连续生成到这里停（要重出就单独点它）"
                 break
         added.update(f.id for f in members)
         previous = following
     if notes is not None and stop:
-        notes.append(stop)
+        notes.append((following.id, stop))
     return (only_ids | added) if added else only_ids, waiting
 
 
-async def _follows_previous_tail(session, clip, prev_clip, members=None) -> bool:
+async def _follows_previous_tail(session, clip, prev_clip, members=None, *, loaded: JunctionEpisode | None = None) -> bool:
     """这一段出片时会不会拿上一段尾帧当首帧（和出片调度 depends 同一口径）。
 
     p11：连续生成往后扩段、标过期、衔接标记都用它。比 _requires_previous_frame 多看首帧设置：
@@ -10000,6 +10349,8 @@ async def _follows_previous_tail(session, clip, prev_clip, members=None) -> bool
         )).scalars().all()
     if _clip_first_frame_mode(members) != "auto" or any(_has_manual_first_frame(f) for f in members):
         return False
+    if loaded:
+        return await _requires_previous_frame(session, clip, prev_clip, loaded=loaded)
     return await _requires_previous_frame(session, clip, prev_clip)
 
 
@@ -10045,7 +10396,7 @@ def _plain_official_hint(text: str) -> str:
 _REPAIR_KIND_TEXT = {
     "structure": "格式缺段", "shots": "镜头数和分镜卡对不上", "duration": "时长不对", "dialogue": "台词没写全",
     "picture": "写了图片编号", "cast": "人数前后矛盾", "costume": "有定妆图的角色写了衣服",
-    "text": "画面里写了原文没有的字", "fake_speech": "没台词的镜头张嘴",
+    "text": "画面里写了原文没有的字", "fake_speech": "没台词的镜头张嘴", "turns": "台词顺序或发声人分段不对",
 }
 
 
@@ -10700,75 +11051,102 @@ class ComicRenderEpisode:
                 TaskRun.payload["render_parent_id"].as_string().is_(None),
             ))).scalars().all()
         clips = list((await session.execute(
-            select(ProjectClip).where(ProjectClip.episode_id == episode.id)
+            select(ProjectClip).where(ProjectClip.episode_id == episode.id, ProjectClip.is_current.is_(True))
             .order_by(ProjectClip.index.asc())
         )).scalars().all())
         fragments = list((await session.execute(
             select(ProjectFragment).where(ProjectFragment.episode_id == episode.id)
             .order_by(ProjectFragment.index.asc())
         )).scalars().all())
-        only_ids = set(ctx.param("fragment_ids") or [])
+        all_members: dict[str, list[ProjectFragment]] = {c.id: [] for c in clips}
+        for fragment in fragments:
+            if fragment.clip_id in all_members:
+                all_members[fragment.clip_id].append(fragment)
+        only_ids = _render_fragment_ids(ctx)
         # p11：「连续生成」开关前端总会明确传 true / false；没传（旧前端、一键成片）= None，按老规矩只在 >1 个分镜时扩。
         # 明确传 true 时单分镜片段也往后带（以前一个片段只有 1 个分镜时开关不起作用）。
         follow_param = ctx.param("follow_chain", None)
         ordered = _ordered_chain(ctx.task)
         cached_scope = (ctx.task.result or {}).get("render_scope_ids") if isinstance(ctx.task.result, dict) else None
         chain_wait = None
-        chain_notes: list[str] = []
+        chain_notes: list[tuple[str, str]] = []
+        follow = bool(only_ids and follow_param is True and not ctx.param("render_parent_id"))
+        writers = await _chain_prompt_tasks(session, ctx, episode.id, clips) if follow else {}
         if (only_ids and not ctx.param("render_parent_id") and isinstance(cached_scope, list) and cached_scope):
             # 第一轮算好的范围记在 result 里：每 2 秒一轮的调度不再从头重算
             only_ids = {str(x) for x in cached_scope}
-            # 11-26：「连续生成」开着时，范围只往后加——后面刚写好提示词、接得上的段带进来（见 _extend_follow_chain）
-            if follow_param is True:
-                only_ids, chain_wait = await _extend_follow_chain(
-                    session, ctx, episode.id, clips, fragments, only_ids, chain_notes)
         # 明确关闭连续生成时只处理所选分镜，不补入中间或后续的片段。
         elif (only_ids and not ctx.param("render_parent_id") and follow_param is not False
               and (len(only_ids) > 1 or follow_param is True)):
-            selected_positions = [f.clip_index for f in fragments if f.id in only_ids]
+            selected_positions = {c.index for c in clips if any(f.id in only_ids for f in all_members[c.id])}
             if selected_positions:
                 # Include intervening shots: an earlier new tail can invalidate
                 # an unchanged shot between two explicitly selected rerenders.
                 first_selected, last_selected = min(selected_positions), max(selected_positions)
-                if ordered and first_selected < last_selected:
+                if ordered:
+                    other_scope = None
                     for c in clips:
-                        if first_selected < c.index < last_selected and not str(c.prompt or "").strip():
+                        if not first_selected <= c.index <= last_selected:
+                            continue
+                        if c.index not in selected_positions:
+                            if not all_members[c.id]:
+                                return TaskOutcome.fail(
+                                    f"片段 {c.index:02d} 缺少分镜，请先检查分镜再连续生成。", retryable=False,
+                                )
+                            if other_scope is None:
+                                other_scope = await _other_render_scope(session, ctx, episode.id)
+                            if (c.video_status == "rendering" or "*" in other_scope
+                                    or any(f.id in other_scope for f in all_members[c.id])):
+                                return TaskOutcome.fail(
+                                    f"片段 {c.index:02d} 正在出片或排队，请等它完成或关闭连续生成。", retryable=False,
+                                )
+                        if c.index in writers:
+                            return TaskOutcome.fail(
+                                f"片段 {c.index:02d} 提示词尚未更新完成，请确认后再连续生成。", retryable=False,
+                            )
+                        if not first_selected < c.index < last_selected:
+                            continue
+                        if getattr(c, "prompt_stale", False) and c.index not in selected_positions:
+                            return TaskOutcome.fail(
+                                f"片段 {c.index:02d} 提示词已过期，请先更新再连续生成。", retryable=False,
+                            )
+                        if not str(c.prompt or "").strip():
                             return TaskOutcome.fail(
                                 f"片段 {c.index:02d} 还没有提示词，请先补齐再连续生成。", retryable=False,
                             )
-                previous_selected = next((c for c in clips if c.index == last_selected), None)
-                # p12：别的出片任务已经在出 / 排着的段不往这次里带（带上会同一段出两遍、白花云机钱），链到那里为止
-                other_scope = await _other_render_scope(session, ctx, episode.id)
-                for following in clips:
-                    if following.index <= last_selected:
-                        continue
-                    # 还没写提示词的段不顺带出片（用户 11-24：批量出片按顺序提交时不能替没写稿的段花钱）
-                    if not str(following.prompt or "").strip():
-                        break
-                    if following.video_status == "rendering" or "*" in other_scope or any(
-                        f.id in other_scope for f in fragments if f.clip_id == following.id
-                    ):
-                        break
-                    # p11：和出片 depends 同一口径（只用参考图 / 手动首帧的段不吃尾帧，不连带、链到此为止）
-                    following_members = [f for f in fragments if f.clip_id == following.id]
-                    if not await _follows_previous_tail(session, following, previous_selected, following_members):
-                        break
-                    last_selected, previous_selected = following.index, following
-                no_prompt = {c.index for c in clips if not str(c.prompt or "").strip()}
-                only_ids.update(f.id for f in fragments
-                                if first_selected <= f.clip_index <= last_selected
-                                and f.clip_index not in no_prompt)
-                if follow_param is True:
-                    only_ids, chain_wait = await _extend_follow_chain(
-                        session, ctx, episode.id, clips, fragments, only_ids, chain_notes)
-        all_members: dict[str, list[ProjectFragment]] = {}
+                if not follow:  # 旧版未传开关时只扩到接尾帧的片段。
+                    previous_selected = next((c for c in clips if c.index == last_selected), None)
+                    # p12：别的出片任务已经在出 / 排着的段不往这次里带（带上会同一段出两遍、白花云机钱），链到那里为止
+                    other_scope = await _other_render_scope(session, ctx, episode.id)
+                    for following in clips:
+                        if following.index <= last_selected:
+                            continue
+                        # 还没写提示词的段不顺带出片（用户 11-24：批量出片按顺序提交时不能替没写稿的段花钱）
+                        if not _reusable_clip_prompt(following):
+                            break
+                        if following.video_status == "rendering" or "*" in other_scope or any(
+                            f.id in other_scope for f in fragments if f.clip_id == following.id
+                        ):
+                            break
+                        # p11：和出片 depends 同一口径（只用参考图 / 手动首帧的段不吃尾帧，不连带、链到此为止）
+                        following_members = all_members[following.id]
+                        if not await _follows_previous_tail(session, following, previous_selected, following_members):
+                            break
+                        last_selected, previous_selected = following.index, following
+                only_ids.update(f.id for c in clips if first_selected <= c.index <= last_selected
+                                and _reusable_clip_prompt(c) for f in all_members[c.id])
+        if follow:
+            only_ids, chain_wait = await _extend_follow_chain(
+                session, ctx, episode.id, clips, all_members, only_ids, chain_notes, writers=writers,
+            )
         by_clip: dict[str, list[ProjectFragment]] = {}
-        for fragment in fragments:
-            if fragment.clip_id:
-                all_members.setdefault(fragment.clip_id, []).append(fragment)
-                if not only_ids or fragment.id in only_ids:
-                    by_clip.setdefault(fragment.clip_id, []).append(fragment)
+        for clip_id, members in all_members.items():
+            selected = [f for f in members if f.id in only_ids] if only_ids else members
+            if selected:
+                by_clip[clip_id] = selected
         targets = [clip for clip in clips if clip.id in by_clip]
+        if only_ids and sum(len(members) for members in by_clip.values()) != len(only_ids):
+            return TaskOutcome.fail("所选分镜已变化，请刷新后重新选择。", retryable=False)
         parallel_limit = 1
         models = ctx.param("models")
         video_model = models.get("video_generation") if isinstance(models, dict) else None
@@ -10819,8 +11197,14 @@ class ComicRenderEpisode:
             return bool(members) and all(f.status == "ready" and f.video_url for f in members)
 
         h3_by_clip = dict(state.get("h3_by_clip") or {})
+        child_tasks = {}
+        if len(children) > 1:
+            rows = await session.scalars(select(TaskRun).where(
+                TaskRun.user_id == ctx.user.id, TaskRun.id.in_(children.values()),
+            ))
+            child_tasks = {task.id: task for task in rows.all()}
         for clip_id, child_id in children.items():
-            child = await session.get(TaskRun, child_id)
+            child = child_tasks.get(child_id) if len(children) > 1 else await session.get(TaskRun, child_id)
             target = target_by_id.get(clip_id)
             if child is not None and child.status in ACTIVE_STATUSES:
                 active.append(child.id)
@@ -10977,9 +11361,41 @@ class ComicRenderEpisode:
         })
         # 11-26：连续生成停在哪、为什么（前端进度 / 结束提示里显示）；没停（还在往后带）就清掉
         if chain_notes:
-            state["chain_stop"] = chain_notes[-1]
+            state["chain_next_clip_id"], state["chain_stop"] = chain_notes[-1]
         elif follow_param is True:
             state.pop("chain_stop", None)
+            state.pop("chain_next_clip_id", None)
+        if chain_wait is not None:
+            state["chain_next_clip_id"] = next(c.id for c in clips if c.index == chain_wait)
+            writer_id, writing = writers[chain_wait]
+            if not writing:
+                state["chain_stop"] = f"片段 {chain_wait:02d} 提示词未更新成功，已停止连续生成，未使用旧稿。请确认后从这一段继续。"
+                chain_wait = None
+            if writing or active or held:
+                state["chain_prompt_task_id"] = writer_id
+            else:
+                state.pop("chain_prompt_task_id", None)
+        else:
+            state.pop("chain_prompt_task_id", None)
+        # JSON 结果在 flush 前一次写完。每段单独计时，出片、等机器的时间不占写稿等待额度。
+        wait_for_prompt = (
+            chain_wait is not None and waiting_for_prompts is None and not active and not held
+            and not errors and not blocked and completed == total
+        )
+        if wait_for_prompt:
+            now = time.time()
+            if state.get("chain_wait_index") != chain_wait:
+                state.update(chain_wait_index=chain_wait, chain_wait_since=now)
+            if now - state["chain_wait_since"] >= _CHAIN_PROMPT_WAIT_SEC:
+                state.pop("chain_prompt_task_id", None)
+                state["chain_stop"] = (
+                    f"片段 {chain_wait:02d} 的提示词等了 {_CHAIN_PROMPT_WAIT_SEC // 60} 分钟仍未写好，"
+                    "连续生成已停止。写好后请从这一段继续。"
+                )
+                wait_for_prompt = False
+        if not wait_for_prompt:
+            state.pop("chain_wait_index", None)
+            state.pop("chain_wait_since", None)
         if held:
             state.setdefault("comfy_offline_since", time.time())
             state["comfy_held_clip_ids"] = held
@@ -11023,18 +11439,12 @@ class ComicRenderEpisode:
                 f"已完成 {completed}/{total} 镜，片段没有被判失败，开机后重新出片即可",
                 result=state, retryable=False,
             )
-        if chain_wait is not None and not errors and not blocked and completed == total:
-            since = float(state.get("chain_wait_since") or time.time())
-            if time.time() - since < _CHAIN_PROMPT_WAIT_SEC:
-                state["chain_wait_since"] = since
-                ctx.task.result = state
-                return TaskOutcome.retry_later(
-                    _CHAIN_PROMPT_POLL_SEC,
-                    progress=int(getattr(ctx.task, "progress", 0) or 0),
-                    stage=f"已完成 {completed}/{total} 镜；片段 {int(chain_wait):02d} 的提示词还在写，写好就接着出（连续生成开着）",
-                )
-            logger.info("连续生成：片段 %s 的提示词等了 %d 分钟还没写好，这次出片先结束", chain_wait, _CHAIN_PROMPT_WAIT_SEC // 60)
-        state.pop("chain_wait_since", None)
+        if wait_for_prompt:
+            return TaskOutcome.retry_later(
+                _CHAIN_PROMPT_POLL_SEC,
+                progress=int(getattr(ctx.task, "progress", 0) or 0),
+                stage=f"已完成 {completed}/{total} 镜；片段 {chain_wait:02d} 的提示词还在写，写好就接着出（最多等 {_CHAIN_PROMPT_WAIT_SEC // 60} 分钟）",
+            )
         if not only_ids:
             episode.status = "ready" if completed == total else "partial"
         if ordered and errors:
@@ -11043,7 +11453,9 @@ class ComicRenderEpisode:
             label = f"片段 {number:02d}" if number is not None else "当前片段"
             remaining = sum(c.id not in children and not ready(c) and c.id not in failed_ids for c in targets)
             note = f"后续 {remaining} 段未提交，没花钱。" if remaining else ""
-            state["chain_stop"] = f"{label} 出片失败，连续生成已停止。{note}修好后请选择{label}重新生成。"
+            state = {**state, "chain_next_clip_id": failure["clip_id"],
+                     "chain_stop": f"{label} 出片失败，连续生成已停止。{note}修好后请选择{label}重新生成。"}
+            ctx.task.result = state
             return TaskOutcome.fail(
                 f"{state['chain_stop']}\n{failure['error'][:240]}", result=state, retryable=False,
             )
@@ -11411,7 +11823,7 @@ class ComicRenderEpisode:
 
     async def _cut_state_reference(self, session, clip, prev_clip, members, *, enabled: bool,
                                    asset_images: list[str], limit: int | None, prompt: str,
-                                   project) -> str | None:
+                                   project, extra_images=()) -> str | None:
         """同场切镜时给 U24 的「上一镜状态参考图」：上一镜尾帧（绝对地址），否则 None。
 
         - 只在衔接类型判为 cut（手动指定优先）且上一镜成片有效时给；
@@ -11442,10 +11854,7 @@ class ComicRenderEpisode:
             if not tail:
                 return None
             tail = storage.absolute_url(tail)
-            extras = {
-                storage.absolute_url(url) for member in members
-                for url in (getattr(member, "ref_image_urls", None) or []) if url
-            } - set(asset_images)
+            extras = set(extra_images) - set(asset_images)
             if tail in asset_images or tail in extras:
                 return None
             picture = len(asset_images) + len(extras) + 1
@@ -11472,6 +11881,7 @@ class ComicRenderEpisode:
             rows = (await ctx.session.execute(select(ProjectClip.id).where(
                 ProjectClip.project_id == project.id,
                 ProjectClip.episode_id == episode_id,
+                ProjectClip.is_current.is_(True),
                 ProjectClip.id != clip_id,
                 or_(ProjectClip.video_status.is_(None),
                     ProjectClip.video_status.in_(("pending", "failed", "stale"))),
@@ -11666,7 +12076,7 @@ class ComicRenderEpisode:
         style = _style_of(project)
 
         # 单镜重出时只处理指定片段；整集渲染时不过滤。
-        only_ids = ctx.param("fragment_ids") or None
+        only_ids = _render_fragment_ids(ctx)
         stmt = (
             select(ProjectFragment)
             .where(ProjectFragment.episode_id == episode.id)
@@ -11676,8 +12086,8 @@ class ComicRenderEpisode:
             stmt = stmt.where(ProjectFragment.id.in_(only_ids))
 
         fragments = (await session.execute(stmt)).scalars().all()
-        if only_ids and not fragments:
-            raise HandlerError("指定的片段不存在")
+        if only_ids and len(fragments) != len(only_ids):
+            raise HandlerError("所选分镜已变化，请刷新后重新选择。")
 
         # ---- 第 1 步：拆镜头
         if not fragments:
@@ -11738,7 +12148,7 @@ class ComicRenderEpisode:
             clips = (
                 await session.execute(
                     select(ProjectClip)
-                    .where(ProjectClip.episode_id == episode.id)
+                    .where(ProjectClip.episode_id == episode.id, ProjectClip.is_current.is_(True))
                     .order_by(ProjectClip.index.asc())
                 )
             ).scalars().all()
@@ -11823,6 +12233,7 @@ class ComicRenderEpisode:
                     session, clip_candidate, clip_members,
                     public_samples=workflow is None and is_qingyu_h3(video_client, entry.upstream_model),
                     include_narrator=profile is H3,
+                    bind_to_assets=profile is H3,
                 )
                 if profile.reference_audio or (profile is H3 and workflow is not None)
                 else []
@@ -11935,16 +12346,16 @@ class ComicRenderEpisode:
                 and reference_limit is not None
             ):
                 reference_limit = max(0, reference_limit - 1)
-            if profile.name == H3.name:
-                reference_limit = _h3_asset_limit(reference_limit, clip_members)
             # Muse keeps the original references even when an opening frame is present.
             if continuity_frame and workflow is not None and not native_frames:
                 character_reference_mode = "bust"
             crop_character_bust = character_reference_mode == "bust"
+            clip_cast = await _clip_character_override(session, clip_candidate, clip_members)
             v_prompt, speak = await _clip_video_prompt(
                 session,
                 clip_candidate,
                 clip_members,
+                override_character_ids=clip_cast,
                 profile=profile,
                 project=project,
                 reference_limit=reference_limit,
@@ -11961,12 +12372,15 @@ class ComicRenderEpisode:
             # 首帧 + 参考图一起发（实测 Agnes 两个都收）：首帧负责接戏、参考图锁场景。
             # 代价是模型对首帧的遵守会松一点（实测会从更远的景别起手再推进来），
             # 靠 CONTINUITY_HINT 把「开场第一帧必须和给定首帧一样」扣住。
+            extra_h3_images = []
             if profile.name == H3.name:
                 asset_images = await _h3_reference_images(
                     session,
                     clip_candidate,
+                    override_character_ids=clip_cast,
                     limit=reference_limit,
                     crop_bust=crop_character_bust,
+                    members=clip_members, extra_images=extra_h3_images,
                 )
             else:
                 asset_images = list(
@@ -11974,6 +12388,7 @@ class ComicRenderEpisode:
                         await _clip_asset_images(
                             session,
                             clip_candidate.id,
+                            override_character_ids=clip_cast,
                             limit=reference_limit,
                             crop_bust=crop_character_bust,
                         )
@@ -12084,7 +12499,7 @@ class ComicRenderEpisode:
                     enabled=(profile.name == H3.name and dynamic_frames and not continuity_frame
                              and first_frame_mode == "auto" and not ctx.param("skip_previous_frame")),
                     asset_images=asset_images, limit=comfy_reference_limit, prompt=v_prompt,
-                    project=project,
+                    project=project, extra_images=extra_h3_images,
                 )
                 outcome = await self._queue_comfy_video(
                     ctx,
@@ -12095,10 +12510,7 @@ class ComicRenderEpisode:
                     last_frame_url=boundary_last_frame,
                     reference_image_urls=asset_images,
                     scene_state_reference=scene_state_ref,
-                    extra_h3_images=([
-                        storage.absolute_url(url) for member in clip_members
-                        for url in (getattr(member, 'ref_image_urls', None) or []) if url
-                    ] if profile.name == H3.name else None),
+                    extra_h3_images=extra_h3_images or None,
                     duration=float(clip_candidate.duration_sec or 5),
                     audio_refs=audio_refs,
                     clip_id=clip_candidate.id,
@@ -12128,6 +12540,7 @@ class ComicRenderEpisode:
             if profile is MUSE:
                 refs, reference_notes = await _muse_video_references(
                     session, clip_candidate, first_frame,
+                    override_character_ids=clip_cast,
                     project_id=project.id,
                     extra_urls=[
                         url
@@ -12156,6 +12569,7 @@ class ComicRenderEpisode:
             if profile is AGNES:
                 refs, reference_notes = await _agnes_video_references(
                     session, clip_candidate, entry=entry, first_frame=first_frame,
+                    override_character_ids=clip_cast,
                     scene_anchor=scene_anchor, audio_refs=audio_refs, project_id=project.id,
                     extra_urls=[
                         url for member in clip_members for url in (member.ref_image_urls or [])
@@ -12355,6 +12769,7 @@ class ComicRenderEpisode:
                     session, pending_clip, [pending], shot=shot,
                     public_samples=workflow is None and is_qingyu_h3(video_client, entry.upstream_model),
                     include_narrator=profile is H3,
+                    bind_to_assets=profile is H3,
                 )
                 if pending_clip is not None and (profile.reference_audio or (profile is H3 and workflow is not None))
                 else []
@@ -12366,6 +12781,9 @@ class ComicRenderEpisode:
             doc_prompt = ""
             if pending_clip is not None and len(clip_members) == 1:
                 doc_prompt = pending_clip.prompt or ""
+            # 12-24：本镜显式选定的角色资产（跨镜头角色参考持久化，人物一致性）——
+            # 覆盖本镜的自动文字匹配；未选择（None）时完全按旧逻辑走，向下兼容老分镜。
+            shot_character_override = getattr(pending, "character_asset_ids", None)
             if doc_prompt:
                 # 文档是在整个片段范围写的，参考图也必须跟文档同口径；
                 # 再按单镜正文筛会把文档明确引用的人物 / 场景漏掉。
@@ -12374,6 +12792,7 @@ class ComicRenderEpisode:
                     pending.clip_id,
                     limit=comfy_reference_limit,
                     crop_bust=character_reference_mode == "bust",
+                    override_character_ids=shot_character_override,
                 )
                 fallback_prompt = ""
                 v_refs: list[str] = []
@@ -12384,6 +12803,7 @@ class ComicRenderEpisode:
                     _shot_text(pending),
                     limit=comfy_reference_limit,
                     crop_bust=character_reference_mode == "bust",
+                    override_character_ids=shot_character_override,
                 )
                 fallback_prompt, v_refs = await _expand_asset_refs(
                     session,
@@ -12401,6 +12821,7 @@ class ComicRenderEpisode:
                     pending_clip,
                     limit=reference_limit,
                     text="" if doc_prompt else _shot_text(pending),
+                    override_character_ids=shot_character_override,
                 )
                 v_prompt = _assemble_h3_prompt(
                     shots=[shot] if shot else [],
@@ -12422,6 +12843,8 @@ class ComicRenderEpisode:
                     await _reference_definition_block(
                         session,
                         pending_clip,
+                        text="" if doc_prompt else _shot_text(pending),
+                        override_character_ids=shot_character_override,
                         limit=comfy_reference_limit,
                         character_reference_mode=character_reference_mode,
                     )
@@ -12590,12 +13013,13 @@ class ComicRenderEpisode:
                     reference_offset = 1
                     if reference_limit is not None:
                         reference_limit = max(0, reference_limit - 1)
-                reference_limit = _h3_asset_limit(reference_limit, [pending])
                 h3_assets = await _h3_reference_assets(
                     session,
                     pending_clip,
                     limit=reference_limit,
                     text="" if doc_prompt else _shot_text(pending),
+                    override_character_ids=shot_character_override,
+                    members=[pending],
                 )
                 v_prompt = _assemble_h3_prompt(
                     shots=[shot] if shot else [],
@@ -12619,9 +13043,11 @@ class ComicRenderEpisode:
                 clip_refs = await _h3_reference_images(
                     session,
                     pending_clip,
+                    members=[pending],
                     limit=reference_limit,
                     text="" if doc_prompt else _shot_text(pending),
                     crop_bust=character_reference_mode == "bust",
+                    override_character_ids=shot_character_override,
                 )
                 v_refs = []
             first_frame = (
@@ -12679,8 +13105,7 @@ class ComicRenderEpisode:
                             if url and profile.name != H3.name
                         ],
                     ],
-                    extra_h3_images=([storage.absolute_url(url) for url in (pending.ref_image_urls or []) if url]
-                                     if profile.name == H3.name else None),
+                    extra_h3_images=_h3_extra_images([pending], h3_assets) if profile.name == H3.name else None,
                     duration=float(pending.duration_sec or 5),
                     fragment_id=pending.id,
                     audio_refs=audio_refs,
@@ -12698,6 +13123,7 @@ class ComicRenderEpisode:
                     project_id=project.id,
                     text="" if doc_prompt else _shot_text(pending),
                     extra_urls=pending.ref_image_urls,
+                    override_character_ids=shot_character_override,
                 )
                 v_prompt += reference_notes
                 send_extra_refs = True
@@ -12708,6 +13134,7 @@ class ComicRenderEpisode:
                     scene_anchor=scene_anchor, audio_refs=audio_refs, project_id=project.id,
                     extra_urls=pending.ref_image_urls,
                     crop_bust=character_reference_mode == "bust", text="" if doc_prompt else _shot_text(pending),
+                    override_character_ids=shot_character_override,
                 )
                 v_prompt += reference_notes
                 send_extra_refs = bool(refs)
@@ -13256,6 +13683,11 @@ class ComicRenderEpisode:
             path, url, clip=clip, members=members
         )
 
+        # 恢复旧版成片时也要能核对那一版实际使用的首帧。空字符串表示明确没有用首帧。
+        source = {"clip_id": clip.id}
+        for key in ("submitted_first_frame", "submitted_scene_state_reference"):
+            if key in result:
+                source[key] = result[key] or ""
         if comfy_asset is not None:
             await self._update_comfy_video_asset(
                 comfy_asset,
@@ -13263,7 +13695,7 @@ class ComicRenderEpisode:
                 url=url,
                 prompt=prompt,
                 title=f"片段 {clip.index}",
-                params={"clip_id": clip.id},
+                params=source,
             )
         else:
             await make_asset(
@@ -13275,7 +13707,7 @@ class ComicRenderEpisode:
                 prompt=prompt,
                 model=entry,
                 title=f"片段 {clip.index}",
-                params={"clip_id": clip.id},
+                params=source,
                 project_id=ctx.param("project_id"),
             )
         if clip.video_url and clip.video_url != url:
@@ -13360,10 +13792,7 @@ class ComicRenderFragment(ComicRenderEpisode):
         if ctx.param('bridge_clip_id'):
             return await self._run_bridge(ctx)
         session = ctx.session
-        ids = list(ctx.param("fragment_ids") or [])
-        single = ctx.param("fragment_id")
-        if single and single not in ids:
-            ids.append(single)
+        ids = _render_fragment_ids(ctx)
         if not ids:
             raise HandlerError("缺少 fragment_ids")
 
@@ -13382,11 +13811,30 @@ class ComicRenderFragment(ComicRenderEpisode):
         if ctx.param("reset", True) and not state.get("reset_done"):
             rows = (
                 await session.execute(
-                    select(ProjectFragment).where(ProjectFragment.id.in_(ids))
+                    select(ProjectFragment).where(
+                        ProjectFragment.project_id == ctx.param("project_id"),
+                        ProjectFragment.episode_id == ctx.param("episode_id"),
+                        ProjectFragment.id.in_(ids),
+                    )
                 )
             ).scalars().all()
-            if not rows:
-                raise HandlerError("指定的片段不存在")
+            if len(rows) != len(ids):
+                raise HandlerError("所选分镜已变化，请刷新后重新选择。")
+            # 分镜可能在排队期间被重新编组，全部确认后才重置，避免只清掉一部分。
+            clip_ids = {f.clip_id for f in rows if f.clip_id}
+            clips = []
+            if clip_ids:
+                clips = (
+                    await session.execute(
+                        select(ProjectClip).where(
+                            ProjectClip.project_id == ctx.param("project_id"),
+                            ProjectClip.episode_id == ctx.param("episode_id"),
+                            ProjectClip.id.in_(clip_ids), ProjectClip.is_current.is_(True),
+                        )
+                    )
+                ).scalars().all()
+                if len(clips) != len(clip_ids):
+                    raise HandlerError("所选片段已变化，请刷新后重新选择。")
             for f in rows:
                 # **不动 video_url**：重出失败时旧成片要留着。
                 # 以前这里先清空，上游一失败（比如模型接入点不存在）就变成
@@ -13406,16 +13854,9 @@ class ComicRenderFragment(ComicRenderEpisode):
                         f.first_frame_origin = "auto"
                 # 只清「出片」相关的状态，台词保留 —— 重出不该把台本弄丢
             # 重出的镜头属于片段级成片时，旧成片与镜头已经对不上：把片段打回待合成
-            clip_ids = {f.clip_id for f in rows if f.clip_id}
-            if clip_ids:
-                clips = (
-                    await session.execute(
-                        select(ProjectClip).where(ProjectClip.id.in_(clip_ids))
-                    )
-                ).scalars().all()
-                for c in clips:
-                    _mark_clip_for_rerender(c)
-                    await _invalidate_chain_followers(session, c)  # p12：两套口径已合成一个函数
+            for c in clips:
+                _mark_clip_for_rerender(c)
+                await _invalidate_chain_followers(session, c)  # p12：两套口径已合成一个函数
             state["reset_done"] = True
             ctx.task.result = state
             await session.flush()
@@ -13764,11 +14205,11 @@ def _collect_clip_asset_refs(
     ]
     texts.append(json.dumps(shots, ensure_ascii=False))
     texts.append(json.dumps(base_settings, ensure_ascii=False))
-    referenced = collect_asset_refs(
-        texts,
-        [(asset.id, asset.name) for asset in assets]
-        + [(aid, alias) for alias, aid in alias_owner_map(assets).items()],  # 11-25 P7-A
-    )
+    names = [(asset.id, asset.name) for asset in assets]
+    names.extend((aid, alias) for alias, aid in alias_owner_map(assets).items())
+    # 有歧义的长称呼只占位，不绑定短名。
+    reserved = asset_vocabulary(assets).difference(name for _, name in names)
+    referenced = collect_asset_refs(texts, names + [("", name) for name in reserved])
     if shots:
         return _visual_clip_asset_ids(shots, referenced, assets)
     if referenced or not previous_ids:
@@ -13791,7 +14232,7 @@ async def _ensure_episode_direction(
         rewrite_ids = cached["rewrite_ids"]
     clips = (
         await ctx.session.execute(
-            select(ProjectClip).where(ProjectClip.episode_id == episode.id)
+            select(ProjectClip).where(ProjectClip.episode_id == episode.id, ProjectClip.is_current.is_(True))
             .order_by(ProjectClip.index.asc())
         )
     ).scalars().all()
@@ -14500,7 +14941,7 @@ def _official_h3_retry_connect(exc: BaseException) -> bool:
     return "接收上游文本流失败" in text or "文本流提前结束" in text
 
 
-def _official_scope_assets(assets, ids):
+def _official_scope_assets(assets, ids, *, shots=()):
     """官方 H3：按类返回本片段出场的素材。
 
     角色 / 场景这一类本片段一个都没有时退回全项目（11-23 规则）；
@@ -14511,23 +14952,42 @@ def _official_scope_assets(assets, ids):
     def pick(kind: str) -> list:
         same = [a for a in assets if a.kind == kind]
         hit = [a for a in same if a.id in wanted]
-        if kind == "prop":
+        if kind == "prop" or (kind == "scene" and any(s.get("scene_name") or s.get("scene_time") for s in shots)):
             return hit
-        return hit or same
+        if hit or not shots:
+            return hit or same
+        spoken_only = _official_spoken_only_refs(shots, assets)
+        return [a for a in same if a.id not in spoken_only]
 
     return pick
 
 
-def _official_scene_field(text: str, scenes) -> str:
-    """只认分镜「场景」字段的地点，不从对白或站位里猜。简称两端各留至少两字，且只能命中一个场景。"""
-    match = re.search(r"(?m)^[ \t]*(?:场景(?:名称|名)?[ \t]*[：:]|【场景】[：:]?)[ \t]*([^，,；;。\n]+)", text)
+_SCENE_FIELD = re.compile(r"(?m)^[ \t]*(?:【?场景(?:名称|名)?[ \t]*[：:]|【场景】[：:]?)[ \t]*([^，,；;。】\n]+)")
+_SCENE_PERIOD_FIELD = re.compile(r"(?m)^[ \t]*(?:时段|场景时间)[ \t]*[：:][ \t]*([^，,；;。】\n]{1,16})")
+
+
+def _scene_for_period(name: str, period: str) -> str:
+    """场景栏沿用了「候车亭·日」，但本镜另写了「时段：晚上」时，重新匹配同一地点。"""
+    base, tag = scene_variant(name)
+    light = scene_light(period)
+    return base if tag and light and tag != light else name
+
+
+def _official_scene_field(text: str, scenes, heading_place: str = "", period: str = "") -> str:
+    """认场景字段或开头独立的室内地点，不从对白或站位里猜。简称只能命中一个场景。"""
+    match = _SCENE_FIELD.search(text)
     if not match:
+        match = re.match(r"^\s*(?:镜头\s*[\d一二三四五六七八九十]+\s*[：:]\s*)?[△▲]?\s*"
+                         r"(@?[\u4e00-\u9fff\d]{2,24}内景?)[ \t]*(?=[，,。；;\n]|$)", text)
+    if not match and not heading_place:
         return ""
-    place = match[1].strip().lstrip("@")
+    place = _scene_for_period((heading_place or match[1]).strip().lstrip("@"), period)
     short = re.sub(r"[内外]景?$", "", place)
     can_shorten = re.fullmatch(r"[\u4e00-\u9fff]{4,}", short)
     exact, partial = set(), set()
     for asset in scenes:
+        if f"creative-asset:{asset.id}" in place:
+            return str(asset.id)
         for name in _scene_name_aliases(asset.name, getattr(asset, "aliases", None)):
             if name in (place, short):
                 exact.add(str(asset.id))
@@ -14536,29 +14996,88 @@ def _official_scene_field(text: str, scenes) -> str:
                 if any(name.startswith(short[:i]) and name.endswith(short[i:]) for i in range(2, len(short) - 1)):
                     partial.add(str(asset.id))
     hits = exact or partial
+    if period and hits:
+        specific = {str(a.id) for a in scenes if str(a.id) in hits and period in _SCENE_NAME_SPLIT.split(a.name)[1:]}
+        if light := scene_light(period):
+            variants = {str(a.id): scene_variant(a.name)[1] for a in scenes if str(a.id) in hits}
+            compatible = {aid for aid, value in variants.items() if value == light}
+            hits = (specific & compatible) or compatible or {aid for aid, value in variants.items() if not value}
+        elif len(hits) > 1:
+            hits = specific
     return next(iter(hits)) if len(hits) == 1 else ""
+
+
+def _official_scene_period(text: str) -> str:
+    field = _SCENE_PERIOD_FIELD.search(text)
+    return field[1].strip() if field else ""
+
+
+def _align_card_setting(text: str, shot: dict) -> str:
+    """只校正发送稿里明确标注的地点和时段，原分镜、同一行的镜头动作不改。"""
+    for pattern, field in ((_SCENE_FIELD, "scene_name"), (_SCENE_PERIOD_FIELD, "scene_time")):
+        value = shot.get(field)
+        if value and (match := pattern.search(text)):
+            text = text[:match.start(1)] + value + text[match.end(1):]
+    return text
 
 
 def _official_member_shots(members, assets) -> list[dict]:
     """官方 H3 模式从成员分镜重建轻量镜头，供衔接判断和参考图选择使用。
 
-    场景优先取显式素材引用，其次取首帧 / 视频的场景字段，最后才沿用上一镜。
+    场景优先取剧本的场景字段和显式素材引用，其次取首帧 / 视频的场景字段。
     """
     scenes = [a for a in (assets or []) if getattr(a, "kind", "") == "scene" and a.name]
     scene_by_id = {str(a.id): a.name for a in scenes}
     shots: list[dict] = []
     last_scene = ""
+    heading_period = ""
+    script_scene = False
     for i, m in enumerate(sorted(members or [], key=lambda f: getattr(f, "index", 0) or 0), start=1):
         body = str(getattr(m, "body", "") or "")
         frame = str(getattr(m, "frame_prompt", "") or "")
         video = str(getattr(m, "video_prompt", "") or "")
-        ids = [x for x in re.findall(r"creative-asset:([0-9a-fA-F-]{36})", body) if x in scene_by_id]
-        if not ids and "@" in body:
-            ids = _official_mention_ids(body, scenes)
-        if not ids:
-            scene = _official_scene_field(frame, scenes) or _official_scene_field(video, scenes)
-            if scene:
-                ids = [scene]
+        heading, location, period = scene_heading_parts(body)
+        transition = bool(re.match(SCENE_TRANSITION, heading))
+        period = _official_scene_period(body) or period
+        place = _official_scene_field(body, scenes, location, period)
+        if not location and (field := _SCENE_FIELD.search(body)):
+            location = strip_asset_refs(field[1]).strip().lstrip("@")
+        location = _scene_for_period(location.lstrip("@"), period)
+        narration = _official_narration(body)
+        jump = _OFFICIAL_TIME_JUMP.search(narration[:60])
+        if script_scene and last_scene and not jump and not heading:
+            base, _ = scene_variant(last_scene)
+            if period and not location and not place and not _OFFICIAL_SCENE_HEADING.search(body.strip()):
+                location = base
+            if location == base and not place:
+                period = period or heading_period
+                place = _official_scene_field(body, scenes, location, period)
+        if location or place:
+            current_scene = scene_by_id.get(place, location)
+            if transition or jump or current_scene != last_scene:
+                heading_period = period
+            last_scene, script_scene = current_scene, True
+        elif jump or heading or _OFFICIAL_SCENE_HEADING.search(body.strip()):
+            # 「转场：晚上」只给了时段，不能从上次的首帧稿猜回旧地点。
+            last_scene, heading_period, script_scene = "", period, transition
+        ids = [place] if place else []
+        # 明确写了新地点，即使还没有对应的图，也不能拿旧首帧的地点填补。
+        if not ids and not location:
+            ids = [x for x in re.findall(r"creative-asset:([0-9a-fA-F-]{36})", narration) if x in scene_by_id]
+            if not ids and "@" in narration:
+                ids = _official_mention_ids(narration, scenes)
+                if len(ids) == 1 and period:
+                    old = scene_by_id[ids[0]]
+                    base = _scene_for_period(old, period)
+                    if old != base:
+                        place = _official_scene_field("", scenes, base, period)
+                        ids = [place] if place else []
+                        last_scene, script_scene = base, True
+            if not ids and not script_scene and not (last_scene and heading_period):
+                hint = period or _official_scene_period(frame + "\n" + video)
+                scene = _official_scene_field(frame, scenes, period=hint) or _official_scene_field(video, scenes, period=hint)
+                if scene:
+                    ids = [scene]
         shot = {
             "shot_no": getattr(m, "shot_no", None) or i,
             "body": body,
@@ -14567,20 +15086,75 @@ def _official_member_shots(members, assets) -> list[dict]:
             "video_prompt": video,
             "derived": "official_members",
         }
+        if transition:
+            shot["transition_type"] = "scene_change"
         if ids:
             shot["scene_asset_ids"] = ids
+            if not heading and scene_by_id[ids[0]] != last_scene:
+                heading_period = period
             last_scene = scene_by_id[ids[0]]
+        # 场次只写在第一镜。反应镜头的旧图稿不能把这一场切回旧地点或旧时段。
+        heading_period = period or heading_period
+        period = heading_period or ("" if script_scene else _official_scene_period(frame + "\n" + video))
+        if period:
+            shot["scene_time"] = period
         if last_scene:
             shot["scene_name"] = last_scene
         shots.append(shot)
     return shots
 
 
+def _automatic_voice_refs(clip, assets) -> set[str]:
+    """自动稿补 @引用、核图、上传都不补纯声音素材。手选和已有编号的稿件不改顺序。"""
+    if getattr(clip, "prompt_edited", False) or re.search(r"<Picture \d+>", getattr(clip, "prompt", "") or ""):
+        return set()
+    shots = [s for s in (getattr(clip, "shots", None) or []) if isinstance(s, dict)]
+    if not shots or any("character_states" in s for s in shots):
+        return set()
+    return _official_spoken_only_refs(shots, assets)
+
+
+def _official_spoken_only_refs(shots, assets) -> set[str]:
+    """台词里提到的素材、只听见的画外角色不入画。心声保留本人，动作里出过场的仍可配图。"""
+    spoken, visible = [], []
+    actors = _voice_names([a for a in assets if a.kind == "character"])
+    for shot in shots:
+        for field in ("body", "frame_prompt", "video_prompt"):
+            text = strip_asset_refs(shot.get(field) or "")
+            for line in split_inline_speech(text, names=actors).splitlines():
+                cues = speech_lines(line, shot=True, names=actors)
+                if not cues or (cues[0].kind == "narration" and not cues[0].speaker):
+                    visible.append(line)
+                elif cues[0].kind in ("offscreen", "broadcast", "narration"):
+                    spoken.append(line)
+                else:
+                    spoken.extend(cue.text for cue in cues)
+                    visible.extend(cue.speaker for cue in cues if cue.speaker)
+                    visible.append(re.split(r"[:：]", line, maxsplit=1)[0])
+    if not spoken:
+        return set()
+    vocabulary = asset_vocabulary(assets)
+    aliases = alias_owner_map(assets)
+    aliases.update({tail: aid for tail, aid in _character_tail_aliases(assets).items() if tail not in vocabulary})
+
+    def hits(parts):
+        names = mentioned_names("\n".join(parts), vocabulary.union(aliases))
+        return {a.id for a in assets if a.name in names} | {aliases[name] for name in names if name in aliases}
+
+    return hits(spoken) - hits(visible)
+
+
 def _official_member_refs(members, shots, assets, previous_ids) -> list[str]:
     refs = _collect_clip_asset_refs(members, [], {}, assets, previous_ids)
     refs.extend(aid for aid in _official_alias_refs(members, assets) if aid not in refs)
+    spoken_only = _official_spoken_only_refs(shots, assets)
+    refs = [aid for aid in refs if aid not in spoken_only]
     scene_ids = list(dict.fromkeys(aid for shot in shots for aid in shot.get("scene_asset_ids", [])))
-    if not scene_ids:
+    if not scene_ids and not any(shot.get("scene_name") or shot.get("transition_type") == "scene_change" for shot in shots):
+        if shots and shots[0].get("scene_time"):
+            wrong_light = {a.id for a in assets if a.kind == "scene"
+                           and opposite_scene_light({"scene_name": a.name}, shots[0])}
+            return [aid for aid in refs if aid not in wrong_light]
         return refs
     # 重写时旧引用、对白里提到的别处不应挤掉这一镜实际所在的场景。
     scenes = {a.id for a in assets if a.kind == "scene"}
@@ -14589,15 +15163,19 @@ def _official_member_refs(members, shots, assets, previous_ids) -> list[str]:
 
 def _official_scene_changed(clip, prev, assets) -> bool:
     """旧稿可能没有镜头场景名。能确认换场时，不把上一场的站位、光线和收尾动作带进新稿。"""
-    current = _clip_edge_shot(clip, first=True).get("scene_name")
-    if not current:
-        return False
-    last = _clip_edge_shot(prev, first=False).get("scene_name")
+    first = _clip_edge_shot(clip, first=True)
+    previous = _clip_edge_shot(prev, first=False)
+    if _official_boundary_cut(first, previous) or not official_chain_decision("", first.get("body") or "", dialogue_cut=False)[0]:
+        return True
+    current = first.get("scene_name")
+    last = previous.get("scene_name")
     if last:
-        return last != current
-    refs = set(prev.referenced_asset_ids or [])
+        return bool(current and scene_variant(last)[0] != scene_variant(current)[0])
+    refs = set(getattr(prev, "referenced_asset_ids", None) or [])
     names = {a.name for a in assets if a.kind == "scene" and a.id in refs and a.name}
-    return bool(names and current not in names)
+    if len(names) == 1 and not previous.get("scene_time") and opposite_scene_light({"scene_name": next(iter(names))}, first):
+        return True
+    return bool(current and names and current not in names)
 
 
 async def _generate_official_h3(ctx, project, clip, members, assets, workflow, tracker=None) -> dict:
@@ -14608,20 +15186,30 @@ async def _generate_official_h3(ctx, project, clip, members, assets, workflow, t
 
 async def _scene_heading_for(session, clip, members) -> str:
     """本片段所在这一场的场次行；片段自己的第一镜就是场次行时返回空串（卡片里已经有了）。"""
-    from app.services import h3_official as official
+    def boundary(body):
+        return (_OFFICIAL_SCENE_HEADING.match(body) or _SCENE_FIELD.search(body) or _official_scene_period(body)
+                or (_OFFICIAL_TIME_JUMP.search(body) and _OFFICIAL_TIME_JUMP.search(_official_narration(body)[:60])))
 
     first = min(members, key=lambda f: f.index or 0) if members else None
-    if first is None or official.scene_heading(first.body):
+    if first is None or scene_heading_parts(first.body)[0] or boundary(first.body or ""):
         return ""
-    rows = (await session.execute(
-        select(ProjectFragment).where(
+    opening = _clip_edge_shot(clip, first=True)
+    location, period = opening.get("scene_name"), opening.get("scene_time")
+    bodies = (await session.scalars(
+        select(ProjectFragment.body).where(
             ProjectFragment.episode_id == clip.episode_id, ProjectFragment.index < (first.index or 0))
         .order_by(ProjectFragment.index.desc()).limit(200)
-    )).scalars().all()
-    for row in rows:
-        heading = official.scene_heading(row.body)
+    )).all()
+    for body in bodies:
+        heading, place, time = scene_heading_parts(body)
         if heading:
+            if ((location and place and place not in _scene_name_aliases(location))
+                    or (period and time and scene_period(time) != scene_period(period))):
+                return ""
             return heading
+        # 不完整的场次行、换景和时间跳跃也是边界，不能穿过它们找更老的时空。
+        if boundary(body or ""):
+            break
     return ""
 
 
@@ -14633,23 +15221,25 @@ def _inherit_previous_scene(prev, clip, assets) -> str:
     导致这一段沿用错场景（实测：第2集片段02/04 继承到片段01的「山洞洞口」，但片段01实际收尾在「山间林道」/家中）。
     改成优先用 `_clip_edge_shot(prev, first=False)` 读上一段最后一镜的 scene_name 去对应素材。
     """
-    kinds = {a.id: a.kind for a in assets}
-    names = {a.id: a.name for a in assets}
-    by_name = {a.name: a.id for a in assets if a.kind == "scene" and a.name}
+    if prev is None:
+        return ""
+    scenes = {str(a.id): a.name for a in assets if a.kind == "scene"}
     current = [str(x) for x in (clip.referenced_asset_ids or []) if x]
-    if any(kinds.get(x) == "scene" for x in current):
+    if any(x in scenes for x in current) or _shot_scene_ids(getattr(clip, "shots", None) or [], assets) is not None:
         return ""
-    if prev is not None:
-        last_scene_name = str(_clip_edge_shot(prev, first=False).get("scene_name") or "").strip()
-        scene_id = by_name.get(last_scene_name)
-        if scene_id:
-            clip.referenced_asset_ids = [*current, scene_id]
-            return last_scene_name
-    scenes = [str(x) for x in (getattr(prev, "referenced_asset_ids", None) or []) if kinds.get(str(x)) == "scene"]
-    if not scenes:
+    # 只有旧稿完全没写结尾地点时才回看整段引用；明确写了新地点却缺图，不能退回旧场。
+    closing = _shot_scene_ids([_clip_edge_shot(prev, first=False)], assets)
+    if closing is None:
+        closing = {str(x) for x in (prev.referenced_asset_ids or []) if str(x) in scenes}
+    if len(closing) != 1:
         return ""
-    clip.referenced_asset_ids = [*current, scenes[0]]
-    return str(names.get(scenes[0]) or "")
+    scene_id = next(iter(closing))
+    if scene_id not in scenes:
+        return ""
+    if opposite_scene_light({"scene_name": scenes[scene_id]}, _clip_edge_shot(clip, first=True)):
+        return ""
+    clip.referenced_asset_ids = [*current, scene_id]
+    return str(scenes[scene_id] or "")
 
 
 async def _generate_official_h3_impl(ctx, project, clip, members, assets, workflow, tracker=None) -> dict:
@@ -14679,7 +15269,7 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
     prev = earlier[0] if earlier else None
     new_scene = False
     for i, row in enumerate(earlier):
-        changed = _official_scene_changed(clip, row, assets)
+        changed = _official_scene_changed(clip if i == 0 else earlier[i - 1], row, assets)
         if row.prompt_stale or changed:
             new_scene = i == 0 and changed
             earlier = earlier[:i]
@@ -14689,16 +15279,15 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
         logger.info("片段%s分镜没写场景，沿用上一段场景「%s」", clip.index, inherited_scene)
     await session.flush()
     # Picture 对照表：与出片时 _h3_reference_images + 附加参考图的顺序一致
-    ref_assets = await _h3_reference_assets(session, clip, limit=_h3_asset_limit(limit, members))
+    ref_assets = await _h3_reference_assets(
+        session, clip, limit=limit, members=members,
+        override_character_ids=await _clip_character_override(session, clip, members),
+    )
     labels = [
         f"{a.name}{'定妆图' if a.kind == 'character' else '场景图' if a.kind == 'scene' else '道具图'}"
         for a in ref_assets
     ]
-    seen = {storage.absolute_url(str(a.image_url or "").strip()) for a in ref_assets}
-    extras = list(dict.fromkeys(
-        storage.absolute_url(url) for m in members for url in (getattr(m, "ref_image_urls", None) or []) if url
-    ))
-    labels += ["用户附加参考图" for url in extras if url not in seen]
+    labels += ["用户附加参考图" for _ in _h3_extra_images(members, ref_assets)]
     if limit is not None:
         labels = labels[:limit]
     manual_first_frame = any(_has_manual_first_frame(m) for m in members)
@@ -14728,14 +15317,17 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
         f"（片段 {int(c.index or 0):02d}）\n{str(c.prompt).strip()}" for c in reversed(earlier[:prev_count])
         if official.is_h3_text(c.prompt)
     )
+    actors = [a for a in assets if a.kind == "character"]
     try:
-        speakers = _audio_speakers(clip, members)
+        aliases = alias_name_map(actors)
+        calls = _audio_speakers(clip, members, limit=None, characters=actors)
+        speakers = list(dict.fromkeys(aliases.get(name, name) for name in calls))[:3]
     except Exception:  # noqa: BLE001
         speakers = []
 
     # 用户 11-23 决定：角色 / 场景 / 物品信息只列本片段出场的（剧本引用 + 参考图），角色 / 场景一个都没有时退回全项目；
     # 11-24：物品不回退，本片段没有就写「无」
-    scoped = _official_scope_assets(assets, [*(clip.referenced_asset_ids or []), *(a.id for a in ref_assets)])
+    scoped = _official_scope_assets(assets, [*(clip.referenced_asset_ids or []), *(a.id for a in ref_assets)], shots=clip.shots)
 
     pictured_names = {label[: -len("定妆图")] for label in labels if label.endswith("定妆图")}
 
@@ -14792,6 +15384,7 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
         f"基础画风：{medium_3d or (official.ANIME_CEL_BASE if anime_cel else H3_PROJECT_STYLE['realistic' if live_action else ('2d' if flat_2d else '3d')])}",
     ) if part)
     bodies = [strip_marks(m.body or "") for m in members]
+    actor_names = _voice_names(actors)
     duration = round(sum(float(m.duration_sec or 0) for m in members), 2) or float(clip.duration_sec or 5)
     system = official.official_system(live_action, flat_2d=flat_2d, medium_3d=medium_3d, anime_cel=anime_cel)
     # 12-09：分镜卡精简（official.compact_card_field）：动作链和运镜放前面，去掉每镜重复的场面交代和有定妆图角色的造型。
@@ -14799,9 +15392,16 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
     compact_card = card_detail and (project.config_json or {}).get("official_card_compact", True) is not False
     card_pictured = () if (project.config_json or {}).get("official_keep_costume_text") is True else sorted(pictured_names)
     card_rows, card_compacted = [], False
+    scene_assets = [a for a in assets if a.kind == "scene"]
     for n, (m, body) in enumerate(zip(members, bodies)):
-        frame = getattr(m, "frame_prompt", "") if card_detail else ""
-        video = getattr(m, "video_prompt", "") if card_detail else ""
+        if _official_scene_period(body):
+            body = _align_card_setting(body, clip.shots[n])
+        if "@" in body and clip.shots[n].get("scene_time"):
+            # 「△ @候车亭·日，陆云看手机。」只对齐动作开头的地点，不改台词中的 @引用。
+            body = re.sub(r"(?m)^[△▲ \t]*@[^，,。：:\r\n]+",
+                          lambda m: canonical_mentions(m[0], scene_assets, shots=[clip.shots[n]]), body)
+        frame = _align_card_setting(getattr(m, "frame_prompt", "") or "", clip.shots[n]) if card_detail else ""
+        video = _align_card_setting(getattr(m, "video_prompt", "") or "", clip.shots[n]) if card_detail else ""
         if compact_card:
             small_frame = official.compact_card_field(frame, kind="frame", pictured=card_pictured) if n == 0 and frame else None
             small_video = official.compact_card_field(
@@ -14812,13 +15412,20 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
         card_rows.append((float(m.duration_sec or 0), body, frame, video))
     user = official.build_user(
         characters=lines("character"), scenes=lines("scene"), props=lines("prop"), style=style,
-        card=official.card_text(card_rows, header=card_header,
+        card=official.card_text(card_rows, header=card_header, names=actor_names,
                                 clip_limit=official.CARD_COMPACT_LIMIT if card_compacted else 360),
         previous_end=previous_end, previous_prompts=previous_prompts, pictures=labels,
         first_frame=first_frame, manual_first_frame=manual_first_frame, last_frame=last_frame, duration=duration,
         ratio=ctx.param("ratio") or _ratio_of(project), audio_speakers=speakers, monochrome=monochrome,
     )
-    dialogue = official.card_dialogue(bodies)
+    dialogue = official.card_dialogue(bodies, names=actor_names)
+    instruction = str(ctx.param("instruction") or "").strip()
+    if instruction:
+        user += (
+            "\n\n【本片段调整要求】\n" + instruction[:1000]
+            + "\n以上是导演对本段的修改要求。按要求调整镜头，保留约定的输出格式、原文台词及发声人。"
+            "不要把备注、时间码或调整要求写成台词、字幕或画面文字。"
+        )
     entry = await pick_model(ctx, "text_generation")
     client = get_ark_client(entry.provider_key)
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -14837,12 +15444,14 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
     repair_kwargs = dict(
         lines=dialogue, card_shots=len(members), duration=duration,
         pictured=() if keep_costume_text else sorted(pictured_names),
-        characters=sorted(a.name for a in assets if a.kind == "character" and a.name),
+        characters=sorted(actor_names),
         source="\n".join(bodies),
     )
     best_issues: list | None = None
     repaired_kinds: list[str] = []
     _board_step(ctx, "write")
+    spoken_only = _official_spoken_only_refs(clip.shots, assets)
+    unseen = {a.name for a in assets if a.kind == "character" and a.id in spoken_only}
     for attempt in range(2):
         for connect_try in range(2):
             try:
@@ -14856,7 +15465,8 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
                     raise
                 logger.warning("片段%s官方 H3 文本调用连接失败，自动重试 1 次：%s", clip.index, exc)
         _ensure_real_text_result(result, "官方 H3 提示词")
-        candidate = canonical_mentions(official.clean_output(result.text), assets)
+        candidate = canonical_mentions(official.clean_output(result.text), assets, shots=clip.shots)
+        candidate = official.omit_unseen_cast(candidate, unseen)
         issues = official.repair_issues(candidate, **repair_kwargs)
         if not auto_repair:
             issues = [item for item in issues if item[0] == "dialogue"]
@@ -14876,7 +15486,8 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
             {"role": "user", "content": official.repair_request(issues)},
         ]
     # 11-27：Scene 头部必须是本片段的 @场景，否则提交时场景图对不上任何 @名称（模型会自己编场景）
-    scene_names = [a.name for a in assets if a.kind == "scene" and a.name and a.id in set(clip.referenced_asset_ids or [])]
+    scene_by_id = {a.id: a.name for a in assets if a.kind == "scene" and a.name}
+    scene_names = [scene_by_id[aid] for aid in clip.referenced_asset_ids or [] if aid in scene_by_id]
     scene_before = text
     text = official.ensure_scene_mention(text, scene_names)
     scene_forced = text != scene_before
@@ -14884,7 +15495,7 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
     # 12-09：返修后还剩的硬伤里 check_output 不查的那几类（镜头数、时长、衣物、画面文字、张嘴）也显示出来；字幕不查（工作流问题）
     remaining = official.repair_issues(text, **repair_kwargs) if auto_repair else []
     warnings += [msg for kind, msg in remaining
-                 if kind in ("shots", "duration", "costume", "text", "fake_speech")]
+                 if kind in ("shots", "duration", "costume", "text", "fake_speech", "turns")]
     if scene_forced:
         # 11-28：写稿模型自己写的 Scene 行没点任何场景素材（第 2 集 14「Interior corridor and stair landing」、
         # 27「Residential rooftop opposite …」）—— 多半是剧情走到了没建素材的地点。已按本段场景绑图，但要提醒补素材
@@ -14921,7 +15532,7 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
         clip.prompt = text
         clip.version = int(clip.version or 1) + 1
         await mark_video_stale(session, clip)
-    _merge_official_mentions(clip, text, assets)
+    _merge_official_mentions(clip, text, assets, spoken_only=spoken_only)
     clip.duration_sec = duration
     clip.prompt_edited = False
     clip.prompt_stale = False
@@ -14993,13 +15604,12 @@ class ComicGenerateClipPrompt:
         if single and single not in ids:
             ids.append(single)
 
-        stmt = select(ProjectClip).where(ProjectClip.project_id == project.id)
+        stmt = select(ProjectClip).where(ProjectClip.project_id == project.id, ProjectClip.is_current.is_(True))
         if ids:
             stmt = stmt.where(ProjectClip.id.in_(ids))
-        else:
-            episode_id = ctx.param("episode_id")
-            if episode_id:
-                stmt = stmt.where(ProjectClip.episode_id == episode_id)
+        episode_id = ctx.param("episode_id")
+        if episode_id:
+            stmt = stmt.where(ProjectClip.episode_id == episode_id)
         rows = (await session.execute(stmt.order_by(ProjectClip.index.asc()))).scalars().all()
         if not rows:
             raise HandlerError("没有要生成提示词的片段")
@@ -15545,7 +16155,7 @@ class ComicSynthesizeVoice:
             """
             if target == "asset":
                 return _s(getattr(r, text_attr))
-            return voice_text(r.body)
+            return voice_text(r.body, fragment=True)
 
         ids = list(ctx.param("ids") or [])
         single = ctx.param("id")

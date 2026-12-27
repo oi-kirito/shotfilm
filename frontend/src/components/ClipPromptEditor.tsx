@@ -1,6 +1,6 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { mediaUrl, thumbUrl } from '../lib/api'
-import { clipMentionNames } from '../lib/clipMentions'
+import { clipMentionNames, inSpokenLine } from '../lib/clipMentions'
 import type { ProjectAsset } from '../lib/types'
 import { IconImage } from './Icons'
 import Lightbox from './Lightbox'
@@ -37,12 +37,27 @@ function orderedAssets(assets: ProjectAsset[]): ProjectAsset[] {
   return [...assets].filter((asset) => asset.name).sort((a, b) => assetToken(b).length - assetToken(a).length)
 }
 
+// 软键盘等原生输入可能产生 A<div>B</div>，空行是 <div><br></div>。
+// DOM 转提示词和光标偏移必须按相同规则计算换行，否则 @ 素材会插错位置。
+function paragraph(node: Node | null) {
+  return node instanceof HTMLElement && (node.tagName === 'DIV' || node.tagName === 'P')
+}
+
+function paragraphBreakBefore(node: Node) {
+  return node.previousSibling && paragraph(node) ? 1 : 0
+}
+
+function breakLength(node: HTMLElement) {
+  return !node.previousSibling && (!node.nextSibling || paragraph(node.nextSibling)) ? 0 : 1
+}
+
 function serializeNode(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) return node.textContent || ''
   if (!(node instanceof HTMLElement)) return ''
   if (node.dataset.mentionToken) return node.dataset.mentionToken
-  if (node.tagName === 'BR') return '\n'
-  return Array.from(node.childNodes).map(serializeNode).join('')
+  if (node.tagName === 'BR') return breakLength(node) ? '\n' : ''
+  const prefix = paragraphBreakBefore(node) ? '\n' : ''
+  return prefix + Array.from(node.childNodes).map(serializeNode).join('')
 }
 
 function serializeEditableValue(root: HTMLElement): string {
@@ -57,9 +72,9 @@ function plainTextLength(node: Node): number {
   if (node.nodeType === Node.TEXT_NODE) return node.textContent?.length || 0
   if (node instanceof HTMLElement) {
     if (node.dataset.mentionToken) return node.dataset.mentionToken.length
-    if (node.tagName === 'BR') return 1
+    if (node.tagName === 'BR') return breakLength(node)
   }
-  return Array.from(node.childNodes).reduce((total, child) => total + plainTextLength(child), 0)
+  return Array.from(node.childNodes).reduce((total, child) => total + plainTextLength(child), paragraphBreakBefore(node))
 }
 
 function offsetForPoint(root: Node, target: Node, targetOffset: number): number {
@@ -72,7 +87,7 @@ function offsetForPoint(root: Node, target: Node, targetOffset: number): number 
   let offset = 0
   for (const child of Array.from(root.childNodes)) {
     if (child === target || child.contains(target)) {
-      return offset + offsetForPoint(child, target, targetOffset)
+      return offset + paragraphBreakBefore(child) + offsetForPoint(child, target, targetOffset)
     }
     offset += plainTextLength(child)
   }
@@ -106,7 +121,7 @@ function pointForOffset(root: Node, offset: number): { node: Node; offset: numbe
     if (child instanceof HTMLElement && child.dataset.mentionToken) {
       return { node: root, offset: remaining <= length / 2 ? index : index + 1 }
     }
-    return pointForOffset(child, remaining)
+    return pointForOffset(child, remaining - paragraphBreakBefore(child))
   }
   return { node: root, offset: children.length }
 }
@@ -195,7 +210,7 @@ function renderEditableContent(editor: HTMLElement, value: string, assets: Proje
     if (nextIndex > cursor) {
       fragment.appendChild(document.createTextNode(value.slice(cursor, nextIndex)))
     }
-    const asset = references.get(nextToken)
+    const asset = inSpokenLine(value, nextIndex) ? null : references.get(nextToken)
     fragment.append(asset ? createReferenceNode(asset, nextToken) : nextToken)
     cursor = nextIndex + nextToken.length
   }
@@ -229,6 +244,7 @@ export default function ClipPromptEditor({
 }) {
   const editorRef = useRef<HTMLDivElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const menuId = useId()
   const compositionBase = useRef<string | null>(null)
   const assetsSignatureRef = useRef('')
   const [mention, setMention] = useState<MentionState | null>(null)
@@ -248,10 +264,10 @@ export default function ClipPromptEditor({
   const options = useMemo(() => {
     if (!mention) return []
     const query = mention.query.trim().toLowerCase()
-    return assets
-      .filter((asset) => asset.status === 'ready' && asset.name)
-      .filter((asset) => !query || asset.name.toLowerCase().includes(query))
-      .slice(0, 8)
+    return assets.filter((asset) => asset.status === 'ready' && asset.name && (
+      !query || asset.name.toLowerCase().includes(query) ||
+      asset.aliases?.some((alias) => alias.toLowerCase().includes(query))
+    ))
   }, [mention, assets])
   const highlighted = Math.max(0, options.findIndex((asset) => asset.id === highlightedId))
 
@@ -277,6 +293,15 @@ export default function ClipPromptEditor({
   useLayoutEffect(() => {
     setHighlightedId(null)
   }, [mention?.query])
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current
+    const item = menu?.querySelector<HTMLElement>('.sf-atitem.on')
+    if (!menu || !item) return
+    const bottom = item.offsetTop + item.offsetHeight
+    if (item.offsetTop < menu.scrollTop) menu.scrollTop = item.offsetTop
+    else if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight
+  }, [highlighted, mention?.query, options.length])
 
   useLayoutEffect(() => {
     if (!mention) return
@@ -306,12 +331,11 @@ export default function ClipPromptEditor({
     const before = serializeEditableValue(editor).slice(0, offset)
     const match = /@([^@\s[\]()（）]*)$/.exec(before)
     // 现有图片里的 @ 是原稿的一部分，光标经过它时不弹素材菜单。
-    if (!match || pointForOffset(editor, match.index + 1).node === editor) {
+    if (!match || inSpokenLine(before, match.index) || pointForOffset(editor, match.index + 1).node === editor) {
       setMention(null)
       return
     }
     setMention({ start: before.lastIndexOf('@'), query: match[1] || '' })
-    requestAnimationFrame(updateMenuPosition)
   }
 
   function emitChange() {
@@ -334,7 +358,6 @@ export default function ClipPromptEditor({
       setEditorSelection(editor, serializeEditableValue(editor).length)
     }
     setMention({ start: selectionOffsets(editor).start, query: '' })
-    requestAnimationFrame(updateMenuPosition)
   }
 
   function insertAsset(asset: ProjectAsset) {
@@ -390,12 +413,6 @@ export default function ClipPromptEditor({
     editor.focus()
   }
 
-  /* 菜单最多列 8 个：多出来的告诉用户还有几个（不是 hook，每次渲染现算） */
-  const matchedTotal = mention
-    ? assets.filter((asset) => asset.status === 'ready' && asset.name &&
-      (!mention.query.trim() || asset.name.toLowerCase().includes(mention.query.trim().toLowerCase()))).length
-    : 0
-
   return (
     <div className="sf-prompt-edit">
       <div className="sf-prompt-edit-tools">
@@ -419,6 +436,9 @@ export default function ClipPromptEditor({
         role="textbox"
         aria-label="视频提示词"
         aria-multiline="true"
+        aria-autocomplete="list"
+        aria-controls={mention ? menuId : undefined}
+        aria-activedescendant={options.length ? `${menuId}-${highlighted}` : undefined}
         data-placeholder="视频提示词：场景 / 角色状态 / 画面 / 台词 / 声音"
         onInput={() => {
           if (compositionBase.current !== null) return
@@ -530,19 +550,25 @@ export default function ClipPromptEditor({
         }}
       />
       {mention ? (
-        <div ref={menuRef} className="sf-atlist" style={position}>
+        <div ref={menuRef} id={menuId} role="listbox" aria-label="可引用的素材" className="sf-atlist" style={position}>
           {options.length > 0 ? (
             options.map((asset, index) => (
               <button
                 key={asset.id}
                 type="button"
+                id={`${menuId}-${index}`}
+                role="option"
+                aria-selected={index === highlighted}
+                tabIndex={-1}
                 className={`sf-atitem${index === highlighted ? ' on' : ''}`}
                 onMouseDown={(event) => event.preventDefault()}
-                onMouseEnter={() => setHighlightedId(asset.id)}
+                onPointerMove={(event) => {
+                  if (event.pointerType !== 'touch' && index !== highlighted) setHighlightedId(asset.id)
+                }}
                 onClick={() => insertAsset(asset)}
               >
                 {asset.image_url ? (
-                  <img src={thumbUrl(asset.image_url, 64)} alt="" decoding="async" />
+                  <img src={thumbUrl(asset.image_url, 64)} alt="" loading="lazy" decoding="async" />
                 ) : (
                   <span className="sf-atph" />
                 )}
@@ -556,9 +582,6 @@ export default function ClipPromptEditor({
                 : assetsById.size ? '还没有出好图的素材：素材出好图后才能 @ 引用' : '项目里还没有素材'}
             </div>
           )}
-          {matchedTotal > options.length ? (
-            <div className="sf-small sf-muted" style={{ padding: '4px 9px 6px' }}>还有 {matchedTotal - options.length} 个，接着输入名字筛选</div>
-          ) : null}
         </div>
       ) : null}
       <Lightbox

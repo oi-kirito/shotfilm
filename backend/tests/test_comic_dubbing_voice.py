@@ -128,12 +128,30 @@ def test_audio_reference_block_names_each_speaker_and_requires_native_generation
     assert "<Audio 1> = 沈砚" in block
     assert "<Audio 2> = 胡德" in block
     assert "声音与口型来自同一次生成" in block
+    assert "心声" in block and "闭口" in block and "不出字幕" in block
 
 
 def test_voice_sample_path_resolves_pack_and_builtin_samples():
     assert _voice_sample_path("male_young").name == "male_young.mp3"
     assert _voice_sample_path("pack_0011").name == "pack_0011.mp3"
     assert _voice_sample_path("missing") is None
+
+
+def test_voice_sample_works_when_frontend_and_uploads_are_separate(monkeypatch, tmp_path):
+    dist = tmp_path / "release" / "web"
+    sample = dist / "voice_samples" / "pack" / "pack_test.mp3"
+    sample.parent.mkdir(parents=True)
+    sample.write_bytes(b"ID3")
+    (dist / "outside.mp3").write_bytes(b"other")
+    monkeypatch.setattr(comic.storage, "get_settings", lambda: SimpleNamespace(
+        static_dir=tmp_path / "uploads", frontend_dist=dist,
+        voice_sample_public_base_url="https://media.example.com/",
+    ))
+    assert _voice_sample_path("pack_test") == sample
+    assert comic.storage.public_voice_sample_url(sample) == "https://media.example.com/voice_samples/pack/pack_test.mp3"
+    assert _voice_sample_path("../outside") is None
+    with pytest.raises(ValueError):
+        comic.storage.public_voice_sample_url(dist / "outside.mp3")
 
 
 def test_native_voice_keeps_the_selected_pack_sample(monkeypatch):

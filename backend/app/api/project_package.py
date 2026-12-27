@@ -1934,7 +1934,7 @@ def _identity_key(kind: str, raw: str) -> str:
     return "pkg-" + hashlib.sha1(f"{kind}:{raw}".encode("utf-8")).hexdigest()[:24]
 
 
-def _package_identity(upload: Path) -> dict[str, str] | None:
+def _package_identity(upload: Path) -> dict[str, Any] | None:
     """只读小索引，认出「这是哪个项目导出的包」，用来判断是否重复导入。认不出返回 None。"""
     try:
         if not zipfile.is_zipfile(upload):
@@ -1943,17 +1943,24 @@ def _package_identity(upload: Path) -> dict[str, str] | None:
             manifest = _read_json(archive, PACKAGE_MANIFEST)
             if manifest and manifest.get("packageKind") == SHUO_PACKAGE_KIND:
                 raw = str((manifest.get("project") or {}).get("projectId") or "").strip()
-                return {"kind": "shuo", "raw": raw, "key": _identity_key("shuo", raw)} if raw else None
+                if not raw:
+                    return None
+                # 12-24：跨设备同步冲突提示用——只读 manifest 已有的字段，不碰导入主流程
+                return {"kind": "shuo", "raw": raw, "key": _identity_key("shuo", raw),
+                        "exported_at": manifest.get("exportedAt"), "counts": None}
             case = _shotfilm_case(archive)
             if case is None:
                 return None
             raw = str((case.get("source") or {}).get("project_id") or (case.get("project") or {}).get("id") or "").strip()
-            return {"kind": "shotfilm", "raw": raw, "key": _identity_key("shotfilm", raw)} if raw else None
+            if not raw:
+                return None
+            return {"kind": "shotfilm", "raw": raw, "key": _identity_key("shotfilm", raw),
+                    "exported_at": (manifest or {}).get("exported_at"), "counts": (manifest or {}).get("counts")}
     except (CasePackageError, zipfile.BadZipFile, OSError, KeyError, ValueError):
         return None
 
 
-async def _find_duplicate(user_id: str, ident: dict[str, str]) -> dict | None:
+async def _find_duplicate(user_id: str, ident: dict[str, Any]) -> dict | None:
     async with session_scope() as session:
         rows = (
             await session.execute(
@@ -1980,6 +1987,10 @@ async def _find_duplicate(user_id: str, ident: dict[str, str]) -> dict | None:
         "status": best.status,
         "updated_at": stamp.isoformat() if stamp else None,
         "count": len(hits),
+        # 导入包里自带的概况（只读透传，不代表本机现有项目的真实统计，那个需要另外查数据库——
+        # 本轮先只给「包是什么时候导出的 + 包里自己记的条目数」，让用户自己对照着决定，不做自动判断）
+        "incoming_exported_at": ident.get("exported_at"),
+        "incoming_counts": ident.get("counts"),
     }
 
 

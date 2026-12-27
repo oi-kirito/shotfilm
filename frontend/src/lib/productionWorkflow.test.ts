@@ -14,6 +14,14 @@ const action: Extract<CanvasAgentAction, { type: 'create_workflow' }> = {
 const workflows = [{ id: 'qwen', output_type: 'image' }, { id: 'h3', output_type: 'video' }]
 
 describe('production workflow dependencies', () => {
+  it.each([true, false, undefined])('carries the audio setting %s onto video shots only', (generate_audio) => {
+    const nodes = buildProductionNodes({ ...action, params: { ...action.params, generate_audio } },
+      'test', { x: 0, y: 0 }, workflows)
+    for (const node of nodes) {
+      expect(node.data.params?.generate_audio).toBe(node.type === 'video_generation' ? generate_audio : undefined)
+    }
+  })
+
   it('passes a tail frame only for an explicit continuation', () => {
     const [first, second] = action.shots!
     const nodes = buildProductionNodes({ ...action, shots: [first, { ...second, continuity_reference: true }] },

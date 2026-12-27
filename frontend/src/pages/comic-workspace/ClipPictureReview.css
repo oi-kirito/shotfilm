@@ -1,0 +1,72 @@
+.sf-modal:has(.sh-pic-review) { max-height: calc(100dvh - 24px); }
+.sh-pic-review { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; color: #eeeef3; font-size: 13px; }
+.sh-pic-review :is(button, strong, small, p) { overflow-wrap: anywhere; }
+.sh-pic-review button {
+  color: inherit; background: #24242e; border: 1px solid #353540; border-radius: 8px;
+  cursor: pointer; font: inherit; padding: 7px 10px;
+}
+.sh-pic-review button:is(:hover, :focus-visible) { background-color: #302a43; border-color: #8a72d1; }
+.sh-pic-review :is(p, small), .sh-pic-meta span {
+  margin: 0; display: block; color: #b0afc2; font-size: 12px; line-height: 1.5;
+}
+.sh-pic-review p[role=status] { color: #f0ca8b; }
+.sh-pic-review [role=alert] { color: #ffb9a7; }
+.sh-pic-review [role=alert] button { margin-left: 10px; }
+.sh-pic-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; justify-content: space-between; }
+.sh-pic-meta strong { color: #d5cbff; }
+.sh-pic-review .sh-proof-image:is(:hover, :focus-visible) { background-color: #08080c; }
+.sh-pic-body {
+  display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr) minmax(248px, 38%);
+  height: clamp(230px, 52dvh, 430px);
+}
+.sh-pic-body .sh-pic-preview { display: flex; flex-direction: column; gap: 10px; min-height: 0; min-width: 0; }
+.sh-pic-empty {
+  color: #bab9c6; font-size: 13px; border-radius: 9px; border: 1px dashed #40404b; padding: 14px;
+  display: grid; justify-items: center; align-content: center; gap: 8px; min-height: 100px; text-align: center;
+}
+.sh-pic-preview .sh-pic-empty { flex: 1 1 0; min-height: 0; }
+.sh-pic-preview > div:last-child { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sh-pic-preview > div:last-child > div { min-width: 0; overflow: auto; max-height: 65px; }
+.sh-pic-preview > div:last-child button { flex: none; color: #d7ccff; }
+.sh-pic-rail { min-height: 0; display: flex; flex-direction: column; gap: 5px; }
+.sh-pic-rail .sh-pic-trace {
+  display: flex; align-items: center; gap: 6px; flex: none; padding: 6px 8px;
+  color: #d7ccff; font-size: 12px; background: #22202f; border-color: #413959;
+}
+.sh-pic-trace b { margin-left: auto; font-weight: 500; }
+.sh-pic-trace b, .sh-pic-list [data-change] .sh-pic-ordinal { color: #efbf84; }
+.sh-pic-list { overflow: auto; scrollbar-width: thin; overscroll-behavior: contain; padding-right: 4px; }
+.sh-pic-list h4 { font-size: 12px; margin: 15px 0 6px; color: #b6b5c5; font-weight: 500; }
+.sh-pic-list h4:first-child { margin-top: 0; }
+.sh-pic-list button {
+  display: grid; width: 100%; grid-template-columns: 30px 44px minmax(0, 1fr); gap: 7px; align-items: center;
+  margin: 3px 0; padding: 6px; text-align: left; background: #1c1c24; border-color: transparent;
+}
+.sh-pic-list button[aria-pressed=true] { border-color: #937cee; background: #30284a; }
+.sh-pic-list button :is(img, svg) { justify-self: center; }
+.sh-pic-list img { width: 44px; height: 39px; object-fit: contain; border-radius: 4px; background: #0b0b10; }
+.sh-pic-list button strong { font-weight: 500; }
+.sh-pic-list h4:not(:first-child) ~ button small { color: #debb89; }
+.sh-pic-ordinal { text-align: center; color: #b7a7fb; font-variant-numeric: tabular-nums; font-size: 11px; }
+@media (max-width: 620px) and (min-height: 461px), (max-width: 519px) {
+  .sh-pic-body { height: auto; grid-template-columns: minmax(0, 1fr); grid-template-rows: 28dvh clamp(130px, 32dvh, 300px); gap: 9px; }
+  .sh-pic-review { gap: 8px; }
+  .sh-pic-meta { gap: 3px; }
+}
+@media (max-width: 620px), (max-height: 460px) {
+  .sf-modal:has(.sh-pic-review) .sf-modal-head { padding: 9px 12px; }
+  .sf-modal-body:has(.sh-pic-review) { padding: 10px 12px; }
+  .sh-pic-list button { grid-template-columns: 25px 36px minmax(0, 1fr); gap: 5px; padding: 5px; }
+  .sh-pic-list img { width: 36px; height: 36px; }
+  .sh-pic-preview > div:last-child > div { max-height: 48px; }
+  .sh-pic-preview > div:last-child button { padding-inline: 7px; }
+}
+@media (max-height: 460px) and (min-width: 520px) {
+  .sh-pic-body { height: clamp(140px, calc(100dvh - 162px), 280px); grid-template-columns: minmax(0, 1fr) 43%; gap: 8px; }
+  .sh-pic-review { gap: 6px; }
+  .sh-pic-body .sh-pic-preview { gap: 5px; }
+  .sh-pic-meta strong { max-width: 64%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+}
+@media (max-height: 460px) and (max-width: 519px) {
+  .sh-pic-body { grid-template-rows: 134px 148px; }
+}

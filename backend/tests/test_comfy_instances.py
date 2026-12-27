@@ -163,3 +163,31 @@ async def test_cloud_workflow_skips_local_when_models_do_not_match(monkeypatch) 
         assert chosen.id == "comfy-cloud"
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sheet_is_isolated_from_cloud(monkeypatch):
+    from app.services.krea_sheet import INSTANCE_TAG
+
+    engine, sessions = await _session_factory()
+    local = "http://127.0.0.1:8188"
+    probes = []
+
+    async def online(url):
+        probes.append(url)
+        return True, 0, {}
+
+    monkeypatch.setattr(comfyui, "probe_instance", online)
+    try:
+        async with sessions.begin() as session:
+            for url, tags in [(local, [INSTANCE_TAG]), ("https://cloud.test", [])]:
+                session.add(ComfyInstance(user_id="u", name=url, scope="remote", base_url=url, tags=tags))
+            await session.flush()
+            chosen = await choose_instance(session, user_id="u", pool="remote", required_tags=[INSTANCE_TAG])
+            assert chosen.base_url == local and probes == [local]
+            assert (await choose_instance(session, user_id="u")).base_url == "https://cloud.test"
+            chosen.base_url = "https://127.example.test"
+            with pytest.raises(ValueError):
+                await choose_instance(session, user_id="u", pool="remote", required_tags=[INSTANCE_TAG])
+    finally:
+        await engine.dispose()

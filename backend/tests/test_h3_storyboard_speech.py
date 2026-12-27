@@ -85,3 +85,15 @@ def test_h3_plans_dialogue_in_order_without_splitting_sentences_between_groups()
 def test_h3_plans_a_separate_close_up_before_switching_speakers():
     budget = comic._h3_dialogue_budget("小平头（算计）：一人两万四千五。\n麻子脸：行，成交。", 15)
     assert "换人就切镜" in budget and "3 秒约 9 字" in budget and "5 秒约 18 字" in budget
+
+
+def test_h3_budgets_numbers_and_english_in_spoken_lines_only():
+    text = ("台词（林逸）：Please call me back at 13900009765.\n小夏：收到。"
+            "\n小夏（OS）：Another long secret stays inside my head.\n火车广播：Train 1234.")
+    budget = comic._h3_dialogue_budget(text, 6)
+    assert "建议 2 组" in budget
+    assert "林逸，共 11 字、5 词，约需 5.5 秒" in budget
+    assert "仅计中文" not in budget
+    assert "小夏" not in budget and "广播" not in budget
+    assert "建议 1 组" in comic._h3_dialogue_budget("林逸：I'm home. Are you here?", 4)
+    assert "共 2 词，约需 2 秒" in comic._h3_dialogue_budget("林逸：I'm home.", 5)

@@ -214,7 +214,8 @@ def project_asset_out(a: ProjectAsset) -> dict[str, Any]:
         "looks": normalize_looks(getattr(a, "looks", None), a.image_url),
         # 11-28：形象规划（几套、各从第几集开始、出没出图）
         "look_plans": getattr(a, "look_plans", None) or [],
-        "prompt": a.prompt,
+        "prompt": getattr(a, "image_prompt_override", None) or a.prompt,
+        "prompt_customized": bool(getattr(a, "image_prompt_override", None)),
         "sort_order": a.sort_order,
         # 配音
         "audio_text": a.audio_text,
@@ -289,6 +290,9 @@ def fragment_out(f: ProjectFragment) -> dict[str, Any]:
         "ref_image_urls": f.ref_image_urls or [],
         "ref_video_urls": f.ref_video_urls or [],
         "ref_audio_urls": f.ref_audio_urls or [],
+        # 12-24：本镜显式选定的角色资产 id（跨镜头角色参考持久化，人物一致性）；
+        # 空 = 未设置，前端按旧逻辑展示自动匹配结果。
+        "character_asset_ids": f.character_asset_ids or [],
         "created_at": _iso(f.created_at),
     }
 

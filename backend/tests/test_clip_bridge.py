@@ -198,6 +198,23 @@ async def test_keyframe_compiler_resolves_known_source_subject_without_new_refer
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_frame_only", [False, True])
+async def test_keyframe_preserves_inner_audio_without_moving_the_visible_mouth(monkeypatch, first_frame_only):
+    source = keyframe_prompt().replace('and says', 'and listens. The off-screen speaker Alice (S1) says in an off-screen voiceover:')
+    source = source.replace('</d>', '</d> Speak only within 0.30-1.41 seconds. Alice (S1) says: <d>[Chinese] 别动。</d>')
+    wrong = source.replace('The off-screen speaker Alice (S1) says in an off-screen voiceover:', 'Alice (S1) says:')
+    chat = AsyncMock(return_value=SimpleNamespace(text=wrong))
+    monkeypatch.setattr(production_prompts, 'chat', chat)
+    with pytest.raises(ValueError, match='画外'):
+        await production_prompts.compile_keyframe_h3(source, 5, object(), 'text', first_frame_only=first_frame_only)
+    chat.return_value = SimpleNamespace(text=source)
+    text = await production_prompts.compile_keyframe_h3(source, 5, object(), 'text', first_frame_only=first_frame_only)
+    assert '你干什么！</d> while all visible lips remain completely closed. Speak only within 0.30-1.41' in text
+    assert 'Alice (S1) says: <d>[Chinese] 别动。</d>' in text
+    assert text.count('lips remain completely closed') == 1
+
+
+@pytest.mark.asyncio
 async def test_keyframe_compiler_rejects_a_dialogue_speaker_swap(monkeypatch):
     source = keyframe_prompt().replace('says', '(S1) says')
     monkeypatch.setattr(production_prompts, 'chat', AsyncMock(return_value=SimpleNamespace(text=source.replace('(S1)', '(S2)'))))

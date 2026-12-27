@@ -27,6 +27,8 @@ import {
   type AlignmentRect,
 } from '../lib/canvasAlignment'
 import { displayNodeLabel } from '../lib/canvasLabel'
+import { thumbUrl } from '../lib/api'
+import { videoDraftSummary } from '../lib/canvasShot'
 import { WORKSHOP_GROUP_TOP } from '../lib/workshopLayout'
 
 type CanvasNode = Pick<Node, 'id' | 'position' | 'selected' | 'zIndex'> & {
@@ -114,6 +116,7 @@ type BeefCanvasProps = {
   /** 11-24 照 SHUO：网格点（快捷键 .）、连接线（快捷键 B）显隐，只影响显示 */
   showGrid?: boolean
   showEdges?: boolean
+  relatedEdgesOnly?: boolean
   panMode?: boolean
   overlayNodeId?: string | null
   onOverlayHostChange?: (host: HTMLDivElement | null) => void
@@ -315,7 +318,7 @@ export function estimatedSize(node: CanvasNode, aspect?: number): NodeSize {
     }
   }
   if (type === 'group') return { width: Number(data.width) || 520, height: Number(data.height) || 320 }
-  if (type === 'note') return { width: Number(data.width) || 260, height: 120 }
+  if (type === 'note') return { width: Number(data.width) || 260, height: Number(data.height) || 120 }
   /* 剧本工坊卡片（带「打开剧本」）实际约 400×250，按普通文本节点估会小一半，找空位时会压到旁边的素材 */
   if (data.workspace_script) return { width: 400, height: 260 }
   if (type === 'prompt') {
@@ -403,6 +406,7 @@ function NodePort({
 const MeasuredNode = memo(function MeasuredNode({
   node,
   selected,
+  related,
   expandedSource,
   size,
   connectionSource,
@@ -416,6 +420,7 @@ const MeasuredNode = memo(function MeasuredNode({
 }: {
   node: CanvasNode
   selected: boolean
+  related: boolean
   expandedSource: boolean
   size: NodeSize
   connectionSource: boolean
@@ -496,13 +501,11 @@ const MeasuredNode = memo(function MeasuredNode({
   )
   const canReceive = !['prompt', 'project_asset', 'group', 'note'].includes(type)
   const canSend = !['output', 'group', 'note'].includes(type)
-  /* 完整节点渲染时记下第一张画面地址，简化卡片直接复用（已在缓存里，不会重新下载） */
-  const lodImageRef = useRef('')
-  useLayoutEffect(() => {
-    if (lod) return
-    const img = elementRef.current?.querySelector<HTMLImageElement>('img')
-    lodImageRef.current = img ? img.currentSrc || img.src || '' : ''
-  })
+  // 只复用画面区的缩略图，避免把提示词里的素材、模型图标当成成片。
+  const thumbnail = lod && media && !audio ? thumbUrl(String(data.outputUrl || data.previewUrl || ''), 640) : ''
+  const draft = lod && !thumbnail && type === 'video_generation' && !data.workspace_id
+    && (!data.status || data.status === 'idle') && !String(data.prompt || '').includes('<d>')
+    ? videoDraftSummary(data) : null
 
   useLayoutEffect(() => {
     const element = elementRef.current
@@ -540,6 +543,7 @@ const MeasuredNode = memo(function MeasuredNode({
       className={[
         'beef-canvas-node',
         selected ? 'is-selected' : '',
+        related ? 'is-related' : '',
         expandedSource ? 'is-expanded-source' : '',
         connectionSource ? 'is-connection-source' : '',
         connectionTarget ? 'is-connection-target' : '',
@@ -633,10 +637,12 @@ const MeasuredNode = memo(function MeasuredNode({
       ) : null}
       {lod ? (
         <div className="beef-node-lod" aria-hidden="true">
-          {lodImageRef.current ? (
-            <img src={lodImageRef.current} alt="" draggable={false} decoding="async" />
+          {thumbnail ? (
+            <img src={thumbnail} alt="" draggable={false} loading="lazy" decoding="async" />
           ) : (
-            <span data-short={caption.split('·').at(-1)?.trim() || NODE_LABELS[type]}>{caption || '节点'}</span>
+            <span data-short={caption.split('·').at(-1)?.trim() || NODE_LABELS[type]}>
+              {draft?.heading || draft?.body.slice(0, 60) || caption || '节点'}
+            </span>
           )}
         </div>
       ) : children}
@@ -692,6 +698,7 @@ export const BeefCanvas = forwardRef<BeefCanvasHandle, BeefCanvasProps>(
       showMiniMap = false,
       showGrid = true,
       showEdges = true,
+      relatedEdgesOnly = false,
       panMode = false,
       overlayNodeId = '',
       onOverlayHostChange,
@@ -1115,42 +1122,16 @@ export const BeefCanvas = forwardRef<BeefCanvasHandle, BeefCanvasProps>(
       return result
     }, [edges])
 
-    useEffect(() => {
-      const shell = shellRef.current
-      if (!shell) return
+    // 远处的节点和连线进入视口时才挂载，渲染时按当前选择标亮。
+    const relatedNodes = useMemo(() => {
       const related = new Set<string>()
       if (selectedNodeId) {
         for (const edge of edgesByNode.get(selectedNodeId) || []) {
           related.add(edge.source === selectedNodeId ? edge.target : edge.source)
         }
       }
-      shell.querySelectorAll<HTMLElement>('.beef-canvas-node').forEach((element) => {
-        const nodeId = element.dataset.canvasNodeId || ''
-        element.classList.toggle(
-          'is-related',
-          Boolean(selectedNodeId && nodeId !== selectedNodeId && related.has(nodeId)),
-        )
-        element.classList.remove('is-dimmed')
-      })
-      if (!showEdges) return
-      shell.querySelectorAll<SVGGElement>('.beef-canvas-edge-group').forEach((group) => {
-        const relatedEdge = Boolean(
-          selectedNodeId &&
-            (group.dataset.sourceId === selectedNodeId ||
-              group.dataset.targetId === selectedNodeId),
-        )
-        const liveEdge = group.classList.contains('is-live')
-        const dimmedEdge = Boolean(selectedNodeId && !relatedEdge && !liveEdge)
-        group.classList.toggle('is-node-related', relatedEdge)
-        group.classList.toggle('is-dimmed', dimmedEdge)
-        group
-          .querySelectorAll<SVGPathElement>('.beef-canvas-edge-path')
-          .forEach((path) => {
-            path.classList.toggle('is-node-related', relatedEdge)
-            path.classList.toggle('is-dimmed', dimmedEdge)
-          })
-      })
-    }, [edgesByNode, selectedNodeId, showEdges])
+      return related
+    }, [edgesByNode, selectedNodeId])
 
     const sizeOf = useCallback(
       (node: CanvasNode) => nodeData(node).nodeType === 'group' ? estimatedSize(node) : sizes.get(node.id) || estimatedSize(node),
@@ -1208,9 +1189,12 @@ export const BeefCanvas = forwardRef<BeefCanvasHandle, BeefCanvasProps>(
       visibleWorldRect,
     ])
 
+    // 只过滤渲染路径。节点比例、连线校验、参考图仍按完整图计算。
+    const scope = relatedEdgesOnly && selection.size ? selection : null
     const renderedEdges = useMemo(
       () => !showEdges ? [] :
         edges.flatMap((edge) => {
+          if (scope && !scope.has(edge.source) && !scope.has(edge.target)) return []
           const source = nodeById.get(edge.source)
           const target = nodeById.get(edge.target)
           if (!source || !target) return []
@@ -1240,12 +1224,13 @@ export const BeefCanvas = forwardRef<BeefCanvasHandle, BeefCanvasProps>(
             },
           ]
         }),
-      [edges, nodeById, showEdges, sizeOf, visibleWorldRect],
+      [edges, nodeById, showEdges, scope, sizeOf, visibleWorldRect],
     )
 
     const renderedLinks = useMemo(
       () => !showEdges ? [] :
         (links || []).flatMap((link) => {
+          if (scope && !scope.has(link.source) && !scope.has(link.target)) return []
           const source = nodeById.get(link.source)
           const target = nodeById.get(link.target)
           if (!source || !target) return []
@@ -1266,7 +1251,7 @@ export const BeefCanvas = forwardRef<BeefCanvasHandle, BeefCanvasProps>(
           if (!rectsIntersect(bounds, visibleWorldRect)) return []
           return [{ link, path: connectionPath(startX, startY, endX, endY), startX, startY, endX, endY }]
         }),
-      [links, nodeById, showEdges, sizeOf, visibleWorldRect],
+      [links, nodeById, showEdges, scope, sizeOf, visibleWorldRect],
     )
 
     const connectionPreview = useMemo(() => {
@@ -1463,7 +1448,7 @@ export const BeefCanvas = forwardRef<BeefCanvasHandle, BeefCanvasProps>(
             ...sizeOf(candidate),
           }))
         // 捕获元素也会收到双击。只读文本由编辑区捕获，保留双击编辑和按住拖动。
-        const captureTarget = target?.closest('.sf-node-editor.is-idle') ?? event.currentTarget
+        const captureTarget = target?.closest('.sf-node-editor.is-idle, .sf-node-note div.sf-note-text') ?? event.currentTarget
         captureTarget.setPointerCapture(event.pointerId)
       },
       [layoutNodes, sizeOf, selection, onNodesSelect, onNodeClick, onNodesDuplicate],
@@ -2444,10 +2429,17 @@ export const BeefCanvas = forwardRef<BeefCanvasHandle, BeefCanvasProps>(
                 .split(/\s+/)
                 .filter(Boolean)
               const live = edge.animated || edgeClasses.includes('live')
+              if (selectedNodeId) {
+                if (edge.source === selectedNodeId || edge.target === selectedNodeId) edgeClasses.push('is-node-related')
+                else if (!live) edgeClasses.push('is-dimmed')
+              }
               const queued = edgeClasses.includes('queued')
               const expandedSource =
                 edge.source === expandedNodeId || edge.target === expandedNodeId
               const showDots = edge.selected || live || queued
+              // 文字按屏幕像素显示，两端还要给连线按钮留出空间。
+              const compactLabel = typeof edge.label === 'string' && edge.label &&
+                (endX - startX) * renderedViewport.zoom < edge.label.length * 12 + 48
               const pathClasses = [
                 'beef-canvas-edge-path',
                 edge.selected ? 'is-selected' : '',
@@ -2479,6 +2471,7 @@ export const BeefCanvas = forwardRef<BeefCanvasHandle, BeefCanvasProps>(
                   data-target-id={edge.target}
                   data-role={String(edge.data?.role || 'default')}
                 >
+                  {compactLabel ? <title>{edge.label}</title> : null}
                   <path
                     d={path}
                     className="beef-canvas-edge-hit"
@@ -2492,6 +2485,7 @@ export const BeefCanvas = forwardRef<BeefCanvasHandle, BeefCanvasProps>(
                   {typeof edge.label === 'string' && edge.label ? (
                     <text
                       className="beef-canvas-edge-label"
+                      visibility={compactLabel ? 'hidden' : undefined}
                       x={(startX + endX) / 2}
                       y={(startY + endY) / 2 - 6}
                       textAnchor="middle"
@@ -2573,6 +2567,7 @@ export const BeefCanvas = forwardRef<BeefCanvasHandle, BeefCanvasProps>(
                 key={node.id}
                 node={node}
                 selected={selection.has(node.id)}
+                related={relatedNodes.has(node.id)}
                 expandedSource={node.id === expandedNodeId}
                 size={sizeOf(node)}
                 connectionSource={connection?.sourceId === node.id || Boolean(connection?.members.includes(node.id))}

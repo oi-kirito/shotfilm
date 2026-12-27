@@ -10,6 +10,7 @@ function setup() {
   const readAsset = vi.fn()
   const readProjectAsset = vi.fn(() => 'street')
   const editor = {
+    pendingPrompts: new Set(),
     assets: [
       {
         get id() { readAsset(); return 'rain' },
@@ -70,6 +71,7 @@ it('shows clip images beside the original @names and saves plain text without ad
   const scene = '林老头土屋堂屋'
   const prompt = `Scene: @${scene}\n@林老头走进@堂屋。@林老头背影 @老人 @未找到`
   const editor = {
+    pendingPrompts: new Set(),
     projectId: 'film',
     assets: [],
     projectAssetNodeIds: new Map(),
@@ -100,6 +102,7 @@ it('shows clip images beside the original @names and saves plain text without ad
 
 it('keeps project images picked in a workspace clip as named mentions when there are no prior links', () => {
   const editor = {
+    pendingPrompts: new Set(),
     assets: [],
     projectAssets: [{ id: 'room', name: '堂屋', image_url: '/room.jpg' }],
     projectAssetNodeIds: new Map(),

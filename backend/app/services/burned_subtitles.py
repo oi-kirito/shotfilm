@@ -31,24 +31,25 @@ BAND = (0.12, 0.78, 0.88, 0.96)  # x0, y0, x1, y1（占画面比例）
 ROW_CONCENTRATION = 0.35  # 80% 的命中像素要落在底部条高度 35% 以内（字幕是一两行字）
 
 
-def _row_span(hit) -> float:
-    """命中像素按行累计，装下 80% 命中所需的最少连续行数 / 总行数。"""
+def _subtitle_rows(hit) -> bool:
+    """字形要有一定高度，且 80% 的命中集中在一两行内。"""
     from PIL import Image
 
-    w, h = hit.size
-    rows = list(hit.resize((1, h), Image.BOX).getdata())
-    total = sum(rows)
-    if total <= 0:
-        return 1.0
-    need, best, acc, a = 0.8 * total, h, 0.0, 0
+    h = hit.height
+    rows = hit.resize((1, h), Image.BOX).tobytes()
+    # 车窗、栏杆的横向亮边可能很长，但通常只有上下各两行，忽略零星噪点。
+    noise = max(rows) * 0.05
+    if sum(v > noise for v in rows) < h * 0.10:
+        return False
+    need, acc, a = 0.8 * sum(rows), 0, 0
     for b in range(h):
         acc += rows[b]
         while a < b and acc - rows[a] >= need:
             acc -= rows[a]
             a += 1
-        if acc >= need:
-            best = min(best, b - a + 1)
-    return best / h
+        if acc >= need and b - a + 1 <= h * ROW_CONCENTRATION:
+            return True
+    return False
 
 
 def band_score(band) -> float:
@@ -65,16 +66,16 @@ def band_score(band) -> float:
     total = max(1, band.size[0] * band.size[1])
     count = hit.histogram()[255]
     score = count * 1000.0 / total
-    if count >= 30 and _row_span(hit) > ROW_CONCENTRATION:
+    if count >= 30 and not _subtitle_rows(hit):
         return 0.0
-    # 三字短句实测仅 6.4–7.5‰。只补底部居中、有字间隙的短行，避免把横向亮边当字幕。
-    if 6.0 <= score < THRESHOLD:
+    # 两字短句、压缩后的小字实测最低 2.7‰，只补靠近底部、居中且有字间隙的短行。
+    if count >= 30 and 2.6 <= score < THRESHOLD:
         w, h = hit.size
         left, top, right, bottom = hit.getbbox()
         line_height = bottom - top
         if (
-            top >= h * 0.45 and abs((left + right) / 2 - w / 2) <= w * 0.04
-            and 2 * line_height <= right - left <= 5 * line_height
+            top >= h * 0.45 and abs((left + right) / 2 - w / 2) <= w * (0.02 if score < 6 else 0.04)
+            and 1.75 * line_height <= right - left <= 5 * line_height
             and hit.getprojection()[0][left:right].count(0) >= 2
         ):
             return THRESHOLD

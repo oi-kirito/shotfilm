@@ -14,7 +14,7 @@ from app.api.project_canvas import (
 )
 from app.config import get_settings
 from app.models import Project, ProjectAsset, ProjectClip, ProjectEpisode, ProjectFragment
-from app.schemas import CanvasFrameIn
+from app.schemas import CanvasFrameIn, CanvasMediaOpIn
 from app.schemas import ProjectCanvasIn
 from app.models.project_canvas import ProjectCanvas as ProjectCanvasRow
 from app.services import storage
@@ -92,6 +92,16 @@ def _canvas(*, positions=None):
     )
 
 
+@pytest.mark.asyncio
+async def test_malformed_workspace_settings_are_rejected_before_layout_save(monkeypatch) -> None:
+    monkeypatch.setattr(canvas_api, "_own_project", AsyncMock(return_value=SimpleNamespace(id="p1")))
+    monkeypatch.setattr(canvas_api, "_canvas_row", AsyncMock(return_value=None))
+    node = {"id": "workspace-video:clip:1", "type": "video_generation", "data": {"params": ["16:9"]}}
+    with pytest.raises(canvas_api.HTTPException) as exc:
+        await canvas_api.save_project_canvas("p1", ProjectCanvasIn(nodes=[node]), SimpleNamespace(), SimpleNamespace())
+    assert exc.value.status_code == 422 and "节点设置格式不正确" in exc.value.detail
+
+
 def test_project_canvas_projects_entities_and_relations() -> None:
     canvas = _canvas()
     node_ids = {node["id"] for node in canvas["nodes"]}
@@ -114,6 +124,23 @@ def test_project_canvas_projects_entities_and_relations() -> None:
     assert ("clip:c1", "output:clip:c1", "clip_output") in edge_keys
     fragment_node = next(node for node in canvas["nodes"] if node["id"] == "fragment:f1")
     assert fragment_node["data"]["episode_id"] == "e1"
+
+
+def test_canvas_run_state_uses_legacy_result_assets_only_for_completed_takes() -> None:
+    project = Project(id="p1", user_id="u1", title="车站", description="")
+    take = SimpleNamespace(run_id="run", status="succeeded", input_signature="old", result_version="1",
+                           task_id="t", asset_ids=[], error=None, blocking_reason=None, result_json={"asset_ids": ["face"]})
+
+    def assets():
+        nodes = _canvas_payload(project, None, node_runs={"image-1": take})["nodes"]
+        return next(n for n in nodes if n["id"] == "image-1")["data"]["run_state"]["asset_ids"]
+
+    assert assets() == ["face"]
+    take.status = "failed"
+    assert assets() == []
+    take.status = "reused"
+    take.result_json = {"asset_ids": "broken"}
+    assert assets() == []
 
 
 def test_explicit_blank_canvas_does_not_inject_starter_nodes() -> None:
@@ -409,6 +436,44 @@ async def test_canvas_frame_endpoint_returns_project_user_frame(
 
     assert result == {"url": "/static/frame.jpg"}
     assert len(list(tmp_path.glob("frame_*.jpg"))) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation,kind", [("frame", "image"), ("trim", "video"), ("extract_audio", "audio")])
+async def test_canvas_media_can_register_the_result_without_reupload(operation, kind, tmp_path, monkeypatch):
+    monkeypatch.setattr(canvas_api, "_own_project", AsyncMock(return_value=Project(id="p1", user_id="u1")))
+    monkeypatch.setattr(canvas_api, "_frame_source", AsyncMock(return_value=tmp_path / "source.mp4"))
+    monkeypatch.setattr(canvas_api, "_media_tools_missing", lambda _: None)
+    monkeypatch.setattr(storage, "user_dir", lambda _: tmp_path)
+    monkeypatch.setattr(storage, "static_root", lambda: tmp_path)
+    monkeypatch.setattr(storage, "grab_frame_at", lambda src, dest, at_sec: dest.write_bytes(b"result"))
+    monkeypatch.setattr(canvas_api, "_run_media_op", lambda src, dest, body: dest.write_bytes(b"result"))
+    monkeypatch.setattr(storage, "probe_media", lambda _: {"width": 1280, "height": 720})
+    monkeypatch.setattr(storage, "probe_audio", lambda _: {"duration_sec": 2.5})
+    assets = []
+    session = SimpleNamespace(add=assets.append, flush=AsyncMock())
+    user = SimpleNamespace(id="u1")
+    fields = {"url": "/static/source.mp4", "asset_title": "片段 01 · 参考"}
+    if operation == "frame":
+        result = await capture_project_canvas_frame("p1", CanvasFrameIn(**fields), user, session)
+    else:
+        result = await canvas_api.process_project_canvas_media(
+            "p1", CanvasMediaOpIn(**fields, op=operation), user, session
+        )
+    assert len(assets) == 1
+    assert assets[0].user_id == "u1"
+    assert assets[0].project_id == "p1"
+    assert not assets[0].library_visible
+    assert result["asset"]["type"] == kind
+    assert result["asset"]["title"] == fields["asset_title"]
+    assert result["asset"]["file_size_bytes"] == 6
+    assert result["asset"]["url"] == result["url"]
+    assert storage.local_path(result["url"]).read_bytes() == b"result"
+    assert len(list(tmp_path.iterdir())) == 1
+    if kind == "audio":
+        assert result["asset"]["duration_sec"] == 2.5
+    else:
+        assert result["asset"]["width"] == 1280
 
 
 @pytest.mark.asyncio

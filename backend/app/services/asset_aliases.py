@@ -20,6 +20,41 @@ _SPLIT = re.compile(r"[、,，;；/\n|｜]+")
 _TRIM = "「」『』“”\"'‘’（）()[]【】《》 \t"
 
 
+def scene_light(period: str) -> str:
+    period = str(period or "").strip().lower()
+    if period in {"日", "日景", "日间", "白天", "白昼", "白日", "day"}:
+        return "日"
+    if period in {"夜", "夜景", "夜间", "夜晚", "深夜", "晚上", "夜里", "night"}:
+        return "夜"
+    return ""
+
+
+def scene_period(period: str | None) -> str:
+    """接戏只合并同义时段。深夜可以用夜景图，但不能把夜晚到深夜当成连续动作。"""
+    value = str(period or "").strip()
+    return value if value == "深夜" else scene_light(value) or value
+
+
+def scene_variant(name: str) -> tuple[str, str]:
+    """只认名称末尾独立的日夜标签，夜市、长安夜等地名保留原样。"""
+    name = name.strip()
+    match = re.fullmatch(r"(.+?)[·・•|｜/／—–_\s(（-]+([^\s（）()·・•|｜/／—–_-]+)[）)]?", name)
+    if match and (light := scene_light(match[2])):
+        return match[1].strip(), light
+    return name, ""
+
+
+def opposite_scene_light(previous: dict, current: dict) -> bool:
+    """旧分镜可能只在场景名里标了日夜，明确写出的时段优先。"""
+    def light(shot):
+        period = str(shot.get("scene_time") or "").strip()
+        if period:
+            return scene_light(period)
+        return scene_variant(str(shot.get("scene_name") or shot.get("scene") or ""))[1]
+
+    return {light(previous), light(current)} == {"日", "夜"}
+
+
 def normalize_aliases(values, *, name: str = "") -> list[str]:
     """字符串（顿号 / 逗号分隔）或列表 → 去重、去泛称、去掉和正式名相同的，最多 8 个。"""
     if values is None:
@@ -96,40 +131,78 @@ def alias_note(asset) -> str:
     return f"（剧本里也叫：{'、'.join(aliases)}）" if aliases else ""
 
 
-def canonical_mentions(text: str, assets) -> str:
-    """英文稿里写成 @别名 的改回 @正式名（提交时只按正式名绑参考图）。
-    @别名 正好是另一个更长素材名的开头时（@周老板 / @周老板娘）不动。"""
+def asset_vocabulary(assets) -> set[str]:
+    """有歧义的别名也要占位，防止其中的短名被单独认出。"""
+    return {str(getattr(a, "name", "") or "").strip() for a in assets} - {""} | {
+        alias for a in assets for alias in _aliases_of(a)
+    }
+
+
+DIALOGUE_TAG = re.compile(r"(<d>.*?</d>)", re.S)
+
+
+def mentioned_names(text: str, names) -> set[str]:
+    """按出现位置取最长名称。只写林老头土屋不代表林老头在场。"""
+    text = DIALOGUE_TAG.sub("\n", text)
+    candidates = sorted({name for name in names if name and name in text}, key=len, reverse=True)
+    if not candidates:
+        return set()
+    return set(re.findall("|".join(map(re.escape, candidates)), text))
+
+
+def _mention_pattern(assets):
+    names = sorted(asset_vocabulary(assets), key=len, reverse=True)
+    return re.compile("@(" + "|".join(map(re.escape, names)) + ")")
+
+
+def canonical_mentions(text: str, assets, *, shots=()) -> str:
+    """只规范视觉描述里的 @别名，台词原样保留。"""
     value = text or ""
     if "@" not in value:
         return value
     items = list(assets or [])
     amap = alias_name_map(items)
-    if not amap:
+    # 同地点整段只有一种明确时段时才对齐旧稿的日夜图。日夜切换的片段保留每镜自己的引用。
+    settings = {}
+    for shot in shots or ():
+        if not isinstance(shot, dict) or not shot.get("scene_name"):
+            continue
+        name = str(shot["scene_name"]).strip()
+        base, tag = scene_variant(name)
+        light = scene_light(shot.get("scene_time")) or tag
+        settings.setdefault(base, set()).add((name, light))
+    if not amap and not settings:
         return value
-    names = sorted({str(getattr(a, "name", "") or "").strip() for a in items} - {""}, key=len, reverse=True)
-    pattern = re.compile("@(" + "|".join(re.escape(a) for a in sorted(amap, key=len, reverse=True)) + ")")
+    scenes = {a.name for a in items if a.kind == "scene" and a.name} if settings else set()
 
-    def repl(m: re.Match) -> str:
-        alias = m.group(1)
-        if any(len(n) > len(alias) and value.startswith("@" + n, m.start()) for n in names):
-            return m.group(0)
-        return "@" + amap[alias]
+    def replace(m):
+        name = amap.get(m[1], m[1])
+        if name in scenes:
+            base, tag = scene_variant(name)
+            selected = settings.get(base, ())
+            if tag and len(selected) == 1:
+                target, light = next(iter(selected))
+                if light and light != tag:
+                    return "@" + target
+        return "@" + name
 
-    return pattern.sub(repl, value)
+    pattern = _mention_pattern(items)
+    parts = DIALOGUE_TAG.split(value)
+    for i in range(0, len(parts), 2):
+        parts[i] = pattern.sub(replace, parts[i])
+    return "".join(parts)
 
 
 def official_mention_ids(text: str, assets) -> list[str]:
-    """官方英文稿里 @名称 对应的素材 id，按出现顺序；长名优先（「@苍风岭」不会吃掉「@苍风岭怪人」）。"""
-    text = canonical_mentions(text or "", assets)  # 11-25 P7-A：@别名 也认
-    hits: list[tuple[int, str]] = []
-    taken: set[int] = set()
-    named = [a for a in (assets or []) if str(getattr(a, "name", "") or "").strip()]
-    for asset in sorted(named, key=lambda a: -len(str(a.name).strip())):
-        token = "@" + str(asset.name).strip()
-        start = 0
-        while (pos := text.find(token, start)) >= 0:
-            if pos not in taken:
-                taken.add(pos)
-                hits.append((pos, str(asset.id)))
-            start = pos + 1
-    return list(dict.fromkeys(aid for _, aid in sorted(hits)))
+    """只从视觉描述取明确的 @名称，按出现顺序绑图；同名时不靠数据库顺序猜。"""
+    text = DIALOGUE_TAG.sub("\n", text or "")
+    if "@" not in text:
+        return []
+    items = list(assets or [])
+    owners = alias_owner_map(items)
+    for a in items:
+        name = str(getattr(a, "name", "") or "").strip()
+        if name:
+            aid = str(a.id)
+            owners[name] = aid if owners.get(name, aid) == aid else ""
+    return list(dict.fromkeys(aid for m in _mention_pattern(items).finditer(text) if (aid := owners.get(m[1]))))

@@ -33,7 +33,7 @@ class _FakeSession:
 
 def _asset(aid, kind, name, desc):
     return SimpleNamespace(
-        id=aid, kind=kind, name=name, description=desc, image_url="/static/x.png"
+        id=aid, kind=kind, name=name, description=desc, image_url=f"/static/{aid}.png"
     )
 
 

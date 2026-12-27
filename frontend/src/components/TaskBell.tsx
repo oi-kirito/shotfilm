@@ -5,7 +5,7 @@ import { taskTypeLabel } from '../lib/taskLabels'
 import { formatElapsedSeconds, isTerminal, parseServerDate, relativeTime, statusText } from '../lib/format'
 import type { Clip, ListOut, Project, Task } from '../lib/types'
 import type { TaskFeed } from '../lib/useTasks'
-import { taskMultiTarget, taskShot, type TaskShot } from '../lib/taskShot'
+import { chainClipId, chainStopReason, taskMultiTarget, taskShot, type TaskShot } from '../lib/taskShot'
 import { usesVideoStage, videoTaskStage } from '../lib/videoGenerationState'
 import { progressGlideStyle, taskProgressText } from '../lib/taskProgress'
 import { childTasksByRoot, etaText, foldChildTasks, taskEtaSeconds, videoProgressOf } from '../lib/taskFamily'
@@ -27,7 +27,7 @@ type Tab = 'active' | 'failed' | 'done'
 /** 别的页面要打开任务中心（例如画布节点失败但没记录原因）时发这个事件，detail.tab 指定先看哪一栏 */
 export const TASK_CENTER_EVENT = 'shotfilm:task-center'
 /** left：还剩多少毫秒自动消失（页面在后台、鼠标悬停时不减） */
-type Notice = { key: number; task: Task; text: string; tone: 'ok' | 'err'; left: number }
+type Notice = { key: number; task: Task; text: string; tone: 'ok' | 'err' | 'warn'; left: number }
 
 const HISTORY_LIMIT = 50
 const SEEN_KEY = 'sh.taskBell.seenFailed'
@@ -168,6 +168,9 @@ function describe(task: Task): Desc {
   if (type === 'generate_storyboard') return { icon: '▦', tone: 'violet', detail: '拆分分镜', produce: false }
   if (type === 'synthesize_voice') return { icon: '♪', tone: 'amber', detail: '配音', produce: true }
   if (task.domain === 'comic' && ['render_episode', 'render_fragment', 'generate_clip_prompt'].includes(type)) {
+    if (p.follow_chain === true && r.render_children) {
+      return { icon: '▶', tone: 'blue', detail: '连续生成', produce: false }
+    }
     const shot = taskShot(task, Object.fromEntries(shotLabels))
     /* 一次处理多个片段：写「2 个片段 出片」，不写成「第 2 镜」，也不写成整集 */
     const multi = shot ? null : taskMultiTarget(task)
@@ -227,7 +230,7 @@ function taskTarget(task: Task): string {
     const q = new URLSearchParams()
     const eid = str(p.episode_id)
     if (eid) q.set('episode', eid)
-    const clip = str(p.clip_id) || str(r.clip_id) || strList(p.clip_ids)[0] || ''
+    const clip = chainClipId(task) || str(p.clip_id) || str(r.clip_id) || strList(p.clip_ids)[0] || ''
     const frag = str(p.fragment_id) || strList(p.fragment_ids)[0] || ''
     if (clip) q.set('clip', clip)
     else if (frag) q.set('fragment', frag)
@@ -502,6 +505,8 @@ export default function TaskBell({ feed }: { feed: TaskFeed }) {
       await ensureNames(finished)
       setRing((v) => v + 1)
       const add: Notice[] = finished.slice(0, 3).map((t) => {
+        const stopped = chainStopReason(t)
+        if (stopped) return { key: ++noticeSeq.current, task: t, text: stopped, tone: 'warn', left: 12000 }
         const d = describe(t)
         const name = taskName(t, d)
         const text = t.status === 'failed' ? `${name} 失败` : `${name}${d.produce ? '已生成' : '已完成'}`
@@ -787,6 +792,7 @@ export default function TaskBell({ feed }: { feed: TaskFeed }) {
     const err = task.status === 'failed' ? friendlyError(task.error) : null
     /* q1125b：后端写好的「下一步怎么做」（task.result.failure.next_step）；出图实际尺寸和请求不一样时的说明 */
     const nextLine = task.status === 'failed' ? nextStepLine(taskFailureOf(task)?.nextStep) : ''
+    const stopped = chainStopReason(task)
     const sizeNote = task.status === 'succeeded' ? taskSizeNote(task) : ''
     /* 缺配置（没模型、接口 404、Key 无效、ComfyUI 没连上）时重试没用：换成中文说明 + 「去设置」做主按钮 */
     const explained = task.status === 'failed' && task.error ? explainError(task.error) : null
@@ -805,7 +811,8 @@ export default function TaskBell({ feed }: { feed: TaskFeed }) {
         <span className={`tb-ic ${d.tone}`} aria-hidden="true">{d.icon}</span>
         <div className="tb-body">
           <div className="tb-name" title={name}>{name}</div>
-          <div className="tb-meta">{when}</div>
+          <div className="tb-meta">{stopped ? `连续生成已停止 · ${relativeTime(task.finished_at || task.created_at)}` : when}</div>
+          {stopped ? <div className="tb-next sf-task-next">{stopped}</div> : null}
           {live ? (
             <div className="tb-prog">
               {stageOnly ? (

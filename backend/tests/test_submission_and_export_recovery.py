@@ -301,6 +301,62 @@ async def test_retry_chain_cannot_replay_old_or_unconfirmed_video(sessions, reas
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["render_fragment", "render_episode"])
+async def test_retry_video_checks_other_active_scopes_and_reuses_a_matching_request(sessions, kind):
+    from app.api import admin, tasks
+    from app.models import ProjectClip, ProjectFragment
+
+    user = SimpleNamespace(id="u", is_admin=True)
+    payload = {"project_id": "p", "episode_id": "e", "fragment_ids": ["f2"], "follow_chain": False}
+    async with sessions.begin() as session:
+        session.add(ProjectEpisode(id="e", project_id="p"))
+        for i in (1, 2, 3):
+            session.add(ProjectClip(id=f"c{i}", project_id="p", episode_id="e", index=i))
+            session.add(ProjectFragment(id=f"f{i}", project_id="p", episode_id="e", index=i,
+                                        clip_id=f"c{i}", clip_index=i))
+        session.add(TaskRun(id="old", status="failed", user_id="u", domain="comic", task_type=kind,
+                            payload=payload))
+        session.add(TaskRun(id="running", status="running", user_id="u", domain="comic", task_type=kind,
+                            payload={**payload, "fragment_ids": ["f1", "f3"], "follow_chain": True}))
+    for retry in (tasks.retry_task, admin.retry_task):
+        async with sessions.begin() as session:
+            with pytest.raises(HTTPException) as err:
+                await retry("old", user, session)
+            assert err.value.status_code == 409
+            assert (await session.get(TaskRun, "old")).status == "failed"
+    async with sessions.begin() as session:
+        (await session.get(TaskRun, "running")).payload = payload
+    for retry in (tasks.retry_task, admin.retry_task):
+        async with sessions.begin() as session:
+            out = await retry("old", user, session)
+            assert out["task"]["id"] == "running"
+            assert (await session.get(TaskRun, "old")).status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_admin_chain_retry_also_resumes_at_failure_without_replaying_ready_clips(sessions):
+    from app.api import admin
+    from app.models import ProjectClip, ProjectFragment
+
+    async with sessions.begin() as session:
+        session.add(ProjectEpisode(id="e", project_id="p"))
+        session.add(TaskRun(id="old", status="failed", user_id="u", domain="comic", task_type="render_fragment",
+                            payload={"project_id": "p", "episode_id": "e", "follow_chain": True, "fragment_ids": ["f1"]},
+                            result={"video_failures": [{"clip_id": "c2"}]}))
+        for i in (1, 2):
+            session.add(ProjectClip(id=f"c{i}", project_id="p", episode_id="e", index=i,
+                                    video_status="ready" if i == 1 else "failed", video_url=f"/{i}.mp4"))
+            session.add(ProjectFragment(id=f"f{i}", project_id="p", episode_id="e", index=i,
+                                        clip_id=f"c{i}", clip_index=i, status="ready" if i == 1 else "failed_hard"))
+    async with sessions.begin() as session:
+        await admin.retry_task("old", SimpleNamespace(id="admin", is_admin=True), session)
+        old = await session.get(TaskRun, "old")
+        assert old.payload["fragment_ids"] == ["f2"] and old.status == "pending"
+        assert (await session.get(ProjectClip, "c1")).video_status == "ready"
+        assert (await session.get(ProjectClip, "c2")).video_status == "stale"
+
+
+@pytest.mark.asyncio
 async def test_uncertain_video_submission_cannot_be_retried(sessions):
     from app.api import tasks
     from app.models import User

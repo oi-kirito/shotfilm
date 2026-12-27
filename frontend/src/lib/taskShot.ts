@@ -2,6 +2,24 @@ import type { Task } from './types'
 
 export type TaskShot = { index: number; title: string }
 
+export function chainStopReason(task: Task): string {
+  const reason = task.result?.chain_stop
+  return task.status === 'succeeded' && task.payload?.follow_chain === true && typeof reason === 'string' ? reason : ''
+}
+
+/** 连续生成从哪段继续看。任务最初点选的分镜可能早已出好。 */
+export function chainClipId(task: Task): string {
+  if (task.payload?.follow_chain !== true || task.status === 'canceled') return ''
+  const result = task.result || {}
+  if (task.status === 'failed' && Array.isArray(result.video_failures)) {
+    const first = result.video_failures.filter(item => typeof item?.clip_id === 'string')
+      .sort((a, b) => (a.clip_index ?? Infinity) - (b.clip_index ?? Infinity))[0]
+    if (first) return first.clip_id
+  }
+  return (chainStopReason(task) || result.chain_wait_index) && typeof result.chain_next_clip_id === 'string'
+    ? result.chain_next_clip_id : ''
+}
+
 /** 一个任务同时处理多个片段（clip_ids）或分镜（fragment_ids）时的数量；只有一个或没有时返回 null */
 export function taskMultiTarget(task: Task): { count: number; unit: '片段' | '分镜' } | null {
   const payload = task.payload || {}
@@ -17,6 +35,8 @@ export function taskShot(task: Task, shots: Record<string, TaskShot>): TaskShot 
     !['render_episode', 'render_fragment', 'generate_clip_prompt'].includes(task.task_type)) return null
   const payload = task.payload || {}
   const result = task.result || {}
+  const chainClip = chainClipId(task)
+  if (chainClip) return shots[chainClip] || null
   const ids = Array.isArray(payload.clip_ids) && payload.clip_ids.length ? payload.clip_ids
     : Array.isArray(payload.fragment_ids) ? payload.fragment_ids
     : typeof payload.fragment_id === 'string' ? [payload.fragment_id] : []

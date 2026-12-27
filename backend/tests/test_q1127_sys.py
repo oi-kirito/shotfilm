@@ -71,6 +71,39 @@ def test_short_centered_subtitle_with_few_white_pixels():
     assert bs.band_score(bars) < bs.THRESHOLD
 
 
+def test_rail_or_window_edges_stay_below_subtitle_threshold_even_on_a_dark_scene():
+    for bars in ([(0, 80, 999, 83)], [(0, 68, 999, 105)], [(250, 72, 750, 76), (250, 95, 750, 99)]):
+        band = Image.new("L", (1000, 132), 20)
+        draw = ImageDraw.Draw(band)
+        for rect in bars:
+            draw.rectangle(rect, fill=245)
+        assert bs.band_score(band) < bs.THRESHOLD
+
+
+def test_centered_compact_glyphs_can_trigger_review_but_a_single_short_light_cannot():
+    band = Image.new("L", (960, 130), 20)
+    pen = ImageDraw.Draw(band)
+    for x in range(445, 515, 35):
+        pen.rectangle((x, 71, x + 29, 99), outline=250, width=2)
+        pen.rectangle((x + 14, 74, x + 15, 96), fill=250)
+        pen.rectangle((x + 5, 85, x + 24, 86), fill=250)
+    assert bs.band_score(band) >= bs.THRESHOLD
+    lamp = Image.new("L", (960, 130), 20)
+    ImageDraw.Draw(lamp).rectangle((442, 87, 518, 96), fill=242)
+    assert bs.band_score(lamp) < bs.THRESHOLD
+
+
+def test_compressed_thin_caption_stays_centered_before_counting():
+    # 低分辨率压缩后，四字的白色笔画可能只占 2.7‰。
+    for left, expected in [(440, True), (390, False)]:
+        band = Image.new("L", (960, 130), 20)
+        pen = ImageDraw.Draw(band)
+        for x in range(left, left + 80, 20):
+            pen.rectangle((x, 76, x + 17, 93), outline=240)
+            pen.line((x + 6, 77, x + 6, 92), fill=240)
+        assert (bs.band_score(band) >= bs.THRESHOLD) == expected
+
+
 def test_spans_need_three_frames_in_a_row():
     scores = [0, 0, 20, 21, 22, 0, 30, 0, 0, 15, 16, 17, 18]
     assert bs.spans_from_scores(scores, fps=4) == [(0.5, 1.25), (2.25, 3.25)]
@@ -86,7 +119,7 @@ def test_review_only_warns():
 def test_unknown_speaker_no_longer_blocks():
     import inspect
 
-    src = inspect.getsource(comic._clip_audio_refs)
+    src = inspect.getsource(comic._clip_voice_plan)
     assert "if not matches:" in src and "continue" in src
     assert "无法唯一对应角色资产" in src  # 名字对上多个角色（歧义）仍然报错
 

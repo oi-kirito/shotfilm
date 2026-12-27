@@ -1,6 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { ApiError, del, downloadFile, get, getApiBase, getToken, patch, post, thumbUrl } from '../lib/api'
+import { api, ApiError, del, downloadFile, get, getApiBase, getToken, patch, post, thumbUrl } from '../lib/api'
 import { useAsk, useToast } from '../lib/store'
 import type { TaskFeed } from '../lib/useTasks'
 import type { ListOut, Project, ProjectAsset, Task } from '../lib/types'
@@ -607,6 +607,7 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
     aliveRef.current = true
     return () => {
       aliveRef.current = false
+      decideRef.current?.('cancel')
       loadSeq.current += 1
     }
   }, [])
@@ -1188,14 +1189,19 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
 
   async function waitJob(id: string, title: string): Promise<PackageJob> {
     let misses = 0
+    let decisionHint = ''
+    const path = `/project-packages/jobs/${id}`
     while (aliveRef.current) {
       let job: PackageJob
       try {
-        job = (await get<{ job: PackageJob }>(`/project-packages/jobs/${id}`)).job
+        job = (await api<{ job: PackageJob }>(path, { timeoutMs: 12000, retries: 0 })).job
+        if (!aliveRef.current) break
         misses = 0
       } catch (error) {
+        if (error instanceof ApiError && [401, 403, 404, 410].includes(error.status)) throw error
         /* 偶发断线不立刻判失败，连续 5 次才算 */
         if (++misses >= 5) throw error
+        setPkg(current => current && { ...current, message: `正在重新连接，重试 ${misses}/4` })
         await sleep(800)
         continue
       }
@@ -1203,12 +1209,17 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
       if (job.stage === 'duplicate' && job.duplicate && !job.done) {
         /* 同一个包导入过：停在这里等用户选，后端那边同样挂起、不用重新上传 */
         const duplicate = job.duplicate
-        setPkg((current) => current && { ...current, title, duplicate, stage: 'duplicate', message: job.message })
+        setPkg((current) => current && { ...current, title, duplicate, stage: 'duplicate', message: job.message, hint: decisionHint })
         const action = await new Promise<'new' | 'cancel' | 'open'>((resolve) => { decideRef.current = resolve })
         decideRef.current = null
-        setPkg((current) => current && { ...current, duplicate: undefined, message: action === 'new' ? '另存为新项目，继续导入…' : '正在取消…' })
-        await post(`/project-packages/jobs/${id}/decision`, { action: action === 'new' ? 'new' : 'cancel' }).catch(() => undefined)
-        if (action === 'open') {
+        setPkg((current) => current && { ...current, duplicate: undefined, hint: '', message: action === 'new' ? '正在确认另存为新项目…' : '正在取消…' })
+        try {
+          await api(`${path}/decision`, { method: 'POST', body: { action: action === 'new' ? 'new' : 'cancel' }, timeoutMs: 12000 })
+        } catch {
+          // 回包丢失时服务端可能已经收到选择。先查询状态，只在还等确认时请用户重选。
+          decisionHint = '上次选择没有确认成功，请重新选择。无需再次上传。'
+        }
+        if (action === 'open' && aliveRef.current) {
           setPkg(null)
           nav(`/comic/${duplicate.id}`)
           throw new Error('__opened_existing__')
@@ -1220,7 +1231,7 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
         ...current,
         title,
         message: job.message,
-        percent: job.percent,
+        percent: current.kind === 'import' ? Math.floor(30 + job.percent * 0.7) : job.percent,
         stage: job.stage,
       })
       if (job.done) return job

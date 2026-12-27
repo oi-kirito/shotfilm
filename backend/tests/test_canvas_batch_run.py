@@ -33,6 +33,102 @@ def _two_branch_graph() -> dict:
     }
 
 
+def _shots():
+    # 第 1 镜需要先出图，3、2 镜没有依赖且存储顺序相反。
+    return {
+        "nodes": [
+            {"id": key, "type": "image_generation" if key == "art" else "video_generation",
+             "data": {"label": key, "prompt": "车站", "params": {}}, "position": {"x": i * 100, "y": 0}}
+            for i, key in enumerate(("three", "two", "art", "one"))
+        ],
+        "edges": [{"id": "image", "source": "art", "target": "one", "role": "reference"}],
+    }
+
+
+def test_sequence_respects_input_dependencies_and_keeps_concurrent_mode_available():
+    graph = _shots()
+    options = dict(target_node_id=None, target_node_ids=["one", "two", "three"], all_nodes=False)
+    assert build_preview(graph, **options)["sequential_supported"]
+    last = build_preview(graph, target_node_id="three", all_nodes=False, sequential=True)
+    assert last["sequential"] and [item["node_id"] for item in last["entries"]] == ["three"]
+    graph["edges"].append({"id": "link", "source": "two", "target": "one", "role": "tail_frame"})
+    assert build_preview(graph, **options)["sequence_error"]
+    with pytest.raises(ValueError, match="顺序"):
+        build_preview(graph, sequential=True, **options)
+    with pytest.raises(ValueError, match="视频"):
+        build_preview(graph, target_node_id=None, target_node_ids=["art", "one"], all_nodes=False, sequential=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["failed", "canceled"])
+async def test_sequential_batch_submits_one_branch_at_a_time_and_stops_before_the_next_shot(monkeypatch, outcome):
+    from app.services import canvas_runtime as runtime
+
+    graph = _shots()
+    body = CanvasRunIn(revision=3, confirmed=True, target_node_ids=["one", "two", "three"], sequential=True)
+    preview = build_preview(graph, target_node_id=None, target_node_ids=body.target_node_ids, all_nodes=False,
+                            sequential=body.sequential)
+    assert [e["node_id"] for e in preview["entries"]] == ["art", "one", "two", "three"]
+    run = SimpleNamespace(id="run", user_id="user", project_id="film", graph_json=graph, summary_json=preview)
+    rows = {n["id"]: SimpleNamespace(id="r" + n["id"], node_id=n["id"], status="pending",
+                                      task_id=None, asset_ids=[], result_json={}) for n in graph["nodes"]}
+    calls = []
+
+    class Session:
+        async def get(self, _model, key):
+            return SimpleNamespace(id=key)
+
+        async def execute(self, _statement):
+            return SimpleNamespace(rowcount=1, scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    async def create_task(_session, _user, **kwargs):
+        calls.append(kwargs["payload"]["canvas_node_id"])
+        return SimpleNamespace(id="task-" + calls[-1])
+
+    async def tick():
+        await runtime._start_runnable_nodes(Session(), run, list(rows.values()))
+
+    monkeypatch.setattr(runtime.task_svc, "create_task", create_task)
+    await tick()
+    await tick()
+    assert calls == ["art"]
+    rows["art"].status = "succeeded"
+    await tick()
+    assert calls == ["art", "one"]
+    rows["one"].status = "succeeded"
+    await tick()
+    assert calls == ["art", "one", "two"]
+    rows["two"].status = outcome
+    await tick()
+    assert rows["three"].status == "blocked" and "two" in rows["three"].blocking_reason
+    assert rows["one"].status == "succeeded"
+    assert calls == ["art", "one", "two"]
+
+    # 关闭逐镜生成时仍能同时运行独立分支。
+    run.summary_json = build_preview(graph, target_node_id=None, target_node_ids=["two", "three"], all_nodes=False)
+    rows = {k: rows[k] for k in ("two", "three")}
+    for row in rows.values():
+        row.status, row.task_id = "pending", None
+    calls.clear()
+    await tick()
+    assert set(calls) == {"two", "three"}
+
+
+@pytest.mark.asyncio
+async def test_sequence_retry_does_not_charge_for_a_changed_upstream(monkeypatch):
+    from app.services import canvas_runtime as runtime
+
+    async def no_cache(*args):
+        return {}
+
+    monkeypatch.setattr(runtime, "latest_successful_nodes", no_cache)
+    with pytest.raises(ValueError, match="上游"):
+        await runtime.create_run(
+            None, user=SimpleNamespace(id="u"), project=SimpleNamespace(id="p"),
+            revision=6, graph=_shots(), target_node_id="one", target_node_ids=["one", "two"],
+            all_nodes=False, sequential=True, retry_node_ids={"one", "two"},
+        )
+
 def test_batch_preview_covers_every_target_branch() -> None:
     preview = build_preview(
         _two_branch_graph(),

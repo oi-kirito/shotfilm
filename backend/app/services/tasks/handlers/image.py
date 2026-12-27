@@ -16,6 +16,7 @@ from app.services.ark import generate_image, get_ark_client
 from app.services import storage
 from app.services.tasks.context import HandlerError, TaskContext, TaskOutcome
 from app.services.tasks.handlers._shared import (
+    check_canvas_model,
     fail_outcome,
     friendly_error,
     image_pixel_size,
@@ -71,12 +72,13 @@ class ImageGenerate:
         )
 
         entry = await pick_model(ctx, "image_generation")
+        client = get_ark_client(entry.provider_key)
+        check_canvas_model(ctx, entry, client)
         size = size_for(ctx.param("size"), ctx.param("ratio"))
         tier = ctx.param("size") or "2K"
         ratio = ctx.param("ratio")
         refs = await ref_urls(ctx)
         model_ = entry.upstream_model
-        client = get_ark_client(entry.provider_key)
         protocol = image_protocol_of(entry)
         live_upstream = bool(getattr(client, "enabled", False))
         expected = expected_image_seconds(

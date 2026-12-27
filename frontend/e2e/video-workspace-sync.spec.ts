@@ -1,10 +1,12 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
+import type { Clip } from '../src/lib/types'
+import { silentTrack } from './silentTrack'
 
 const payload = { project_id: 'film', episode_id: 'ep' }
 const task = { id: 'job', domain: 'comic', task_type: 'generate_clip_prompt', status: 'running',
   payload: { ...payload, clip_ids: ['c', 'next'] }, result: { done_ids: [] as string[] } }
 const clip = { id: 'c', index: 1, source_segment_ids: ['f'], prompt: '旧镜头', version: 1, render_version_count: 0,
-  duration_sec: 4, shots: [], referenced_asset_ids: [] }
+  duration_sec: 4, shots: [] as Clip['shots'], referenced_asset_ids: [] }
 
 async function workspace(page: Page, tasks: unknown[] = []) {
   await page.addInitScript(() => localStorage.setItem('sf_token', 'ui-test'))
@@ -27,6 +29,428 @@ async function workspace(page: Page, tasks: unknown[] = []) {
 
 const poll = (page: Page) => page.evaluate(() => { document.dispatchEvent(new Event('visibilitychange')) })
 const editor = (page: Page) => page.getByRole('textbox', { name: '视频提示词' })
+
+const sheetWorkflow = '6b8d5cd7-5861-4e53-9235-b80fc232f892'
+const codexImage = 'codex-local:codex-image'
+
+async function assetModelPage(page: Page, imageModel: string, many = false) {
+  await workspace(page)
+  const images = [
+    { name: 'Codex 文生图', model_str: codexImage, provider: '本机 Codex', provider_key: 'codex-local', available: true },
+    { name: '示例图像', model_str: 'demo:image', provider: '示例服务', provider_key: 'demo', available: true, is_winner: true },
+    ...Array.from({ length: many ? 14 : 0 }, (_, i) => ({
+      name: '图像 ' + i, model_str: 'vendor' + i + ':image', provider: '出图服务 ' + i, provider_key: 'vendor' + i, available: true,
+    })),
+    ...Array.from({ length: many ? 24 : 0 }, (_, i) => ({
+      name: '备选 ' + i, model_str: 'vendor0:image' + i, provider: '出图服务 0', provider_key: 'vendor0', available: true,
+    })),
+  ]
+  const assets = ['林逸', '麻子脸'].map((name, i) => ({
+    id: 'actor' + i, kind: 'character', name, prompt: '旅客', image_url: '/comic-styles/cinematic-realism.webp',
+  }))
+  const project = { id: 'film', title: '列车', config: { stage: 'assets', image_model: imageModel } }
+  const requests: string[] = []
+  await page.route('**/projects/film', async r => {
+    if (r.request().method() === 'PATCH') Object.assign(project.config, r.request().postDataJSON().config)
+    await r.fulfill({ json: { project } })
+  })
+  await page.route(/\/models\/available\?.*scene=image_generation/, r => r.fulfill({ json: { models: images } }))
+  await page.route('**/comfy/workflows', r => r.fulfill({ json: { items: [
+    { id: sheetWorkflow, output_type: 'image', name: '本地 Krea2', enabled: true },
+  ] } }))
+  await page.route('**/projects/film/assets', r => r.fulfill({ json: { items: assets } }))
+  await page.route('**/projects/film/assets/*/generate*', r => {
+    requests.push(r.request().url())
+    return r.fulfill({ json: {} })
+  })
+  await page.goto('/comic/film?episode=ep')
+  const panel = page.locator('.sh-side .sh-pill-model .mp-trigger')
+  await expect(panel).toBeAttached({ timeout: 3500 })
+  const open = async () => {
+    await page.getByRole('button', { name: '项目设置' }).click()
+    const dialog = page.getByRole('dialog', { name: '项目设置' })
+    await dialog.locator('.sf-field').filter({ has: page.getByText('生图模型', { exact: true }) }).locator('.mp-trigger').click()
+    return dialog
+  }
+  return { panel, open, requests, project }
+}
+
+test('project image selection drives regeneration even with a previously preferred local character sheet', async ({ page }) => {
+  await page.setViewportSize({ width: 1408, height: 655 })
+  await page.addInitScript(() => localStorage.setItem('shotfilm.characterSheet.film', 'on'))
+  const { panel, open, requests, project } = await assetModelPage(page, 'demo:image')
+  const settings = await open()
+  await page.locator('[data-vendor="codex-local"]').click()
+  await page.locator('.mp-layer.is-sub').getByText('Codex 文生图', { exact: true }).click()
+  await expect.poll(() => project.config.image_model).toBe(codexImage)
+  await settings.getByRole('button', { name: '完成' }).click()
+  const card = page.locator('.sh-acard').filter({ hasText: '麻子脸' })
+  await card.getByRole('button', { name: '重新生成' }).click()
+  const confirm = page.locator('.sf-ask-tt')
+  await expect(confirm).toContainText('Codex 文生图', { timeout: 2000 })
+  await expect(confirm).not.toContainText('Krea2')
+  await page.locator('.sf-ask-foot').getByRole('button', { name: '重新生成' }).click()
+  await expect.poll(() => requests.length).toBe(1)
+  expect(new URL(requests[0]).searchParams.get('model_str')).toBe(codexImage)
+  await page.reload()
+  await expect(panel).toContainText('Codex 文生图')
+  await card.getByRole('button', { name: '重新生成' }).click()
+  await expect(confirm).toContainText('Codex 文生图')
+  await page.locator('.sf-ask-foot').getByText('取消').click()
+  expect(requests).toHaveLength(1)
+})
+
+test('project model picker can scroll vendors and their lists without snapping back or scrolling settings', async ({ page }) => {
+  await page.setViewportSize({ width: 1408, height: 655 })
+  const { open } = await assetModelPage(page, codexImage, true)
+  const settings = await open()
+  const list = page.getByRole('menu', { name: '选择模型厂商' })
+  const body = settings.locator('.sf-modal-body')
+  await expect(list).toBeVisible()
+  const y = await body.evaluate(el => el.scrollTop)
+  const stayScrolled = async (el: Locator) => {
+    await el.hover()
+    await page.mouse.wheel(0, 2000)
+    await expect.poll(() => el.evaluate(e => e.scrollHeight - e.clientHeight - e.scrollTop), { timeout: 1900 }).toBeLessThan(2)
+    await el.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
+    expect(await el.evaluate(e => e.scrollTop)).toBeGreaterThan(70)
+  }
+  await stayScrolled(list)
+  await expect(list.locator('[data-vendor]').last()).toBeInViewport({ ratio: 0.9 })
+  await list.locator('[data-vendor="vendor0"]').click()
+  const options = page.getByRole('listbox', { name: '出图服务 0 的模型' })
+  await stayScrolled(options)
+  await expect(options.getByText('备选 23', { exact: true })).toBeInViewport({ ratio: 0.9 })
+  expect(await body.evaluate(el => el.scrollTop)).toBe(y)
+  await options.getByText('备选 23', { exact: true }).click()
+  await expect(list).toBeHidden()
+})
+
+test('project image choice finishes saving before batch generation and one click on Done is enough', async ({ page }) => {
+  const { panel, open } = await assetModelPage(page, 'demo:image')
+  let release!: () => void
+  const wait = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/projects/film', async r => {
+    if (r.request().method() === 'PATCH') await wait
+    return r.fallback()
+  })
+  const settings = await open()
+  await page.locator('[data-vendor="codex-local"]').click()
+  await page.locator('.mp-layer.is-sub').getByText('Codex 文生图', { exact: true }).click()
+  try {
+    await settings.getByRole('button', { name: '完成' }).click()
+    await expect(settings.getByText(/正在保存生图模型/).first()).toBeVisible({ timeout: 1200 })
+    await page.keyboard.press('Escape')
+    await expect(settings).toBeVisible()
+  } finally {
+    release()
+  }
+  await expect(settings).toBeHidden()
+  await expect(panel).toContainText('Codex 文生图')
+  const batches: unknown[] = []
+  await page.route('**/projects/film/assets/regenerate', r => {
+    batches.push(r.request().postDataJSON())
+    return r.fulfill({ json: {} })
+  })
+  await page.getByRole('button', { name: '全选', exact: true }).click()
+  await page.getByRole('button', { name: '生成所选' }).click()
+  await expect(page.locator('.sf-ask-tt')).toContainText('Codex 文生图')
+  await page.locator('.sf-ask-foot').getByText('开始生成').click()
+  await expect.poll(() => batches).toEqual([{ asset_ids: ['actor0', 'actor1'], model_str: codexImage }])
+})
+
+test('project image choice reports a failed save and restores the last model', async ({ page }) => {
+  const { panel, open, project } = await assetModelPage(page, codexImage)
+  await page.route('**/projects/film', r => r.request().method() === 'PATCH'
+    ? r.fulfill({ status: 409, json: { detail: '保存冲突' } }) : r.fallback())
+  const settings = await open()
+  await page.locator('[data-vendor="demo"]').click()
+  await page.locator('.mp-layer.is-sub').getByText('示例图像', { exact: true }).click()
+  await expect(page.getByText(/这项设置没保存上/).first()).toBeVisible()
+  await expect(settings.locator('.mp-trigger').filter({ hasText: 'Codex 文生图' })).toBeVisible()
+  await settings.getByRole('button', { name: '完成' }).click()
+  await expect(panel).toContainText('Codex 文生图')
+  expect(project.config.image_model).toBe(codexImage)
+})
+
+test('project model picker leaves several rows reachable in a short landscape window', async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 320 })
+  const { open } = await assetModelPage(page, codexImage, true)
+  const settings = await open()
+  const list = page.getByRole('menu', { name: '选择模型厂商' })
+  await expect(list).toBeVisible()
+  expect(await list.evaluate(el => el.clientHeight)).toBeGreaterThanOrEqual(120)
+  await list.locator('[data-vendor="vendor0"]').click()
+  const options = page.getByRole('listbox', { name: '出图服务 0 的模型' })
+  await expect(options).toBeVisible()
+  expect(await options.evaluate(el => el.clientHeight)).toBeGreaterThanOrEqual(120)
+  await page.keyboard.press('ArrowUp')
+  await expect(options.getByText('备选 23', { exact: true })).toBeInViewport()
+  await page.keyboard.press('Escape')
+  await expect(list).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(list).toBeHidden()
+  await expect(settings).toBeVisible()
+})
+
+test('project image selection keeps a deliberate character-only workflow visible and reversible', async ({ page }) => {
+  const { panel, project, requests } = await assetModelPage(page, codexImage)
+  await panel.click()
+  await page.locator('[data-vendor="__comfy"]').click()
+  await page.locator('.mp-layer.is-sub').getByText('本地 Krea2', { exact: true }).click()
+  await expect(panel).toContainText('本地 Krea2')
+  await page.reload()
+  await expect(panel).toContainText('本地 Krea2')
+  expect(project.config.image_model).toBe(codexImage)
+  const card = page.locator('.sh-acard').filter({ hasText: '麻子脸' })
+  await card.getByRole('button', { name: '重新生成' }).click()
+  await expect(page.locator('.sf-ask-tt')).toContainText('本地 Krea2')
+  await page.locator('.sf-ask-foot').getByText('取消').click()
+  await page.getByRole('button', { name: '项目设置' }).click()
+  await page.getByRole('button', { name: '角色也用项目模型' }).click()
+  await page.getByRole('dialog', { name: '项目设置' }).getByRole('button', { name: '完成' }).click()
+  await expect(panel).toContainText('Codex 文生图')
+  await page.reload()
+  await expect(panel).toContainText('Codex 文生图')
+  await card.getByRole('button', { name: '重新生成' }).click()
+  await expect(page.locator('.sf-ask-tt')).toContainText('Codex 文生图')
+  expect(requests).toHaveLength(0)
+})
+
+test('project image choice in the asset panel returns to the last saved value after a failed switch', async ({ page }) => {
+  const { panel, project, requests } = await assetModelPage(page, 'demo:image')
+  await panel.click()
+  await page.locator('[data-vendor="codex-local"]').click()
+  await page.locator('.mp-layer.is-sub').getByText('Codex 文生图', { exact: true }).click()
+  await expect.poll(() => project.config.image_model).toBe(codexImage)
+  await page.route('**/projects/film', r => r.request().method() === 'PATCH'
+    ? r.fulfill({ status: 409, json: { detail: '保存冲突' } }) : r.fallback())
+  await panel.click()
+  await page.locator('[data-vendor="demo"]').click()
+  await page.locator('.mp-layer.is-sub').getByText('示例图像', { exact: true }).click()
+  await expect(panel).toContainText('Codex 文生图', { timeout: 2000 })
+  await page.locator('.sh-acard').filter({ hasText: '麻子脸' }).getByRole('button', { name: '重新生成' }).click()
+  await expect(page.locator('.sf-ask-tt')).toContainText('Codex 文生图')
+  expect(requests).toHaveLength(0)
+})
+
+test('project image choice can follow the service default without pinning it to a workflow', async ({ page }) => {
+  const { panel, requests, project } = await assetModelPage(page, '')
+  await expect(panel).toContainText('示例图像', { timeout: 2500 })
+  await page.locator('.sh-acard').filter({ hasText: '麻子脸' }).getByRole('button', { name: '重新生成' }).click()
+  await expect(page.locator('.sf-ask-tt')).toContainText('默认 · 示例图像')
+  await page.locator('.sf-ask-foot').getByText('重新生成').click()
+  await expect.poll(() => requests.length).toBe(1)
+  expect(new URL(requests[0]).searchParams.has('model_str')).toBe(false)
+  expect(project.config.image_model).toBe('')
+})
+
+test('workspace assistant keeps the first click during a slow page load', async ({ page }) => {
+  await workspace(page)
+  let resume!: () => void
+  const blocked = new Promise<void>(resolve => { resume = resolve })
+  await page.route(/\/ComicWorkspace(?:-[\w-]+\.js|\.tsx)(?:\?.*)?$/, async route => {
+    await blocked
+    await route.continue()
+  })
+  await page.goto('/comic/film?episode=ep', { waitUntil: 'domcontentloaded' })
+  const button = page.getByRole('button', { name: 'AI 助手', exact: true })
+  try {
+    await button.click()
+    await expect(page.getByTitle(/更多操作（复制/)).toHaveCount(0)
+  } finally {
+    resume()
+  }
+  await expect(page.getByRole('textbox', { name: '给 AI 助手的消息' })).toBeVisible({ timeout: 5000 })
+  await expect(button).toHaveAttribute('aria-pressed', 'true')
+})
+
+test('shot feedback preserves the complete note on validation or network failure and uses the right stage', async ({ page }) => {
+  const state = await workspace(page)
+  state.clip = { ...clip, shots: [{ visual_content: '车窗外下起雨。' }] }
+  const submitted: unknown[] = []
+  await page.route('**/projects/film/qa-candidates', route => {
+    submitted.push(route.request().postDataJSON())
+    return submitted.length === 1
+      ? route.fulfill({ status: 500, json: { detail: '暂时无法记录' } })
+      : route.fulfill({ json: { candidate: { status: 'pending' } } })
+  })
+  await page.goto('/comic/film?episode=ep')
+  const more = page.getByTitle(/更多操作（复制/)
+  await more.click()
+  await page.getByRole('option', { name: '记录问题（分镜）' }).click()
+  const modal = page.getByRole('dialog', { name: '记录问题' })
+  const note = modal.getByRole('textbox', { name: '问题在哪里' })
+  await note.fill('长'.repeat(201))
+  await expect(modal).toContainText('超出 1 字')
+  await expect(modal.getByRole('button', { name: '提交', exact: true })).toBeDisabled()
+  const text = '内心独白时画面中的角色也跟着说话'
+  await note.fill(text)
+  await note.press('Control+Enter')
+  await expect(modal.getByRole('alert')).toBeVisible()
+  await expect(note).toHaveValue(text)
+  await note.press('Control+Enter')
+  await expect(modal).toBeHidden()
+  const issue = { note: text, stage: 'shots', kind: 'issue' }
+  expect(submitted).toEqual([issue, issue])
+  await page.getByRole('button', { name: '完整提示词', exact: true }).click()
+  await more.click()
+  await page.getByRole('option', { name: '存为满意做法', exact: true }).click()
+  await page.getByRole('textbox', { name: '好在哪里' }).fill('只给当前说话人特写')
+  await page.getByRole('dialog', { name: '存为满意做法' }).getByRole('button', { name: '提交', exact: true }).click()
+  await expect.poll(() => submitted[2]).toEqual({ note: '只给当前说话人特写', stage: 'clip', kind: 'good' })
+})
+
+test('Jianying export follows the flat status response, explains missing clips and can save again after cancel', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 })
+  await workspace(page)
+  await page.addInitScript(() => {
+    let cancelled = false
+    Object.defineProperty(window, 'showSaveFilePicker', { value: async () => {
+      if (!cancelled) {
+        cancelled = true
+        throw new DOMException('cancel', 'AbortError')
+      }
+      return { createWritable: async () => ({ write: async () => {}, close: async () => {} }) }
+    } })
+  })
+  let starts = 0, polls = 0, downloads = 0
+  const job = { id: 'draft', title: '灯光 - 第1集', message: '正在打包…', percent: 85, done: false }
+  await page.route('**/episodes/ep/jianying-export', r => {
+    starts++
+    return r.fulfill({ json: { job } })
+  })
+  await page.route('**/jianying-export/jobs/draft', r => r.fulfill({ json: ++polls === 1 ? job : {
+    ...job, done: true, message: '已生成', filename: '灯光.zip', missing: [{ index: 2, reason: '未出片' }], stale: [1],
+    clip_count: 1, duration_sec: 5.7,
+  } }))
+  await page.route('**/jianying-export/jobs/draft/file', r => {
+    downloads++
+    return r.fulfill({ body: 'ZIP', contentType: 'application/zip' })
+  })
+  await page.goto('/comic/film?episode=ep')
+  await page.getByTitle('导出', { exact: true }).click()
+  await page.getByRole('option', { name: /导出剪映草稿/ }).click()
+  const dialog = page.getByRole('dialog', { name: '导出剪映草稿' })
+  await expect(dialog.getByRole('progressbar')).toHaveAttribute('value', '85')
+  await expect(dialog).toContainText('片段 02')
+  await expect(dialog).toContainText('未出片')
+  await expect(dialog).toContainText('片段 01 使用旧版成片')
+  await expect(dialog.getByRole('status')).toContainText('1 个片段 · 5.7 秒')
+  await expect(dialog).toContainText('不含视频文件')
+  const save = dialog.getByRole('button', { name: '保存草稿' })
+  await save.click()
+  await expect(dialog).toContainText('已取消保存')
+  expect(downloads).toBe(0)
+  await save.click()
+  await expect(dialog).toBeHidden()
+  expect([starts, downloads]).toEqual([1, 1])
+})
+
+test('closing export stops polling, and failed exports keep their reason without downloading', async ({ page }) => {
+  await workspace(page)
+  let starts = 0, polls = 0
+  await page.route('**/episodes/ep/jianying-export', r => r.fulfill({ json: { job: { id: String(++starts) } } }))
+  await page.route('**/jianying-export/jobs/*', r => {
+    polls++
+    return r.fulfill({ json: starts === 1
+      ? { id: '1', done: false, message: '正在收集片段…', percent: 10 }
+      : { id: '2', done: true, error: '这一集没有可用的片段成片' } })
+  })
+  await page.goto('/comic/film?episode=ep')
+  const open = async () => {
+    await page.getByTitle('导出', { exact: true }).click()
+    await page.getByRole('option', { name: /导出剪映草稿/ }).click()
+  }
+  await open()
+  const dialog = page.getByRole('dialog', { name: '导出剪映草稿' })
+  await expect(dialog).toContainText('正在收集片段')
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  await open()
+  await expect(dialog.getByRole('alert')).toContainText('这一集没有可用的片段成片')
+  await expect(dialog.getByText('保存草稿')).toHaveCount(0)
+  expect(polls).toBe(2)
+})
+
+test('long shot lists keep model controls in reach on a laptop and the player usable in landscape', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 })
+  await workspace(page)
+  const assets = Array.from({ length: 9 }, (_, i) => ({
+    id: 'a' + i, kind: 'character', name: '乘客' + i, image_url: '/comic-styles/cinematic-realism.webp',
+  }))
+  const shots = assets.map(a => ({ visual_content: a.name + '起身。' }))
+  await page.route('**/projects/film/assets', r => r.fulfill({ json: { items: assets } }))
+  await page.route('**/episodes/ep/fragments', r => r.fulfill({ json: {
+    episode: { id: 'ep', index: 1 }, items: [{ ...payload, id: 'f', index: 1, clip_id: 'c', clip_index: 1 }],
+    clips: [{ ...clip, shots, referenced_asset_ids: assets.map(a => a.id) }],
+  } }))
+  await page.goto('/comic/film?episode=ep')
+  await expect(page.locator('.sh-ref-grid .filled')).toHaveCount(9)
+  const bar = page.locator('.sh-ed-bar')
+  await expect(bar).toBeInViewport({ ratio: 0.99 })
+  await page.locator('.sh-shot').last().scrollIntoViewIfNeeded()
+  await expect(page.locator('.sh-ed-title')).toBeInViewport({ ratio: 0.99 })
+  await expect(bar).toBeInViewport({ ratio: 0.99 })
+  await page.setViewportSize({ width: 844, height: 390 })
+  const player = page.locator('.sf-preview-column .sf-player').first()
+  await expect.poll(async () => (await player.boundingBox())?.height ?? 0).toBeGreaterThan(150)
+  await bar.scrollIntoViewIfNeeded()
+  await expect(bar).toBeInViewport({ ratio: 0.99 })
+  const generate = page.getByRole('button', { name: '生成视频', exact: true })
+  await generate.scrollIntoViewIfNeeded()
+  await expect(generate).toBeInViewport({ ratio: 0.99 })
+})
+
+test('shot cast remains reachable on small screens and saves before video submission', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await workspace(page)
+  const names = ['站长', '一位穿浅色外套推着餐车的乘务员', '乘客', '学生', '检票员', '旅客', '司机']
+  const assets = names.map((name, i) => ({ id: 'a' + i, kind: 'character', name,
+    image_url: '/comic-styles/cinematic-realism.webp', status: 'ready', episode_indexes: [1] }))
+  const episode = { id: 'ep', project_id: 'film', index: 1 }
+  const frag = { ...payload, id: 'f', index: 1, clip_id: 'c', clip_index: 1, body: '站长回头。' }
+  let finish!: () => void
+  const delay = new Promise<void>(resolve => { finish = resolve })
+  let renders = 0
+  await page.route('**/projects/film/assets', r => r.fulfill({ json: { items: assets } }))
+  await page.route('**/episodes/ep/fragments', r => r.fulfill({ json: {
+    episode, items: [frag], clips: [{ ...clip, shots: [{ visual_content: frag.body, sound_environment: ['雨声'] }] }],
+  } }))
+  await page.route('**/episodes/ep/fragments/f', async r => {
+    await delay
+    return r.fulfill({ json: { fragment: { ...frag, ...r.request().postDataJSON() } } })
+  })
+  await page.route('**/episodes/ep/fragments/f/render', r => {
+    renders++
+    return r.fulfill({ json: { task: { ...task, task_type: 'render_fragment' } } })
+  })
+  await page.goto('/comic/film?episode=ep')
+  const row = page.locator('.sh-shotchar-row')
+  const trigger = row.getByRole('button', { name: /选角色/ })
+  await trigger.click()
+  const picker = row.getByRole('group', { name: '本镜角色参考' })
+  const choice = picker.getByRole('button', { name: names[1] })
+  await expect(choice).toBeInViewport({ ratio: 0.98 })
+  expect(await picker.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+  await choice.press('Escape')
+  await expect(trigger).toBeFocused()
+  await trigger.click()
+  await choice.click()
+  const generate = page.getByRole('button', { name: '生成视频', exact: true })
+  try {
+    await expect(row.getByRole('status')).toContainText('保存中')
+    await expect(generate).toBeDisabled()
+  } finally {
+    finish()
+  }
+  await expect(choice).toHaveAttribute('aria-pressed', 'true')
+  await choice.press('Escape')
+  await expect(row).toContainText(names[1])
+  await expect(generate).toBeEnabled()
+  await generate.click()
+  await expect.poll(() => renders).toBe(1)
+})
 
 test('dialogue timing hints leave room to edit and clear after shortening a saved draft', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 800 })
@@ -219,12 +643,13 @@ test('an unrendered clip with version counts needs no second clip list or video 
   expect(extra).toEqual([])
 })
 
-async function withThreeClips(page: Page, withCurrent = true) {
+async function withThreeClips(page: Page, withCurrent = true, staleIndex = 0, missingIndex = 0) {
   await workspace(page)
   const episode = { id: 'ep', project_id: 'film', index: 1, title: '开场' }
   const items = [1, 2, 3].map(i => ({ ...payload, id: 'f' + i, index: i, clip_index: i, clip_id: 'c' + i, duration_sec: 4 }))
   const clips = items.map(f => ({ ...clip, id: f.clip_id, index: f.index, source_segment_ids: [f.id],
-    video_url: withCurrent ? '/static/' + f.clip_id + '.mp4' : null, render_version_count: 4 - f.index }))
+    prompt_stale: f.index === staleIndex,
+    video_url: withCurrent && f.index !== missingIndex ? '/static/' + f.clip_id + '.mp4' : null, render_version_count: 4 - f.index }))
   await page.route('**/episodes/ep/fragments', route => route.fulfill({ json: { episode, items, clips } }))
   await page.route('**/clips/*/render-versions', route => {
     const current = clips.find(c => route.request().url().includes('/' + c.id + '/'))!
@@ -233,7 +658,222 @@ async function withThreeClips(page: Page, withCurrent = true) {
     }))
     return route.fulfill({ json: { items: [{ id: null, is_current: true, video_url: current.video_url }, ...versions] } })
   })
+  return clips
 }
+
+test('picture check shows the model order and skipped reasons with an accessible preview, without generation', async ({ page }) => {
+  await workspace(page)
+  const items = [
+    { id: 'coat', kind: 'character', name: '青禾', url: '/static/coat.png', look: '风衣', pinned: true },
+    { id: 'train', kind: 'scene', name: '火车硬座车厢', url: '/static/train.png' },
+  ]
+  const skipped = [
+    { id: 'old', kind: 'scene', name: '老屋', url: '/static/old.png', reason: '与本段分镜场景不符' },
+    { id: 'ticket', kind: 'prop', name: '车票', url: '', reason: '缺图，请先补充素材' },
+  ]
+  const calls: string[] = []
+  await page.route('**/clips/c/picture-check**', r => {
+    calls.push(r.request().method())
+    return r.fulfill({ json: { model: '本机多参考', numbered: true, frame: 'manual', frame_slot: true,
+      capacity: 4, extras: 1, selected: items, skipped } })
+  })
+  await page.route('**/static/**', r => r.fulfill({ contentType: 'image/svg+xml',
+    body: '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300"><rect width="600" height="300" fill="#689"/></svg>' }))
+  const posts: string[] = []
+  page.on('request', r => { if (r.method() === 'POST' && r.url().endsWith('/render')) posts.push(r.url()) })
+  await page.goto('/comic/film?episode=ep')
+  const open = page.getByRole('button', { name: '核对图片与造型' })
+  await expect(open).toBeVisible({ timeout: 4000 })
+  expect(calls).toEqual([])
+  await open.click()
+  const dialog = page.getByRole('dialog', { name: /图片核对.*片段 01/ })
+  await expect(dialog).toContainText('本机多参考')
+  await expect(dialog).toContainText('手动首帧占用图 1')
+  const actor = dialog.getByRole('button', { name: /图 2.*青禾/ })
+  await expect(actor).toHaveAttribute('aria-pressed', 'true')
+  await expect(dialog).toContainText('风衣')
+  await expect(dialog).toContainText('分镜指定')
+  await dialog.getByRole('button', { name: '放大参考图' }).click()
+  await expect(dialog.getByRole('button', { name: '还原参考图' })).toBeVisible()
+  await actor.press('ArrowDown')
+  await expect(dialog.getByRole('button', { name: /图 3.*火车硬座车厢/ })).toBeFocused()
+  await expect(dialog.getByRole('button', { name: '放大参考图' })).toBeVisible()
+  await expect(dialog).toContainText('与本段分镜场景不符')
+  await dialog.getByRole('button', { name: /车票.*缺图/ }).click()
+  await expect(dialog.getByRole('button', { name: '去补素材' })).toBeVisible()
+  for (const [width, height] of [[390, 844], [320, 568], [568, 320], [740, 360], [1280, 720]]) {
+    await page.setViewportSize({ width, height })
+    await expect(dialog).toBeInViewport({ ratio: 0.99 })
+    await expect(dialog.getByRole('button', { name: '去补素材' })).toBeInViewport({ ratio: 0.96 })
+    expect(await dialog.locator('.sh-pic-preview').evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1)
+    expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  }
+  await page.keyboard.press('Escape')
+  await expect(open).toBeFocused()
+  expect(calls).toEqual(['GET'])
+  expect(posts).toEqual([])
+})
+
+test('picture check recovers after a failed read and makes an empty plan actionable', async ({ page }) => {
+  await workspace(page)
+  let count = 0
+  await page.route('**/clips/c/picture-check**', r => ++count === 1
+    ? r.fulfill({ status: 503, json: { detail: '请稍后再试' } })
+    : r.fulfill({ json: { model: '', selected: [], skipped: [], frame: '', extras: 0 } }))
+  await page.goto('/comic/film?episode=ep')
+  await page.getByRole('button', { name: '核对图片与造型' }).click({ timeout: 3600 })
+  const dialog = page.getByRole('dialog', { name: /图片核对/ })
+  await dialog.getByRole('button', { name: '重新核对' }).click()
+  await expect(dialog).toContainText('本段还没有参考素材')
+  await dialog.getByRole('button', { name: '返回编辑' }).click()
+  await expect(dialog).not.toBeVisible()
+  expect(count).toBe(2)
+})
+
+test('picture check explains a pending backend update without hiding a custom 404', async ({ page }) => {
+  await workspace(page)
+  let requests = 0
+  await page.route('**/clips/c/picture-check**', r => r.fulfill({ status: 404,
+    json: { detail: ++requests === 1 ? 'Not Found' : '所选视频工作流不可用，请重新选择。' } }))
+  await page.goto('/comic/film?episode=ep')
+  await page.getByRole('button', { name: '核对图片与造型' }).click()
+  const dialog = page.getByRole('dialog', { name: /图片核对/ })
+  await expect(dialog).toContainText('重启后端', { timeout: 2000 })
+  await dialog.getByRole('button', { name: '重新核对' }).click()
+  await expect(dialog).toContainText('所选视频工作流不可用')
+  await expect(dialog).not.toContainText('重启后端')
+})
+
+async function withPartialReferences(page: Page) {
+  await workspace(page)
+  await page.route('**/projects/film/stage', route => route.fulfill({
+    json: { project: { id: 'film', title: '灯光', config: { stage: route.request().postDataJSON().stage } } },
+  }))
+  const assets = [
+    { id: 'scene', kind: 'scene', name: '站台', image_url: '/static/train.jpg', status: 'ready' },
+    { id: 'actor', kind: 'character', name: '青禾', image_url: null, status: 'pending',
+      looks: [{ id: 'coat', url: '/static/coat.png', label: '风衣', source: 'upload', at: 2 }] },
+    { id: 'bag', kind: 'prop', name: '行李箱', image_url: null, status: 'pending' },
+  ]
+  await page.route('**/projects/film/assets', route => route.fulfill({ json: { items: assets } }))
+  const items = [1, 2, 3].map(i => ({ ...payload, id: 'f' + i, index: i, clip_index: i, clip_id: 'c' + i,
+    duration_sec: 4, character_asset_ids: i === 1 ? ['actor'] : [] }))
+  const clips = items.map(f => ({ ...clip, id: f.clip_id, index: f.index, source_segment_ids: [f.id],
+    asset_looks: f.index === 3 ? { actor: { look: 'coat', url: '/static/coat.png' } } : {},
+    referenced_asset_ids: f.index === 3 ? ['actor'] : f.index === 2 ? ['scene', 'bag'] : ['scene'] }))
+  await page.route('**/episodes/ep/fragments', route => route.fulfill({ json: { episode: { id: 'ep', index: 1 }, items, clips } }))
+  const renders: string[] = []
+  page.on('request', req => { if (req.url().endsWith('/render')) renders.push(req.url()) })
+  await page.goto('/comic/film?episode=ep')
+  await expect(editor(page)).toHaveText(clip.prompt)
+  const toggle = page.locator('.sh-tl-toggle')
+  if (await toggle.locator('input').isChecked()) await toggle.click()
+  return { renders, toggle, run: page.getByRole('button', { name: '生成视频', exact: true }), ask: page.locator('.sf-ask-mask') }
+}
+
+test('picture check traces one identity across gaps and can locate a pinned or changed look without another request', async ({ page }) => {
+  const { renders } = await withPartialReferences(page)
+  const calls: string[] = []
+  await page.route('**/clips/c1/picture-check**', r => {
+    calls.push(r.request().method())
+    return r.fulfill({ json: { model: 'H3', numbered: true, capacity: 4, frame: '', frame_slot: false, extras: 0,
+      selected: [{ id: 'scene', name: '站台', kind: 'scene', url: '/static/train.jpg' }],
+      skipped: [{ id: 'actor', name: '青禾', kind: 'character', url: '', reason: '缺图，请先补充素材', pinned: true }] } })
+  })
+  await page.getByRole('button', { name: '核对图片与造型' }).click()
+  const dialog = page.getByRole('dialog', { name: /图片核对/ })
+  const trace = dialog.getByRole('button', { name: /本集引用.*2 段/ })
+  await expect(trace).toBeVisible({ timeout: 2400 })
+  await trace.click()
+  const usages = dialog.getByRole('group', { name: '本集素材引用' })
+  await expect(usages).toContainText('片段 02')
+  await expect(usages).not.toContainText('片段 03')
+  await dialog.getByRole('button', { name: /返回本段/ }).click()
+  await dialog.getByRole('button', { name: /青禾.*缺图/ }).click()
+  await trace.click()
+  await expect(usages).not.toContainText('片段 02')
+  await expect(usages).toContainText('片段 03')
+  await usages.getByRole('button', { name: /片段 01/ }).focus()
+  await page.keyboard.press('ArrowDown')
+  await expect(usages.getByRole('button', { name: /片段 03.*风衣/ })).toBeFocused()
+  const go = dialog.getByRole('button', { name: '定位片段 03' })
+  for (const [width, height] of [[320, 568], [568, 320], [1280, 720]]) {
+    await page.setViewportSize({ width, height })
+    await expect(go).toBeInViewport({ ratio: 0.98 })
+    expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  }
+  await go.click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('.sh-tl-picked')).toHaveText('片段 03')
+  expect(calls).toEqual(['GET'])
+  expect(renders).toEqual([])
+})
+
+test('picture check opens a long episode at the current clip and keeps selection visible on keyboard and touch', async ({ page }) => {
+  await workspace(page)
+  const assets = [{ id: 'hero', kind: 'character', name: '小满', image_url: '/static/hero.jpg', status: 'ready' }]
+  await page.route('**/projects/film/assets', route => route.fulfill({ json: { items: assets } }))
+  const items = Array.from({ length: 40 }, (_, i) => ({
+    ...payload, id: 'f' + i, index: i + 1, clip_index: i + 1, clip_id: 'c' + i, duration_sec: 4,
+  }))
+  const clips = items.map(f => ({ ...clip, id: f.clip_id, index: f.index, source_segment_ids: [f.id], referenced_asset_ids: ['hero'] }))
+  await page.route('**/episodes/ep/fragments', r => r.fulfill({ json: { episode: { id: 'ep', index: 1 }, items, clips } }))
+  await page.route('**/clips/c34/picture-check**', r => r.fulfill({ json: { model: 'H3', selected: [
+    { id: 'hero', kind: 'character', name: '小满', url: '/static/hero.jpg' }], skipped: [] } }))
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/comic/film?episode=ep&clip=c34')
+  await page.getByRole('button', { name: '核对图片与造型' }).click()
+  await page.getByRole('button', { name: /本集引用.*40 段/ }).click()
+  const uses = page.getByRole('group', { name: '本集素材引用' })
+  const here = uses.getByRole('button', { name: /片段 35/ })
+  await expect(here).toBeInViewport({ ratio: 0.97, timeout: 2000 })
+  await here.focus()
+  await page.keyboard.press('End')
+  await expect(uses.getByRole('button', { name: /片段 40/ })).toBeFocused()
+  await page.keyboard.press('Home')
+  await expect(uses.getByRole('button', { name: /片段 01/ })).toBeFocused()
+  await page.getByRole('button', { name: /返回本段/ }).click()
+  await page.getByRole('button', { name: /本集引用.*40 段/ }).click()
+  await expect(here).toBeInViewport({ ratio: 0.97 })
+})
+
+test('missing pictures warn before spending on a pinned role and go straight to the right asset', async ({ page }) => {
+  const { run, ask, renders } = await withPartialReferences(page)
+  await run.click()
+  await expect(ask).toContainText('青禾', { timeout: 2400 })
+  await expect(ask).not.toContainText('行李箱')
+  await page.keyboard.press('Escape')
+  await expect(run).toBeEnabled()
+  await run.click()
+  await ask.getByRole('button', { name: '先去补素材' }).click()
+  await expect(page.locator('[data-asset-id="actor"][aria-pressed=true]').first()).toBeInViewport()
+  expect(renders).toEqual([])
+})
+
+test('missing pictures match the actual chain scope and submit once only after confirmation', async ({ page }) => {
+  const { run, ask, toggle, renders } = await withPartialReferences(page)
+  await page.locator('[data-clip-id="c3"] .sf-clip').click({ modifiers: ['Control'] })
+  await run.click()
+  await expect(ask).toContainText('青禾', { timeout: 2400 })
+  await expect(ask).not.toContainText('行李箱')
+  await page.keyboard.press('Escape')
+  await toggle.click()
+  await run.click()
+  await expect(ask).toContainText('片段 02 缺少「行李箱」参考图')
+  await expect(ask).toContainText('片段 01 缺少「青禾」参考图')
+  await expect(ask).not.toContainText('03 缺少')
+  expect(renders).toEqual([])
+  await ask.getByRole('button', { name: '重新生成', exact: true }).click()
+  await expect.poll(() => renders.length).toBe(1)
+})
+
+test('a clip with complete pictures from a selected look still submits in one click', async ({ page }) => {
+  const { run, ask, renders } = await withPartialReferences(page)
+  await page.locator('[data-clip-id="c3"] .sf-clip').click()
+  await run.click()
+  await expect.poll(() => renders.length).toBe(1)
+  await expect(ask).toHaveCount(0)
+})
 
 test('continuous generation confirms the order and submits a single chain from the chosen clip', async ({ page }) => {
   await withThreeClips(page, false)
@@ -243,9 +883,151 @@ test('continuous generation confirms the order and submits a single chain from t
   await expect(page.locator('.sh-tl-picked')).toHaveText('片段 02')
   await page.getByRole('button', { name: '生成视频', exact: true }).click()
   await expect(page.getByText(/按编号逐段出片，失败就停/)).toBeVisible()
+  await expect(page.locator('.sf-player')).toContainText('等待确认')
+  await expect(page.locator('.sh-tl-btn.primary')).toHaveText('待确认')
   const submitted = page.waitForRequest('**/episodes/ep/fragments/f2/render')
   await page.getByRole('button', { name: '出 2 段', exact: true }).click()
   expect((await submitted).postDataJSON()).toMatchObject({ follow_chain: true })
+})
+
+test('dismissing a reference warning stays on the clip while the explicit asset action opens assets', async ({ page }) => {
+  await withThreeClips(page, false)
+  const assets = [{ id: 'scene', kind: 'scene', name: '待补的站台', image_url: null, status: 'pending' }]
+  await page.route('**/projects/film/assets', r => r.fulfill({ json: { items: assets } }))
+  const changes: string[] = []
+  await page.route('**/projects/film/stage', route => {
+    changes.push(route.request().postDataJSON().stage)
+    return route.fulfill({ json: { project: { id: 'film', title: '灯光', config: { stage: 'assets' } } } })
+  })
+  await page.goto('/comic/film?episode=ep&clip=c1')
+  const generate = page.getByRole('button', { name: '生成视频', exact: true })
+  const assetsButton = page.getByRole('button', { name: '先去补素材' })
+  await generate.click()
+  await expect(assetsButton).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(generate).toBeEnabled({ timeout: 2000 })
+  await expect(page.locator('.sh-tl-picked')).toHaveText('片段 01')
+  expect(changes).toEqual([])
+  await generate.click()
+  await page.locator('.sf-ask-mask').click({ position: { x: 6, y: 6 } })
+  await expect(generate).toBeEnabled()
+  expect(changes).toEqual([])
+  await generate.click()
+  await assetsButton.click()
+  await expect(page.locator('.sh-tl-picked')).toHaveCount(0)
+  await expect.poll(() => changes).toEqual(['assets'])
+})
+
+test('continuous preview waits for a rewrite instead of counting old drafts or jumping a selected gap', async ({ page }) => {
+  await withThreeClips(page, false)
+  const writer = { ...task, payload: { ...payload, clip_ids: ['c2'] } }
+  await page.route('**/tasks/active**', r => r.fulfill({ json: { items: [writer] } }))
+  const posts: string[] = []
+  page.on('request', r => { if (r.method() === 'POST' && r.url().endsWith('/render')) posts.push(r.url()) })
+  await page.goto('/comic/film?episode=ep&clip=c1')
+  const generate = page.getByRole('button', { name: '生成视频', exact: true })
+  await generate.click()
+  await expect(page.getByText(/片段 02 正在写提示词.*不会使用旧稿/)).toBeVisible({ timeout: 3000 })
+  await expect(page.getByRole('button', { name: '出 3 段' })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await page.locator('[data-clip-id="c3"] .sf-clip').click({ modifiers: ['Control'] })
+  await expect(generate).toBeDisabled()
+  await expect(generate).toHaveAttribute('title', /片段 02 正在写提示词/)
+  await page.locator('.sh-tl-toggle').click()
+  await expect(generate).toBeEnabled()
+  expect(posts).toEqual([])
+})
+
+test('continuous preview blocks a queued gap but allows the two independent clips', async ({ page }) => {
+  await withThreeClips(page, false)
+  const queued = { ...task, id: 'gap', task_type: 'render_fragment', status: 'pending',
+    payload: { ...payload, fragment_ids: ['f2'], follow_chain: false } }
+  await page.route('**/tasks/active**', r => r.fulfill({ json: { items: [queued] } }))
+  await page.goto('/comic/film?episode=ep&clip=c1')
+  await page.locator('[data-clip-id="c3"] .sf-clip').click({ modifiers: ['Control'] })
+  const generate = page.getByRole('button', { name: '生成视频', exact: true })
+  await expect(generate).toBeDisabled({ timeout: 2600 })
+  await expect(generate).toHaveAttribute('title', /片段 02 正在出片或排队/)
+  await page.locator('.sh-tl-toggle').click()
+  await expect(generate).toBeEnabled()
+})
+
+test('waiting for a rewrite can be stopped without canceling the writer or another video', async ({ page }) => {
+  await withThreeClips(page, false)
+  const writer = { ...task, payload: { ...payload, clip_ids: ['c2'] } }
+  const waiting = { ...task, id: 'batch', task_type: 'render_fragment', status: 'pending',
+    payload: { ...payload, fragment_ids: ['f1'], follow_chain: true },
+    result: { render_children: { c1: 'done' }, render_scope_ids: ['f1'], chain_wait_index: 2 } }
+  const other = { ...task, id: 'other', task_type: 'render_fragment',
+    payload: { ...payload, fragment_ids: ['f3'], follow_chain: false }, result: { clip_id: 'c3' } }
+  const cancels: string[] = []
+  await page.route('**/tasks/active**', r => r.fulfill({ json: { items: [writer, other, ...(cancels.length ? [] : [waiting])] } }))
+  await page.route('**/tasks/*/cancel', r => {
+    cancels.push(new URL(r.request().url()).pathname)
+    return r.fulfill({ json: { task: { ...waiting, status: 'canceled' } } })
+  })
+  await page.goto('/comic/film?episode=ep&clip=c2')
+  const card = page.locator('[data-clip-id="c2"] .sf-clip')
+  await expect(card).toContainText('等提示词', { timeout: 3000 })
+  await expect(page.locator('.sf-player')).toContainText('写好后自动出片')
+  await page.getByRole('button', { name: /停止等待/ }).click()
+  await expect(page.getByText(/写提示词的任务会继续/)).toBeVisible()
+  await page.getByRole('button', { name: '停止等待', exact: true }).click()
+  await expect(card).not.toContainText('等提示词')
+  await expect(page.locator('[data-clip-id="c3"] .sf-clip')).toHaveAttribute('aria-label', /生成中/)
+  await expect(page.locator('.sf-player')).toContainText('正在写提示词')
+  expect(cancels).toEqual(['/api/v1/tasks/batch/cancel'])
+})
+
+test('a stopped chain in notifications and task history opens the exact clip without submitting anything', async ({ page }) => {
+  await withThreeClips(page, false)
+  const reason = '片段 03 提示词已过期，请更新后从这一段继续'
+  const ended = { ...task, task_type: 'render_fragment', status: 'succeeded',
+    payload: { ...payload, fragment_ids: ['f1'], follow_chain: true },
+    result: { render_children: { c1: 'a', c2: 'b' }, chain_next_clip_id: 'c3', chain_stop: reason, ready: 2, shots: 2 },
+    created_at: new Date().toISOString(), finished_at: new Date().toISOString() }
+  const posts: string[] = []
+  page.on('request', r => { if (r.method() === 'POST' && /\/(render|retry)$/.test(r.url())) posts.push(r.url()) })
+  await page.route('**/api/v1/tasks?**', r => r.fulfill({ json: { items: [ended], total: 1 } }))
+  await page.goto('/comic/film?episode=ep&clip=c1')
+  await expect(page.locator('.sh-tl-picked')).toHaveText('片段 01')
+  await page.locator('.tb-bell').click()
+  const panel = page.getByRole('dialog', { name: '任务中心' })
+  await panel.getByRole('tab', { name: /已完成/ }).click()
+  await expect(panel).toContainText(reason, { timeout: 3000 })
+  await panel.getByRole('button', { name: '定位' }).click()
+  await expect(page.locator('.sh-tl-picked')).toHaveText('片段 03')
+  await page.goto('/tasks?status=succeeded')
+  const row = page.locator('.tk-row').filter({ hasText: reason })
+  await expect(row).toContainText('连续生成已停止')
+  await row.getByRole('button', { name: '定位' }).click()
+  await expect(page.locator('.sh-tl-picked')).toHaveText('片段 03')
+  expect(posts).toEqual([])
+})
+
+test('stale prompts stop automatic expansion and remain an explicit choice', async ({ page }) => {
+  await withThreeClips(page, false, 2)
+  await page.goto('/comic/film?episode=ep&clip=c1')
+  const toggle = page.locator('.sh-tl-toggle')
+  if (!await toggle.locator('input').isChecked()) await toggle.click()
+  const generate = page.getByRole('button', { name: '生成视频', exact: true })
+  const stale = page.getByRole('button', { name: /1 个片段提示词已过期/ })
+  await expect(stale).toBeVisible()
+  await generate.click()
+  await expect(page.getByText(/连续生成会在片段 02 前停止/)).toBeVisible()
+  await expect(page.getByRole('button', { name: '出 3 段' })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await page.locator('[data-clip-id="c3"] .sf-clip').click({ modifiers: ['Control'] })
+  await expect(generate).toBeDisabled()
+  await expect(generate).toHaveAttribute('title', /片段 02 提示词已过期/)
+  await stale.click()
+  await expect(page.locator('.sh-tl-picked')).toHaveText('片段 02')
+  await toggle.click()
+  await generate.click()
+  await expect(page.getByText(/分镜已调整，旧稿可能与当前画面或台词不符/)).toBeVisible()
+  const submitted = page.waitForRequest('**/episodes/ep/fragments/f2/render')
+  await page.getByRole('button', { name: '仍用旧稿生成' }).click()
+  expect((await submitted).postDataJSON()).toMatchObject({ follow_chain: false })
 })
 
 test('disabling continuous generation respects a non-adjacent selection', async ({ page }) => {
@@ -256,11 +1038,1128 @@ test('disabling continuous generation respects a non-adjacent selection', async 
   if (await toggle.locator('input').isChecked()) await toggle.click()
   await page.locator('[data-clip-id="c3"] .sf-clip').click({ modifiers: ['Control'] })
   await page.getByRole('button', { name: '生成视频', exact: true }).click()
+  await expect(page.locator('.sh-tl-btn.primary')).toHaveText('待确认')
   await expect(page.getByText('重新生成所选的 2 个片段？')).toBeVisible({ timeout: 2500 })
   await expect(page.getByText(/中间的片段.*会一起出/)).toHaveCount(0, { timeout: 1000 })
   const submitted = page.waitForRequest('**/episodes/ep/render')
   await page.getByRole('button', { name: '重新生成', exact: true }).click()
   expect((await submitted).postDataJSON()).toMatchObject({ fragment_ids: ['f1', 'f3'], follow_chain: false })
+})
+
+test('episode line rehearsal loops the selected voice with its partners, keeps gaps and never changes the current clip', async ({ page }) => {
+  await workspace(page)
+  const items = [1, 2, 3].flatMap(i => [1, 3].map((duration_sec, j) => ({
+    ...payload, id: 'f' + i + j, index: (i - 1) * 2 + j + 1, clip_index: i, clip_id: 'c' + i, duration_sec,
+  })))
+  const clips = [1, 2, 3].map(index => ({ ...clip, index, id: 'c' + index, video_status: index === 3 ? 'stale' : 'ready',
+    source_segment_ids: ['f' + index + '0', 'f' + index + '1'], video_url: index === 2 ? null : '/static/review-' + index + '.mp4',
+    shots: [{ start_sec: 15, end_sec: 16 }, { start_sec: 16, end_sec: 19 }] }))
+  const episode = { id: 'ep', index: 1, title: '开场' }
+  await page.route('**/episodes/ep/fragments', r => r.fulfill({ json: { episode, items, clips } }))
+  const reviews = clips.map(({ index, id }) => ({ index, id, voices: [{ speaker: '阿青', asset_id: 'qing', aliases: ['小青'] }], items: [
+    { index: 0, label: '镜头 1', lines: [{ speaker: '列车广播', kind: 'broadcast', text: '本站到了。' }] },
+    { index: 1, label: '镜头 2', lines: [{ speaker: index === 3 ? '小青' : '阿青', kind: 'inner', text: '第' + index + '次见他。' },
+      { speaker: '李明', kind: 'dialogue', text: '找谁呢？' }] },
+  ] }))
+  await page.route('**/clips/c1/voice-check*', r => r.fulfill({ json: reviews[0] }))
+  await page.route('**/episodes/ep/voice-check*', r => r.fulfill({ json: { model: '本机', clips: reviews } }))
+  const writes: string[] = []
+  page.on('request', r => { if (r.method() !== 'GET' && r.url().includes('/projects/')) writes.push(r.url()) })
+  await page.route('**/review-*.mp4', r => r.fulfill({ contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(4) }))
+  await page.goto('/comic/film?episode=ep')
+  await page.getByRole('button', { name: '核对台词与音色' }).click()
+  const box = page.getByRole('dialog', { name: /台词与音色/ })
+  await box.getByRole('button', { name: '本集核对' }).click()
+  const filter = box.getByLabel('筛选说话人')
+  await filter.selectOption('qing')
+  const start = box.getByRole('button', { name: '逐镜对词 · 2 镜' })
+  await start.click({ timeout: 3200 })
+  const player = box.getByLabel('对词视频')
+  await expect(player).toHaveJSProperty('paused', false)
+  await expect.poll(() => player.evaluate(v => (v as HTMLVideoElement).currentTime)).toBeGreaterThanOrEqual(1)
+  await expect(box.getByText('心声 · 闭口')).toBeVisible()
+  await expect(box.getByText('找谁呢？')).toBeVisible()
+  await expect(box.getByText('本站到了。')).toHaveCount(0)
+  await expect(box.getByText(/1 镜暂无成片或时间/)).toBeVisible()
+  await box.getByRole('button', { name: '半速对词' }).click()
+  await expect(player).toHaveJSProperty('playbackRate', 0.5)
+  await box.getByRole('button', { name: '下一镜' }).click()
+  await expect(player).toHaveAttribute('src', /review-3.mp4/)
+  await expect(player).toHaveJSProperty('paused', false)
+  await expect(player).toHaveJSProperty('playbackRate', 0.5)
+  await expect(box.getByText(/成片已过期/)).toBeVisible()
+  await expect(box.getByText('第3次见他。')).toBeVisible()
+  await expect(box.getByRole('button', { name: '下一镜' })).toBeDisabled()
+  await player.evaluate(v => { (v as HTMLVideoElement).src = 'data:video/mp4,broken' })
+  await expect(box.getByRole('alert')).toContainText('暂时无法复看')
+  await box.getByRole('button', { name: '重试' }).click()
+  await expect(player).toHaveJSProperty('paused', false)
+  await expect(player).toHaveJSProperty('playbackRate', 0.5)
+  await page.setViewportSize({ width: 568, height: 320 })
+  await expect(box.getByRole('button', { name: '上一镜' })).toBeInViewport({ ratio: 0.95 })
+  await expect(box.getByText('第3次见他。')).toBeInViewport({ ratio: 0.95 })
+  await page.setViewportSize({ width: 375, height: 740 })
+  await expect.poll(() => box.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThan(3)
+  await box.getByRole('button', { name: '返回台词本' }).click()
+  await expect(player).toHaveCount(0)
+  await expect(filter).toHaveValue('qing')
+  await expect(start).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(box).toHaveCount(0)
+  expect(page.url()).not.toContain('clip=c3')
+  expect(writes).toEqual([])
+})
+
+test('episode voice review groups aliases, warns about shared voices and long turns and jumps without generating', async ({ page }) => {
+  await withThreeClips(page, false)
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (text: string) => { sessionStorage.setItem('qa-voice-book', text) } },
+    })
+  })
+  const writes: string[] = []
+  page.on('request', r => { if (r.method() !== 'GET' && r.url().includes('/projects/')) writes.push(r.url()) })
+  const clipOne = { id: 'c1', index: 1, error: '',
+    voices: [{ speaker: '小周', asset_id: 'zhou', source: 'character', voice_key: 'young' }],
+    items: [{ index: 0, label: '镜头 1', duration: 3, speech_seconds: 1.8,
+      lines: [{ speaker: '小周', kind: 'dialogue', text: '出发吧。' }] }],
+  }
+  const clipTwo = { id: 'c2', index: 2, error: '',
+    voices: [{ speaker: '周哥', asset_id: 'zhou', source: 'character', voice_key: 'young' },
+      { speaker: '小吴', asset_id: 'wu', source: 'automatic', voice_key: 'young' }],
+    items: [{ index: 0, label: '镜头 2', duration: 2, speech_seconds: 3.8,
+      lines: [{ speaker: '周哥', kind: 'dialogue', text: '还没好吗？' }, { speaker: '小吴', kind: 'inner', text: '我不敢去。' }] },
+      { index: 1, label: '镜头 3', duration: 3, speech_seconds: 1.5,
+        lines: [{ speaker: '列车广播', kind: 'broadcast', text: '请往里走。' }] }],
+  }
+  const clipThree = { id: 'c3', index: 3, error: '', voices: [], items: [] }
+  await page.route('**/clips/c1/voice-check*', r => r.fulfill({ json: { model: 'H3', note: '', ...clipOne } }))
+  let unavailable = true
+  let reads = 0
+  await page.route('**/episodes/ep/voice-check*', r => {
+    reads++
+    return unavailable ? r.fulfill({ status: 422, json: { detail: '暂时不能读取本集' } })
+      : r.fulfill({ json: { model: 'H3', note: '', clips: [clipOne, clipTwo, clipThree] } })
+  })
+  await page.goto('/comic/film?episode=ep')
+  await page.getByRole('button', { name: '核对台词与音色' }).click()
+  const box = page.getByRole('dialog', { name: /台词与音色/ })
+  await expect(box.getByText('出发吧。')).toBeVisible()
+  expect(reads).toBe(0)
+  await box.getByRole('button', { name: '本集核对' }).click()
+  await expect(box.getByRole('alert')).toContainText('暂时不能读取本集')
+  const firstReads = reads
+  unavailable = false
+  await box.getByRole('button', { name: '重试' }).click()
+  await expect(box.getByText(/镜头 2.*超出.*1.8 秒/)).toBeVisible()
+  await expect(box.getByText(/共用.*音色/)).toHaveCount(2)
+  await expect(box.getByText(/使用了 2 种音色/)).toHaveCount(0)
+  await box.getByRole('button', { name: '只看提醒 2' }).click()
+  await expect(box.getByRole('button', { name: '定位片段 03' })).toHaveCount(0)
+  await box.getByRole('button', { name: '复制本集台词本' }).click()
+  const copied = await page.evaluate(() => sessionStorage.getItem('qa-voice-book') || '')
+  expect(copied).toMatch(/片段 01[\s\S]*小周（对白 · 开口）出发吧。[\s\S]*片段 02[\s\S]*小吴（心声 · 闭口）我不敢去。/)
+  expect(copied).not.toMatch(/共用|超出/)
+  const speaker = box.getByRole('combobox', { name: '筛选说话人' })
+  await speaker.selectOption('zhou')
+  await expect(box.getByText('出发吧。', { exact: false })).toBeVisible()
+  await expect(box.getByText('还没好吗？', { exact: false })).toBeVisible()
+  await expect(box.getByText('我不敢去。', { exact: false })).toHaveCount(0)
+  await expect(box.getByRole('button', { name: '定位片段 03' })).toHaveCount(0)
+  await box.getByRole('button', { name: '复制角色台词' }).click()
+  const part = await page.evaluate(() => sessionStorage.getItem('qa-voice-book') || '')
+  expect(part).toMatch(/小周（对白 · 开口）出发吧。[\s\S]*周哥（对白 · 开口）还没好吗？/)
+  expect(part).not.toContain('小吴')
+  await speaker.selectOption({ label: '列车广播' })
+  await expect(box.getByText(/共用.*音色|台词预计超出/)).toHaveCount(0)
+  await expect(box.getByRole('button', { name: '只看提醒 0' })).toBeDisabled()
+  await expect(box.getByText('请往里走。')).toBeVisible()
+  await speaker.selectOption('')
+  await box.getByText('展开台词', { exact: false }).last().click()
+  await expect(box.getByText('我不敢去。', { exact: false })).toBeVisible()
+  await box.getByRole('button', { name: '定位片段 02' }).click()
+  await expect(box).toBeHidden()
+  await expect(page.locator('.sh-tl-picked')).toHaveText('片段 02')
+  expect(reads).toBe(firstReads + 1)
+  expect(writes).toEqual([])
+})
+
+test('voice review checks each turn on demand, stops samples and replays the actual shot', async ({ page }) => {
+  await withThreeClips(page)
+  await page.route('**/projects/film/voices', r => r.fulfill({ json: { items: [
+    { key: 'young', name: '清亮少年', sample_url: '/static/young.wav' },
+  ] } }))
+  await page.route(/\/(?:preview\/video\/c\d+\.mp4|static\/young\.wav)$/, r =>
+    r.fulfill({ contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(4) }))
+  const requests: string[] = []
+  page.on('request', r => { if (r.method() !== 'GET' && r.url().includes('/projects/')) requests.push(r.url()) })
+  let reads = 0
+  await page.route('**/clips/c1/voice-check*', r => {
+    reads++
+    return r.fulfill({ json: { model: '本地 H3', note: '', error: '',
+      voices: [
+        { speaker: '小林', aliases: ['小林子'], source: 'character', voice_key: 'young' },
+        { speaker: '旁白', source: 'narrator', voice_key: 'narrator' },
+      ],
+      items: [{ index: 0, label: '镜头 4', duration: 4, speech_seconds: 5.7, lines: [
+        { speaker: '林一', kind: 'inner', text: '怎么会是他？' },
+        { speaker: '小林', kind: 'dialogue', text: '你记得我吗？' },
+        { speaker: '列车广播', kind: 'broadcast', text: '列车即将到站。' },
+      ] }, { index: 1, label: '镜头 5', duration: 2, speech_seconds: 2.1, lines: [
+        { speaker: '小林子', kind: 'dialogue', text: '我当然记得。' },
+      ] }] } })
+  })
+  await page.goto('/comic/film?episode=ep')
+  const open = page.getByRole('button', { name: '核对台词与音色' })
+  await expect(open).toBeVisible()
+  expect(reads).toBe(0)
+  await open.click()
+  const panel = page.getByRole('dialog', { name: /台词与音色/ })
+  await expect(panel.getByText(/心声.*闭口/)).toBeVisible()
+  await expect(panel.getByText(/对白.*开口/)).toHaveCount(2)
+  await expect(panel.getByText(/广播.*闭口/)).toBeVisible()
+  await expect(panel.getByText(/超出 1.7 秒/)).toBeVisible()
+  await expect(panel.getByText(/超出 0.1 秒/)).toHaveCount(0)
+  await expect(panel.getByText('无专属音色')).toHaveCount(1)
+  await expect(panel.locator('.sh-voice-line').filter({ hasText: '小林子' }).locator('.sh-voice-slot')).toHaveText('1')
+  const sample = panel.getByRole('button', { name: /试听声音.*清亮少年/ })
+  await sample.click()
+  await expect(panel.getByRole('button', { name: /暂停.*清亮少年/ })).toBeVisible()
+  await panel.getByRole('button', { name: '复看镜头 4' }).click()
+  await expect(panel).toBeHidden()
+  await expect(page.getByRole('button', { name: '退出复看' })).toBeVisible()
+  await page.getByRole('button', { name: '退出复看' }).click()
+  await expect(open).toBeFocused()
+  await open.click()
+  await expect(sample).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(panel).toBeHidden()
+  expect(requests).toEqual([])
+})
+
+async function expectReviewFits(modal: Locator, sizes: number[][]) {
+  for (const [width, height] of sizes) {
+    await modal.page().setViewportSize({ width, height })
+    await expect.poll(() => modal.evaluate(el => {
+      const body = el.querySelector('.sf-modal-body')!
+      return Math.max(body.scrollWidth - body.clientWidth, body.scrollHeight - body.clientHeight)
+    }), { message: 'review at ' + width }).toBeLessThan(3)
+  }
+}
+
+test('review follows planned shot boundaries and attaches only the marked shot’s speaking rules', async ({ page }) => {
+  await workspace(page)
+  const items = [1, 2, 1].map((duration_sec, i) => ({ ...payload, id: 'f' + i, index: i + 1, clip_index: 1, clip_id: 'c', duration_sec }))
+  const clips = [{ ...clip, source_segment_ids: items.map(i => i.id), shots: [
+    { start_sec: 15, end_sec: 16 }, { start_sec: 16, end_sec: 18 }, { start_sec: 18, end_sec: 19 },
+  ], video_url: '/static/shot-review.mp4', render_version_count: 1 }]
+  await page.route('**/episodes/ep/fragments', r => r.fulfill({ json: { episode: { id: 'ep', index: 1 }, items, clips } }))
+  await page.route(/\/preview\/video\/shot-review.*\.mp4$/, r => r.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(4),
+  }))
+  let reads = 0
+  await page.route(/\/clips\/c\/voice-check/, r => {
+    reads++
+    return r.fulfill({ json: { voices: [], items: [
+      { index: 1, label: '镜头 8', lines: [
+        { speaker: '林一', kind: 'inner', text: '怎么又是他？' },
+        { speaker: '列车广播', kind: 'broadcast', text: '列车即将到站。' },
+      ] },
+      { index: 2, label: '镜头 9', lines: [{ speaker: '小林', kind: 'dialogue', text: '你还好吗？' }] },
+    ] } })
+  })
+  await page.goto('/comic/film?episode=ep')
+  const main = page.locator('.sf-preview-column .sf-vlayer.on')
+  await expect(main).toHaveJSProperty('duration', 4)
+  expect(reads).toBe(0)
+  await page.getByRole('button', { name: '审片标记' }).click()
+  const modal = page.getByRole('dialog', { name: /审片标记/ })
+  const guide = modal.getByRole('region', { name: '分镜对照' })
+  await expect(guide).toContainText('未标注台词', { timeout: 3000 })
+  const initialReads = reads
+  await expectReviewFits(modal, [[320, 568], [390, 844], [568, 320], [844, 390], [1366, 768]])
+  await guide.getByRole('button', { name: '下一镜' }).click()
+  await expect(modal.locator('video')).toHaveJSProperty('currentTime', 1)
+  await expect(modal.locator('video')).toHaveJSProperty('paused', true)
+  await expect(guide).toContainText('镜头 8')
+  await expect(guide).toContainText('心声 · 闭口')
+  await expect(guide).toContainText('广播 · 闭口')
+  await expect(guide).toContainText('怎么又是他？')
+  await expect(guide).toContainText('逐句估时')
+  const track = modal.locator('video')
+  const second = guide.getByRole('button', { name: '定位第 2 句 · 列车广播' })
+  await second.click()
+  await expect(track).toHaveJSProperty('paused', true)
+  expect(await track.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeCloseTo(1.95, 1)
+  await expect(second).toHaveAttribute('aria-current', 'true')
+  await expect(guide).toContainText('逐句估时 2/2')
+  const replay = guide.getByRole('button', { name: '循环第 2 句 · 列车广播' })
+  await replay.click()
+  await expect(replay).toHaveAttribute('aria-pressed', 'true')
+  await expect(track).toHaveJSProperty('paused', false)
+  await track.evaluate((v: HTMLVideoElement) => { v.currentTime = 1.2 })
+  await expect(replay).toHaveAttribute('aria-pressed', 'false')
+  await expect(track).toHaveJSProperty('paused', true)
+  await guide.getByRole('button', { name: '循环第 1 句 · 林一' }).click()
+  await expect(replay).toHaveAttribute('aria-pressed', 'false')
+  await expect.poll(() => track.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeLessThan(1.95)
+  await guide.getByRole('button', { name: '定位第 1 句 · 林一' }).click()
+  await expect(track).toHaveJSProperty('currentTime', 1)
+  await expect(track).toHaveJSProperty('paused', true)
+  await expect(guide.locator('[aria-pressed=true]')).toHaveCount(0)
+  await modal.getByRole('button', { name: '标记口型' }).click()
+  const note = modal.getByRole('textbox', { name: '审片备注' })
+  await note.fill('这帧他张嘴了')
+  await modal.locator('video').evaluate((v: HTMLVideoElement) => { v.currentTime = 3 })
+  await expect(guide).toContainText('小林')
+  await expect(guide).toContainText('对白 · 开口')
+  await expect(guide).not.toContainText('林一')
+  await expect(guide.getByRole('button', { name: '下一镜' })).toBeDisabled()
+  const append = modal.getByRole('button', { name: '附上镜头 8的口型要求' })
+  await append.click()
+  await expect(note).toHaveValue(/^这帧他张嘴了\n镜头 8.*林一.*心声.*闭口.*广播.*闭口/)
+  await expect(note).not.toHaveValue(/小林/)
+  await expect(append).toHaveCount(0)
+  await guide.getByRole('button', { name: '上一镜' }).click()
+  await expect(guide).toContainText('镜头 8')
+  expect(reads).toBe(initialReads)
+})
+
+test('voice review and player use the new fragment times after a split, even while the old shot list exists', async ({ page }) => {
+  await workspace(page)
+  const items = [1, 2].map(index => ({ ...payload, id: 'f' + index, index, clip_index: 1, clip_id: 'c', duration_sec: 2 }))
+  const clips = [{ ...clip, source_segment_ids: items.map(i => i.id), video_url: '/static/split.mp4',
+    render_version_count: 1, shots: [{ shot_number: 12, start_sec: 0, end_sec: 4 }] }]
+  await page.route('**/episodes/ep/fragments', r => r.fulfill({ json: { episode: { id: 'ep', index: 1 }, items, clips } }))
+  await page.route(/\/preview\/video\/split.*\.mp4$/, r => r.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(4),
+  }))
+  await page.route(/\/clips\/c\/voice-check/, r => r.fulfill({ json: { voices: [], items: [
+    { index: 1, label: '镜头 13', duration: 2, speech_seconds: 1.2,
+      lines: [{ speaker: '小林', kind: 'dialogue', text: '这是第二镜。' }] },
+  ] } }))
+  await page.goto('/comic/film?episode=ep')
+  await page.getByRole('button', { name: '审片标记' }).click()
+  const guide = page.getByRole('region', { name: '分镜对照' })
+  await expect(guide).toContainText('未标注台词', { timeout: 2200 })
+  await guide.getByRole('button', { name: '下一镜' }).click()
+  await expect(guide).toContainText('这是第二镜')
+  await expect(page.getByLabel('审片视频')).toHaveJSProperty('currentTime', 2)
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: '核对台词与音色' }).click()
+  await expect(page.getByRole('button', { name: '复看镜头 13' })).toBeVisible()
+})
+
+test('review compares the chosen look, scene and prop in place and preserves a note on the same frame', async ({ page }) => {
+  await workspace(page)
+  const look = { id: 'young', label: '年轻时', url: '/comic-styles/nineties-hong-kong-film.webp' }
+  const assets = [
+    { id: 'room', kind: 'scene', name: '堂屋', image_url: '/comic-styles/cinematic-realism.webp' },
+    { id: 'actor', kind: 'character', name: '林逸', image_url: '/comic-styles/3d-cartoon-animation.webp', looks: [look] },
+    { id: 'bag', kind: 'prop', name: '背包', image_url: '/comic-styles/american-graphic-novel.webp' },
+    { id: 'unused', kind: 'character', name: '路人', image_url: look.url },
+  ].map(a => ({ ...a, status: 'ready', episode_indexes: [1] }))
+  await page.route('**/projects/film/assets', r => r.fulfill({ json: { items: assets } }))
+  await page.route('**/episodes/ep/fragments', r => r.fulfill({ json: {
+    episode: { id: 'ep', index: 1 }, items: [{ ...payload, id: 'f', index: 1, clip_index: 1, clip_id: 'c', duration_sec: 4 }],
+    clips: [{ ...clip, video_url: '/static/ref-proof.mp4', render_version_count: 1, referenced_asset_ids: ['actor', 'room', 'bag'],
+      asset_looks: { actor: { look: look.id, url: look.url } } }],
+  } }))
+  await page.route(/\/preview\/video\/ref-proof.*\.mp4$/, r => r.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(4),
+  }))
+  const writes: string[] = []
+  page.on('request', r => { if (r.method() !== 'GET' && /\/(clips|assets|tasks)/.test(r.url())) writes.push(r.url()) })
+  await page.goto('/comic/film?episode=ep')
+  await page.getByRole('button', { name: '审片标记' }).click()
+  const modal = page.getByRole('dialog', { name: /审片标记/ })
+  const video = modal.locator('video')
+  await expect(video).toHaveJSProperty('duration', 4)
+  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 1.25 })
+  await modal.getByRole('button', { name: '标记角色' }).click()
+  const note = modal.getByRole('textbox', { name: '审片备注' })
+  await note.fill('袖口颜色偏蓝')
+  const toggle = modal.getByRole('button', { name: '对照参考图' })
+  await toggle.click({ timeout: 2300 })
+  const refs = modal.getByRole('region', { name: '当前片段参考图' })
+  await expect(refs.getByRole('img')).toHaveAttribute('src', look.url)
+  await expect(refs).toContainText('年轻时')
+  await expect(refs.getByRole('button', { name: /切换参考图/ })).toHaveCount(3)
+  await expect(refs.getByText('路人')).toHaveCount(0)
+  const firstRef = refs.getByRole('button', { name: /切换参考图.*林逸/ })
+  await firstRef.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect(refs.getByRole('img')).toHaveAttribute('src', assets[0].image_url)
+  await page.keyboard.press('ArrowLeft')
+  await expect(firstRef).toBeFocused()
+  await expect(refs.getByRole('img')).toHaveAttribute('src', look.url)
+  await expectReviewFits(modal, [[375, 667], [520, 340], [1366, 768]])
+  const zoom = refs.getByRole('button', { name: '放大参考图' })
+  await zoom.click()
+  await expect(refs.getByRole('button', { name: '还原参考图' })).toBeVisible()
+  await refs.getByRole('button', { name: '标记角色差异' }).click()
+  await expect(video).toHaveJSProperty('currentTime', 1.25)
+  await expect(note).toHaveValue(/^袖口颜色偏蓝\n.*林逸.*年轻时/)
+  await expect(modal.getByRole('button', { name: /定位到 .* 角色/ })).toHaveCount(1)
+  await toggle.click()
+  await refs.getByRole('button', { name: /切换参考图.*堂屋/ }).click()
+  await expect(refs.getByRole('img')).toHaveAttribute('src', assets[0].image_url)
+  await refs.getByRole('button', { name: '标记场景差异' }).click()
+  await expect(note).toHaveValue(/堂屋/)
+  await toggle.click()
+  await refs.getByRole('button', { name: /切换参考图.*背包/ }).click()
+  await refs.getByRole('button', { name: '标记道具差异' }).click()
+  await expect(note).toHaveValue(/背包/)
+  expect(writes).toEqual([])
+})
+
+test('subtitle flags open the matching take at the suspect frame and only create marks on request', async ({ page }) => {
+  const clips = await withThreeClips(page)
+  const review = { status: 'pending_review', source: 'local_check', label: '疑似字幕', reason: '两段待核对',
+    video_url: '/static/c1.mp4', prompt_version: 1, checks: { burned_subtitles: [[0.5, 1.5], [2.75, 3.5], [4, 4], [-1, 1]] } }
+  Object.assign(clips[0], { video_status: 'ready', quality_review: review })
+  Object.assign(clips[1], { video_status: 'ready', quality_review: review })
+  Object.assign(clips[2], { video_status: 'ready', quality_review: { ...review, video_url: '/static/c3.mp4', prompt_version: 0 } })
+  await page.route(/\/preview\/video\/c\d.*\.mp4$/, r => r.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(4),
+  }))
+  const writes: string[] = []
+  page.on('request', r => { if (r.method() !== 'GET' && r.url().includes('/clips/')) writes.push(r.url()) })
+  await page.goto('/comic/film?episode=ep')
+  const open = page.getByRole('button', { name: '复核疑似字幕 2 处' })
+  const main = page.locator('.sf-preview-column .sf-vlayer.on')
+  await expect(main).toHaveJSProperty('duration', 4)
+  await open.click({ timeout: 2500 })
+  const modal = page.getByRole('dialog', { name: /审片标记/ })
+  const video = modal.locator('video')
+  await expect(video).toHaveJSProperty('currentTime', 1)
+  await expect(main).toHaveJSProperty('paused', true)
+  await expect(video).toHaveJSProperty('controls', false, { timeout: 1500 })
+  const zoom = modal.getByRole('button', { name: '放大画面' })
+  await zoom.click({ position: { x: 72, y: 45 } })
+  await expect(video).toHaveCSS('transform', 'matrix(2.5, 0, 0, 2.5, 0, 0)')
+  await expect(video).toHaveCSS('transform-origin', /7[12].*px 4[45].*px/)
+  const origin = () => video.evaluate(el => getComputedStyle(el).transformOrigin.split(' ').map(parseFloat))
+  const before = await origin()
+  await page.keyboard.press('ArrowDown')
+  await expect.poll(async () => (await origin())[1], { timeout: 1500 }).toBeGreaterThan(before[1])
+  await page.keyboard.press('Enter')
+  await expect(video).toHaveCSS('transform', 'none')
+  await modal.getByRole('button', { name: '显示播放控件' }).click()
+  await expect(video).toHaveJSProperty('controls', true)
+  const flags = modal.getByRole('group', { name: '疑似字幕' })
+  const cue = flags.getByRole('button', { name: '查看 00:02.75 至 00:03.50', exact: true })
+  await cue.click()
+  await expect(video).toHaveJSProperty('controls', false)
+  await expect(video).toHaveJSProperty('currentTime', 3.13)
+  await expect(video).toHaveJSProperty('paused', true)
+  await expect(modal.getByRole('button', { name: '复制返修清单' })).toBeDisabled()
+  await flags.getByRole('button', { name: '循环 00:02.75 至 00:03.50' }).click()
+  await expect(video).toHaveJSProperty('paused', false)
+  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 3.7 })
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeLessThan(3.5)
+  await flags.getByRole('button', { name: '停止循环' }).click()
+  await expect(video).toHaveJSProperty('currentTime', 3.13)
+  await modal.getByRole('button', { name: '标记字幕' }).click()
+  await expect(modal.getByRole('button', { name: '定位到 00:03.13 字幕' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: '更早的一版' }).click()
+  await expect(open).toHaveCount(0)
+  await page.getByRole('button', { name: '审片标记' }).click()
+  await expect(video).toHaveAttribute('src', /c1-v0/)
+  await expect(flags).toHaveCount(0)
+  await expect(video).toHaveJSProperty('controls', true)
+  await modal.getByRole('button', { name: '隐藏播放控件' }).click()
+  await zoom.press('Enter')
+  await expect(video).toHaveCSS('transform', 'matrix(2.5, 0, 0, 2.5, 0, 0)')
+  await page.keyboard.press('Escape')
+  for (const n of [2, 3]) {
+    await page.getByRole('button', { name: '下一个片段' }).click()
+    await expect(main).toHaveAttribute('src', new RegExp('c' + n + '\\.mp4'))
+    await expect(open).toHaveCount(0)
+  }
+  expect(writes).toEqual([])
+})
+
+test('time markers open at the playhead, seek and copy in order, and follow the exact render across reloads', async ({ page }) => {
+  await withThreeClips(page)
+  const writes: string[] = []
+  page.on('request', r => { if (r.method() !== 'GET' && r.url().includes('/clips/')) writes.push(r.url()) })
+  await page.route(/\/preview\/video\/c1.*\.mp4$/, r => r.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(4),
+  }))
+  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: (text: string) => { document.body.dataset.copy = text } },
+  }))
+  await page.goto('/comic/film?episode=ep')
+  const main = page.locator('.sf-preview-column .sf-vlayer.on')
+  await expect(main).toHaveJSProperty('duration', 4)
+  await main.evaluate((v: HTMLVideoElement) => { v.pause(); v.currentTime = 2.42 })
+  const trigger = page.getByRole('button', { name: '审片标记' })
+  await trigger.click()
+  const modal = page.getByRole('dialog', { name: /审片标记/ })
+  const video = modal.locator('video')
+  await expect(video).toHaveJSProperty('currentTime', 2.42)
+  await modal.getByRole('button', { name: '标记口型' }).click()
+  const note = modal.getByRole('textbox', { name: '审片备注' })
+  await note.fill('广播时乘客开口了')
+  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 0.7 })
+  await modal.getByRole('button', { name: '标记场景' }).click()
+  await note.fill('车窗朝向变了')
+  const first = modal.getByRole('button', { name: '定位到 00:02.42 口型' })
+  await first.click()
+  await expect(video).toHaveJSProperty('currentTime', 2.42)
+  await expect(note).toHaveValue('广播时乘客开口了')
+  await modal.getByRole('button', { name: '循环前后 1 秒' }).click()
+  await expect(video).toHaveJSProperty('paused', false)
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeLessThan(2.42)
+  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 3.6 })
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeLessThan(2.42)
+  await modal.getByRole('button', { name: '停止循环' }).click()
+  await expect(video).toHaveJSProperty('paused', true)
+  await expect(video).toHaveJSProperty('currentTime', 2.42)
+  await modal.getByRole('button', { name: '复制返修清单' }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-copy', /片段 01.*V03[\s\S]*00:00\.70.*场景.*车窗朝向变了[\s\S]*00:02\.42.*口型.*广播时乘客开口了/)
+  await page.keyboard.press('Escape')
+  await expect(trigger).toBeFocused()
+  await page.getByRole('button', { name: '更早的一版' }).click()
+  await trigger.click()
+  await expect(video).toHaveAttribute('src', /c1-v0/)
+  await expect(first).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await page.reload()
+  await trigger.click()
+  await first.click()
+  await expect(note).toHaveValue('广播时乘客开口了')
+  await modal.getByRole('button', { name: '删除标记' }).click()
+  await expect(first).toHaveCount(0)
+  await modal.getByRole('button', { name: '撤销删除' }).click()
+  await expect(first).toBeVisible()
+  expect(writes).toEqual([])
+})
+
+test('time markers prefill a reviewable adjustment for the matching take only, with no automatic submission', async ({ page }) => {
+  await withThreeClips(page)
+  const requests: { clip_ids: string[]; instruction: string }[] = []
+  await page.route('**/clips/prompts', r => {
+    requests.push(r.request().postDataJSON())
+    return r.fulfill({ json: { task: { id: 'rewrite', task_type: 'generate_clip_prompt', status: 'pending' } } })
+  })
+  await page.route(/\/preview\/video\/c1.*\.mp4$/, r => r.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(4),
+  }))
+  await page.goto('/comic/film?episode=ep')
+  const adjust = page.getByRole('button', { name: /AI 调整/ }).first()
+  const prompt = page.getByRole('dialog', { name: /AI 调整这一段/ })
+  const field = prompt.getByRole('textbox')
+  await adjust.click()
+  await field.fill('保留原来的中景')
+  await page.keyboard.press('Escape')
+  const open = page.getByRole('button', { name: '审片标记' })
+  const modal = page.getByRole('dialog', { name: /审片标记/ })
+  const transfer = modal.getByRole('button', { name: '带入 AI 调整' })
+  await open.click()
+  await expect(modal.locator('video')).toHaveJSProperty('duration', 4)
+  await modal.locator('video').evaluate((v: HTMLVideoElement) => { v.currentTime = 1.35 })
+  await modal.getByRole('button', { name: '标记口型' }).click()
+  await modal.getByRole('textbox').fill('独白时路人张嘴了')
+  await transfer.click({ timeout: 3000 })
+  await expect(field).toBeFocused()
+  await expect(field).toHaveValue(/保留原来的中景[\s\S]*00:01\.35.*口型.*独白时路人张嘴了[\s\S]*闭口/)
+  const saved = await field.inputValue()
+  await field.press('Enter')
+  await expect(prompt).toBeVisible()
+  await field.fill(saved)
+  await page.keyboard.press('Escape')
+  await page.locator('[data-clip-id="c2"] .sf-clip').click()
+  await adjust.click()
+  await expect(field).toHaveValue('')
+  await page.keyboard.press('Escape')
+  await page.locator('[data-clip-id="c1"] .sf-clip').click()
+  await page.getByRole('button', { name: '更早的一版' }).click()
+  await open.click()
+  await modal.getByRole('button', { name: '标记场景' }).click()
+  await expect(transfer).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: '更新的一版' }).click()
+  await open.click()
+  await transfer.click()
+  await expect(field).toHaveValue(saved)
+  expect(requests).toEqual([])
+  await prompt.getByRole('button', { name: '生成', exact: true }).click()
+  await expect.poll(() => requests.length).toBe(1)
+  expect(requests[0]).toMatchObject({ clip_ids: ['c1'], instruction: saved })
+})
+
+test('adjustment editor fits above a narrow keyboard and never truncates notes or submits on overflow', async ({ page }) => {
+  await withThreeClips(page)
+  await page.route(/\/preview\/video\/c.*\.mp4$/, r => r.fulfill({ contentType: 'audio/wav', body: silentTrack(4) }))
+  await page.goto('/comic/film?episode=ep')
+  await page.getByRole('button', { name: /AI 调整/ }).first().click()
+  const dialog = page.getByRole('dialog', { name: /AI 调整这一段/ })
+  const field = dialog.getByRole('textbox')
+  const long = '镜头内不换服装，保持同一张脸。\n'.repeat(70)
+  await field.fill(long)
+  await expect(field).toHaveValue(long)
+  const submit = dialog.getByRole('button', { name: '生成', exact: true })
+  await expect(submit).toBeDisabled()
+  await expect(dialog.getByRole('alert')).toContainText('请精简')
+  const rect = () => dialog.evaluate(el => {
+    const box = el.getBoundingClientRect()
+    const visual = visualViewport!
+    return Math.ceil(Math.max(0, visual.offsetTop - box.top, box.bottom - (visual.height + visual.offsetTop),
+      visual.offsetLeft - box.left, box.right - (visual.width + visual.offsetLeft), el.scrollWidth - el.clientWidth))
+  })
+  for (const [width, height] of [[744, 376], [320, 568], [390, 844]]) {
+    await page.setViewportSize({ width, height })
+    await expect.poll(rect, { timeout: 1600 }).toBeLessThan(2)
+  }
+  await page.evaluate(() => {
+    Object.defineProperties(visualViewport!, { height: { value: 326 }, offsetTop: { value: 37 } })
+    visualViewport!.dispatchEvent(new Event('resize'))
+  })
+  await expect.poll(rect).toBeLessThan(2)
+  await field.fill('只改广播那一镜')
+  await expect(submit).toBeEnabled()
+  await dialog.getByRole('button', { name: '关闭调整' }).click()
+  await expect(dialog).toHaveCount(0)
+})
+
+test('episode markers use player order, exclude removed takes and open one note without switching the edit', async ({ page }) => {
+  await withThreeClips(page)
+  await page.route(/\/clips\/c\d\/voice-check/, route => route.fulfill({ json: {
+    items: [{ index: 0, label: '镜头 1', lines: [{ kind: 'dialogue', speaker: '小林', text: '只在新版中出现。' }] }],
+  } }))
+  let reads = 0
+  const writes: string[] = []
+  page.on('request', r => { if (r.method() !== 'GET' && r.url().includes('/clips/')) writes.push(r.url()) })
+  await page.route('**/episodes/ep/review-versions', route => {
+    reads++
+    return route.fulfill({ json: {
+      c2: ['/static/c2.mp4', '/static/c2-v0.mp4'],
+      c1: ['/static/c1.mp4', '/static/c1-v0.mp4', '/static/c1-v1.mp4'],
+    } })
+  })
+  await page.route(/\/preview\/video\/c.*\.mp4$/, r => r.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(4),
+  }))
+  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: (text: string) => { document.body.dataset.copy = text } },
+  }))
+  await page.goto('/comic/film?episode=ep')
+  const open = page.getByRole('button', { name: '审片标记' })
+  await open.click()
+  const modal = page.getByRole('dialog', { name: /审片标记/ })
+  await modal.getByRole('button', { name: '标记口型' }).click()
+  const note = modal.getByRole('textbox', { name: '审片备注' })
+  await note.fill('广播时路人动嘴')
+  await expect(modal.getByText(/只在新版中出现/)).toBeVisible()
+  await page.evaluate(() => {
+    const key = Object.keys(localStorage).find(k => k.startsWith('sf.clipMarks:'))!
+    const store = (clip: string, path: string, note: string) => localStorage.setItem(
+      key.replace(':c1:', ':' + clip + ':').replace('/c1.mp4', path),
+      JSON.stringify([{ at: 172, kind: '场景', note }]),
+    )
+    store('c1', '/c1-v0.mp4', '旧画面方向不对')
+    store('c2', '/c2-v0.mp4', '车窗朝向变了')
+    store('c2', '/deleted.mp4', '已经删除的版本')
+    store('other', '/other.mp4', '其他集')
+  })
+  expect(reads).toBe(0)
+  const all = modal.getByRole('button', { name: '本集标记' })
+  await all.click()
+  const go = modal.getByRole('button', { name: /片段 02.*V01.*00:01\.72.*场景/ })
+  await expect(go).toBeVisible()
+  await expect(modal.getByText(/已经删除的版本|其他集/)).toHaveCount(0)
+  await modal.getByRole('button', { name: '复制本集返修清单' }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-copy',
+    /第 1 集.*返修清单[\s\S]*片段 01.*V03[\s\S]*广播时路人动嘴[\s\S]*片段 01.*V02[\s\S]*旧画面方向不对[\s\S]*片段 02.*V01[\s\S]*车窗朝向变了/)
+  await go.click()
+  await expect(modal.locator('video')).toHaveAttribute('src', /c2-v0/)
+  await expect(modal.locator('video')).toHaveJSProperty('currentTime', 1.72)
+  await expect(note).toHaveValue('车窗朝向变了')
+  await expect(modal.getByRole('region', { name: '分镜对照' })).toHaveCount(0)
+  await expect(modal.getByRole('button', { name: '带入 AI 调整' })).toHaveCount(0)
+  await note.fill('已复查第二片段')
+  await all.click()
+  await expect(modal.getByText('已复查第二片段')).toBeVisible()
+  await expect(modal.getByText('车窗朝向变了')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(open).toBeFocused()
+  await expect(page.locator('.sh-tl-picked')).toHaveText('片段 01')
+  expect(writes).toEqual([])
+})
+
+test('episode markers can retry a failed lookup without losing this take', async ({ page }) => {
+  await withThreeClips(page)
+  let ok = false
+  await page.route('**/episodes/ep/review-versions', r => ok
+    ? r.fulfill({ json: { c1: ['/static/c1.mp4'] } })
+    : r.fulfill({ status: 409, json: { detail: '稍后重试' } }))
+  await page.route('**/preview/video/c1.mp4', r => r.fulfill({ contentType: 'audio/wav', body: silentTrack(4) }))
+  await page.goto('/comic/film?episode=ep')
+  await page.getByRole('button', { name: '审片标记' }).click()
+  await page.setViewportSize({ width: 320, height: 630 })
+  const modal = page.getByRole('dialog', { name: /审片标记/ })
+  await modal.getByRole('button', { name: '标记场景' }).click()
+  await modal.getByRole('textbox', { name: '审片备注' }).fill('不丢失备注')
+  await modal.getByRole('button', { name: '本集标记' }).click()
+  await expect(modal.getByRole('button', { name: '复制本集返修清单' })).toBeDisabled()
+  const retry = modal.getByRole('button', { name: '重新加载本集标记' })
+  await expect(retry).toBeVisible()
+  ok = true
+  await retry.click()
+  await expect(modal.getByText('不丢失备注')).toBeVisible()
+  expect(await modal.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThan(3)
+  await modal.getByRole('button', { name: '本版标记' }).click()
+  await expect(modal.getByRole('textbox', { name: '审片备注' })).toHaveValue('不丢失备注')
+})
+
+test('time markers on a narrow screen keep a copy available when local storage is full', async ({ page }) => {
+  await withThreeClips(page)
+  await page.setViewportSize({ width: 360, height: 720 })
+  await page.route(/\/preview\/video\/c1\.mp4$/, r => r.fulfill({
+    contentType: 'audio/wav', body: silentTrack(4),
+  }))
+  await page.goto('/comic/film?episode=ep')
+  await page.getByRole('button', { name: '审片标记' }).click()
+  const modal = page.getByRole('dialog', { name: /审片标记/ })
+  await page.evaluate(() => { Storage.prototype.setItem = () => { throw new Error('full') } })
+  await modal.getByRole('button', { name: '标记角色' }).click()
+  await expect(modal.getByRole('status')).toContainText('未保存')
+  await expect(modal.getByRole('button', { name: '本集标记' })).toBeDisabled()
+  await expect(modal.getByRole('button', { name: '带入 AI 调整' })).toHaveCount(0)
+  await expect(modal.getByRole('button', { name: '复制返修清单' })).toBeEnabled()
+  expect(await modal.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThan(3)
+})
+
+test('shot replay seeks to the chosen shot, loops the last shot and restores normal playback', async ({ page }) => {
+  await withThreeClips(page)
+  const shots = [
+    { shot_number: 4, start_sec: 0, end_sec: 1.2, visual_content: '林一抬眼。' },
+    { shot_number: 5, start_sec: 1.2, end_sec: 2, speech: [{ speaker: '苏晚', text: '等一下。' }] },
+  ]
+  await page.route('**/episodes/ep/fragments', async r => {
+    const items = [1, 2].map(i => ({ ...payload, id: 'f' + i, index: i, clip_index: i, clip_id: 'c' + i, duration_sec: 2 }))
+    const clips = items.map(f => ({ ...clip, id: f.clip_id, index: f.index, source_segment_ids: [f.id],
+      duration_sec: 2, video_url: '/static/' + f.clip_id + '.mp4', shots }))
+    return r.fulfill({ json: { episode: { id: 'ep', index: 1, title: '开场' }, items, clips } })
+  })
+  const writes: string[] = []
+  page.on('request', req => {
+    if (req.method() !== 'GET' && req.url().includes('/clips/')) writes.push(req.url())
+  })
+  await page.route('**/c*.mp4', route => route.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(2),
+  }))
+  await page.goto('/comic/film?episode=ep')
+  const last = page.getByRole('button', { name: '循环复看镜头 5' })
+  const video = page.locator('.sf-vlayer.on')
+  await expect(last).toBeVisible()
+  await video.evaluate(v => v.addEventListener('seeked', () => {
+    if (Math.abs((v as HTMLVideoElement).currentTime - 1.2) < 0.2) v.dataset.starts = String(Number(v.dataset.starts || 0) + 1)
+  }))
+  await last.click()
+  await expect(last).toHaveAttribute('aria-pressed', 'true')
+  await expect(video).toHaveJSProperty('paused', false)
+  await expect.poll(() => video.evaluate(v => Number(v.dataset.starts))).toBeGreaterThanOrEqual(2)
+  await expect(video).toHaveAttribute('src', /c1\.mp4/)
+  await page.getByRole('button', { name: '半速复看' }).click()
+  await expect(video).toHaveJSProperty('playbackRate', 0.5)
+  const slider = page.getByRole('slider', { name: '镜头 5 复看进度' })
+  await slider.press('Home')
+  await slider.press('ArrowRight')
+  await expect(video).toHaveJSProperty('paused', true)
+  await expect.poll(() => video.evaluate(v => Math.round((v as HTMLVideoElement).currentTime * 10))).toBe(13)
+  await page.getByRole('button', { name: '循环复看镜头 4' }).click()
+  await expect(video).toHaveJSProperty('paused', false)
+  await expect(video).toHaveJSProperty('playbackRate', 0.5)
+  await page.getByRole('button', { name: '退出复看' }).click()
+  await expect(video).toHaveJSProperty('playbackRate', 1)
+  await expect(video).toHaveJSProperty('paused', true)
+  await expect(page.locator('.sf-ftrack')).toBeVisible()
+  await last.click()
+  await page.locator('[data-clip-id="c2"] .sf-clip').click()
+  await expect(page.getByRole('button', { name: '退出复看' })).toHaveCount(0)
+  await expect(video).toHaveAttribute('src', /c2\.mp4/)
+  await expect(video).toHaveJSProperty('playbackRate', 1)
+  expect(writes).toEqual([])
+})
+
+test('shot replay on a phone brings the player into view and handles a short render without rewriting the script', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 760 })
+  await workspace(page)
+  const items = [1, 2].map(i => ({ ...payload, id: 'f' + i, index: i, clip_id: 'c', clip_index: 1, duration_sec: 3,
+    body: i === 1 ? '林一（心声）：我来晚了。' : '苏晚：我们走吧。', shot_no: '镜头' + i }))
+  const rendered = { ...clip, source_segment_ids: items.map(f => f.id), duration_sec: 6, video_url: '/static/c.mp4' }
+  await page.route('**/episodes/ep/fragments', route => route.fulfill({ json: {
+    episode: { id: 'ep', index: 1 }, clips: [rendered], items,
+  } }))
+  await page.route('**/c.mp4', route => route.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(2),
+  }))
+  await page.goto('/comic/film?episode=ep')
+  const first = page.getByRole('button', { name: '循环复看镜头1' })
+  await first.click()
+  const close = page.getByRole('button', { name: '退出复看' })
+  await expect(close).toBeInViewport({ ratio: 1 })
+  await expect(page.locator('.sf-vlayer.on')).toBeInViewport({ ratio: 0.9 })
+  await close.click()
+  await expect(first).toBeInViewport()
+  await page.getByRole('button', { name: '循环复看镜头2' }).click()
+  await expect(page.getByText(/未覆盖镜头2的计划起点/)).toBeVisible()
+  await expect(close).toHaveCount(0)
+  await expect(page.locator('.sf-vlayer.on')).toHaveJSProperty('paused', true)
+  await expect(page.locator('.sh-shots')).toContainText('林一（心声）：我来晚了。')
+})
+
+test('play and scrubbing while a distant clip loads never resume or seek the previous clip', async ({ page }) => {
+  await withThreeClips(page)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  await page.route(/\/preview\/video\/c\d\.mp4$/, async route => {
+    if (route.request().url().endsWith('c3.mp4')) await gate
+    await route.fulfill({ contentType: 'audio/wav', body: silentTrack(8) })
+  })
+  await page.goto('/comic/film?episode=ep')
+  const player = page.getByLabel('分镜播放器')
+  const old = player.locator('video[src$="c1.mp4"]')
+  await expect(old).toHaveJSProperty('duration', 8)
+  const third = player.locator('.sf-fseg').nth(2)
+  try {
+    await third.click()
+    await expect(page.locator('.sh-tl-picked')).toHaveText('片段 03')
+    await expect(player.locator('video[src$="c3.mp4"]')).toHaveCount(1)
+    await player.locator('.sf-playbig').click()
+    await expect(old).toHaveJSProperty('paused', true, { timeout: 1000 })
+    await third.click({ position: { x: (await third.boundingBox())!.width * 0.25, y: 4 } })
+    await expect(old).toHaveJSProperty('currentTime', 0, { timeout: 1000 })
+  } finally {
+    release()
+  }
+  const current = player.locator('video.on')
+  await expect(current).toHaveAttribute('src', /c3\.mp4$/)
+  await expect(current).toHaveJSProperty('paused', false)
+  await expect.poll(() => current.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(1.7)
+  expect(await current.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeLessThan(3.6)
+})
+
+test('a stalled clip can be loaded again in place before the pending request times out', async ({ page }) => {
+  await withThreeClips(page)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let requests = 0
+  await page.route(/\/preview\/video\/c\d\.mp4$/, async route => {
+    if (route.request().url().endsWith('c3.mp4') && ++requests === 1) await gate
+    await route.fulfill({ contentType: 'audio/wav', body: silentTrack(8) })
+  })
+  await page.goto('/comic/film?episode=ep')
+  const player = page.getByLabel('分镜播放器')
+  await expect(player.locator('video.on')).toHaveJSProperty('duration', 8)
+  try {
+    await player.locator('.sf-fseg').nth(2).click()
+    const retry = player.getByRole('button', { name: '重新加载视频' })
+    await expect(retry).toContainText('加载较慢', { timeout: 11500 })
+    await retry.click()
+    await expect.poll(() => requests).toBeGreaterThan(1)
+    await expect(player.locator('video.on')).toHaveAttribute('src', /c3\.mp4$/)
+    await expect(player.locator('video.on')).toHaveJSProperty('paused', false)
+    await expect(retry).toHaveCount(0)
+  } finally {
+    release()
+  }
+})
+
+test('a failed preview retries only the selected video, including a failed preload', async ({ page }) => {
+  await withThreeClips(page)
+  const writes: string[] = []
+  const fixed = new Set<string>()
+  page.on('request', req => {
+    if (/\/(render|runs|generate)(?:\/|$)/.test(req.url()) && req.method() !== 'GET') writes.push(req.url())
+  })
+  await page.route(/\/preview\/video\/c\d\.mp4$/, route => fixed.has(route.request().url().split('/').pop()!)
+    ? route.fulfill({ contentType: 'audio/wav', body: silentTrack(4) })
+    : route.fulfill({ status: 503 }))
+  await page.goto('/comic/film?episode=ep')
+  const player = page.getByLabel('分镜播放器')
+  const retry = player.getByRole('button', { name: '重新加载视频' })
+  const movie = player.locator('video.on')
+  await expect(retry).toBeVisible()
+  fixed.add('c1.mp4')
+  await retry.click()
+  await expect(movie).toHaveJSProperty('paused', false)
+  await player.locator('.sf-playbig').click()
+  await expect(movie).toHaveJSProperty('paused', true)
+  await expect.poll(() => player.locator('video[src$="c2.mp4"]').evaluateAll(nodes =>
+    nodes.some(v => !!(v as HTMLVideoElement).error))).toBe(true)
+  await expect(retry).toHaveCount(0)
+  await player.press('ArrowRight')
+  await expect(retry).toBeVisible()
+  fixed.add('c2.mp4')
+  await retry.press('Enter')
+  await expect(movie).toHaveAttribute('src', /c2\.mp4$/)
+  await expect(movie).toHaveJSProperty('paused', false)
+  await expect(retry).toHaveCount(0)
+  expect(writes).toEqual([])
+})
+
+test('cut review freezes adjacent end and start frames, plays through and leaves clips unchanged', async ({ page }) => {
+  await withThreeClips(page)
+  const writes: string[] = []
+  page.on('request', req => {
+    if (req.url().includes('/clips/') && req.method() !== 'GET') writes.push(req.url())
+  })
+  await page.route('**/c*.mp4', route => route.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' },
+    body: silentTrack(route.request().url().endsWith('c1.mp4') ? 1 : 3),
+  }))
+  await page.goto('/comic/film?episode=ep')
+  await page.getByRole('button', { name: '接戏对照' }).click()
+  const dialog = page.getByRole('dialog', { name: /接戏对照/ })
+  const videos = dialog.locator('video')
+  const timeline = dialog.getByRole('slider', { name: '切点前后' })
+  const times = () => videos.evaluateAll(items => items.map(v => Math.round((v as HTMLVideoElement).currentTime * 10)))
+  await expect.poll(times).toEqual([10, 0])
+  await expect(timeline).toHaveAttribute('min', '-1')
+  await expect(timeline).toHaveAttribute('max', '2')
+  await timeline.press('Home')
+  await expect.poll(times).toEqual([0, 0])
+  await dialog.getByRole('button', { name: '播放衔接' }).click()
+  await expect(videos.last()).toHaveJSProperty('paused', false)
+  await dialog.getByRole('button', { name: '暂停衔接' }).click()
+  await expect(videos.last()).toHaveJSProperty('paused', true)
+  await dialog.getByRole('button', { name: '回到切点' }).click()
+  await expect.poll(times).toEqual([10, 0])
+  await dialog.getByRole('combobox', { name: '选择切点' }).selectOption({ index: 1 })
+  await expect(videos.first()).toHaveAttribute('src', /c2\.mp4/)
+  await expect(videos.last()).toHaveAttribute('src', /c3\.mp4/)
+  await expect.poll(times).toEqual([30, 0])
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('.sh-pv-ver-nav')).toContainText('3/3')
+  expect(writes).toEqual([])
+})
+
+test('cut review loops the tail and head, pauses on navigation and retains viewing options', async ({ page }) => {
+  await withThreeClips(page)
+  await page.route('**/c*.mp4', route => route.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(0.65),
+  }))
+  await page.goto('/comic/film?episode=ep&clip=c1')
+  await page.getByRole('button', { name: '接戏对照' }).click()
+  const dialog = page.getByRole('dialog', { name: /接戏对照/ })
+  const prev = dialog.getByRole('button', { name: '上一个切点' })
+  const next = dialog.getByRole('button', { name: '下一个切点' })
+  const loop = dialog.getByRole('button', { name: '循环切点' })
+  await expect(prev).toBeDisabled({ timeout: 2000 })
+  await expect(loop).toHaveAttribute('aria-pressed', 'false')
+  await loop.click()
+  const videos = dialog.locator('video')
+  await videos.first().evaluate(v => v.addEventListener('play', () => {
+    v.dataset.starts = String(Number(v.dataset.starts || 0) + 1)
+  }))
+  const play = dialog.getByRole('button', { name: '播放衔接' })
+  await play.click()
+  await expect(videos.last()).toHaveJSProperty('paused', false)
+  await expect(videos.first()).toHaveAttribute('data-starts', '2')
+  await next.click()
+  await expect(next).toBeDisabled()
+  await expect(videos.first()).toHaveAttribute('src', /c2\.mp4/)
+  await expect(play).toBeEnabled()
+  await expect(loop).toHaveAttribute('aria-pressed', 'true')
+  await expect(videos.first()).toHaveJSProperty('paused', true)
+  await prev.click()
+  await expect(prev).toBeDisabled()
+  await loop.click()
+  await play.click()
+  await expect(videos.last()).toHaveJSProperty('paused', false)
+  await expect(play).toBeEnabled()
+  await expect(videos.last()).toHaveJSProperty('paused', true)
+})
+
+test('cut review does not connect clips across a missing render', async ({ page }) => {
+  await withThreeClips(page, true, 0, 2)
+  await page.goto('/comic/film?episode=ep')
+  await expect(page.getByRole('button', { name: '对比成片' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '接戏对照' })).toHaveCount(0)
+})
+
+test('cut review retries one broken clip and keeps the listening mode on the next cut', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  await withThreeClips(page)
+  let broken = true
+  await page.route('**/c*.mp4', route => broken && route.request().url().endsWith('c3.mp4')
+    ? route.fulfill({ status: 404 })
+    : route.fulfill({ contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(3) }))
+  await page.goto('/comic/film?episode=ep&clip=c3')
+  await page.getByRole('button', { name: '接戏对照' }).click()
+  const dialog = page.getByRole('dialog', { name: /接戏对照/ })
+  const play = dialog.getByRole('button', { name: '播放衔接' })
+  await expect(dialog.getByRole('alert')).toContainText('片段 03')
+  await expect(play).toBeDisabled()
+  broken = false
+  await dialog.getByRole('button', { name: '重试' }).click()
+  await expect(play).toBeEnabled()
+  await dialog.getByRole('button', { name: '静音' }).click()
+  await dialog.getByRole('button', { name: '半速播放' }).click()
+  await dialog.getByRole('combobox', { name: '选择切点' }).selectOption({ index: 0 })
+  await expect(dialog.locator('video').first()).toHaveAttribute('src', /c1\.mp4/)
+  await play.click()
+  await expect(dialog.locator('video').first()).toHaveJSProperty('muted', true)
+  await expect(dialog.locator('video').first()).toHaveJSProperty('playbackRate', 0.5)
+  expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+})
+
+test('cut review seeks to the tail before the next clip finishes loading', async ({ page }) => {
+  await withThreeClips(page)
+  let release!: () => void
+  const pending = new Promise<void>(done => { release = done })
+  await page.route('**/c*.mp4', async route => {
+    if (route.request().url().endsWith('c2.mp4')) await pending
+    await route.fulfill({ contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(3) })
+  })
+  try {
+    await page.goto('/comic/film?episode=ep')
+    await page.getByRole('button', { name: '接戏对照' }).click()
+    const dialog = page.getByRole('dialog', { name: /接戏对照/ })
+    const first = dialog.locator('video').first()
+    await expect.poll(() => first.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(2.95)
+    const play = dialog.getByRole('button', { name: '播放衔接' })
+    await expect(play).toBeDisabled()
+    release()
+    await expect(play).toBeEnabled()
+  } finally {
+    release()
+  }
+})
+
+test('cut review does not mark the first frame of an unseekable stream as the tail', async ({ page }) => {
+  await withThreeClips(page)
+  await page.route('**/c*.mp4', route => route.fulfill({ contentType: 'audio/wav', body: silentTrack(3) }))
+  await page.goto('/comic/film?episode=ep')
+  await page.getByRole('button', { name: '接戏对照' }).click()
+  const dialog = page.getByRole('dialog', { name: /接戏对照/ })
+  await expect(dialog.getByRole('alert')).toContainText('不支持跳转')
+  await expect(dialog.getByText('尾帧', { exact: true })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: '播放衔接' })).toBeDisabled()
+})
+
+test('take comparison replays only the selected versions’ own review marks inside their shared timeline', async ({ page }) => {
+  await withThreeClips(page)
+  await page.route('**/c1*.mp4', route => route.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' },
+    body: silentTrack(route.request().url().includes('-v0') ? 3 : 5),
+  }))
+  await page.goto('/comic/film?episode=ep')
+  await page.evaluate(() => {
+    const key = 'sf.clipMarks:tester:film:c1:' + location.origin + '/static/c1'
+    localStorage.setItem(key + '-v0.mp4', JSON.stringify([{ at: 136, kind: '口型', note: '叶青听到广播时应闭口' }]))
+    localStorage.setItem(key + '.mp4', JSON.stringify([{ at: 425, kind: '道具', note: '右手拿包' }]))
+    localStorage.setItem(key.replace('tester', 'another') + '-v0.mp4', JSON.stringify([{ at: 100, kind: '其他', note: '别人的标记' }]))
+  })
+  await page.getByRole('button', { name: '对比成片' }).click()
+  const modal = page.getByRole('dialog', { name: /成片对比/ })
+  const videos = modal.locator('video')
+  const old = modal.getByRole('button', { name: '历史版 00:01.36 口型' })
+  const current = modal.getByRole('button', { name: '当前版 00:04.25 道具' })
+  await expect(old).toBeEnabled({ timeout: 3500 })
+  await expect(current).toBeDisabled()
+  await expect(modal.getByText(/别人的标记/)).toHaveCount(0)
+  await old.click()
+  await expect(modal.getByText('叶青听到广播时应闭口')).toBeVisible()
+  await expect(videos.first()).toHaveJSProperty('currentTime', 1.36)
+  await expect(videos.last()).toHaveJSProperty('currentTime', 1.36)
+  const loop = modal.getByRole('button', { name: '循环标记前后各一秒' })
+  await loop.click()
+  await expect(loop).toHaveAttribute('aria-pressed', 'true')
+  await expect.poll(() => videos.first().evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(1.6)
+  await expect.poll(() => videos.first().evaluate((v: HTMLVideoElement) => v.currentTime)).toBeLessThan(1.3)
+  await modal.getByRole('button', { name: '同步暂停' }).click()
+  await modal.getByRole('combobox', { name: '对比历史版本' }).selectOption('c1-v1')
+  await expect(old).toHaveCount(0)
+  await expect(current).toBeEnabled()
+  await current.click()
+  await expect(videos.last()).toHaveJSProperty('currentTime', 4.25)
+  await expect(loop).toHaveAttribute('aria-pressed', 'false')
+  await loop.click()
+  await expect.poll(() => videos.last().evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(4.3)
+  await expect.poll(() => videos.last().evaluate((v: HTMLVideoElement) => v.currentTime)).toBeLessThan(4)
+  await modal.getByRole('button', { name: '−0.1 秒' }).click()
+  await expect(loop).toHaveAttribute('aria-pressed', 'false')
+  await expect(videos.first()).toHaveJSProperty('paused', true)
+})
+
+// 用浏览器原生的媒体时钟检查同步、暂停和进度，测试不依赖本机视频编码器。
+test('comparing takes synchronizes the common timeline and cannot replace a render', async ({ page }) => {
+  await withThreeClips(page)
+  const writes: string[] = []
+  page.on('request', req => {
+    if (req.url().includes('/clips/') && req.method() !== 'GET') writes.push(req.url())
+  })
+  await page.route('**/c1*.mp4', route => route.fulfill({
+    contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' },
+    body: silentTrack(route.request().url().includes('-v1') ? 2 : 4),
+  }))
+  await page.goto('/comic/film?episode=ep')
+  const compare = page.getByRole('button', { name: '对比成片' })
+  await expect(compare).toBeVisible({ timeout: 3500 })
+  await page.getByRole('button', { name: '更早的一版' }).click()
+  await page.getByRole('button', { name: '更早的一版' }).click()
+  await compare.click()
+  const modal = page.getByRole('dialog', { name: /成片对比/ })
+  const videos = modal.locator('video')
+  await expect(videos).toHaveCount(2)
+  await expect(videos.last()).toHaveAttribute('src', /c1-v1/)
+  await expect(page.locator('.sh-pv-ver video')).toHaveJSProperty('paused', true)
+  const seek = modal.getByRole('slider', { name: '同步进度' })
+  await expect(seek).toHaveAttribute('max', '2')
+  await seek.focus()
+  await seek.press('ArrowRight')
+  await expect(videos.first()).toHaveJSProperty('currentTime', 0.1)
+  await expect(videos.last()).toHaveJSProperty('currentTime', 0.1)
+  await modal.getByRole('button', { name: '听历史版' }).click()
+  await expect(videos.first()).toHaveJSProperty('muted', true)
+  await expect(videos.last()).toHaveJSProperty('muted', false)
+  await modal.getByRole('button', { name: '半速播放' }).click()
+  await modal.getByRole('button', { name: '同步播放' }).click()
+  await expect(videos.last()).toHaveJSProperty('playbackRate', 0.5)
+  await expect.poll(() => videos.first().evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0.22)
+  await modal.getByRole('button', { name: '同步暂停' }).click()
+  const positions = await videos.evaluateAll((items: HTMLVideoElement[]) => items.map(v => v.currentTime))
+  expect(Math.abs(positions[0] - positions[1])).toBeLessThan(0.08)
+  await modal.getByRole('combobox', { name: '对比历史版本' }).selectOption('c1-v0')
+  await expect(videos.last()).toHaveAttribute('src', /c1-v0/)
+  await expect(seek).toHaveAttribute('max', '4')
+  await expect(videos.first()).toHaveJSProperty('paused', true)
+  await page.keyboard.press('Escape')
+  await expect(modal).toHaveCount(0)
+  await expect(compare).toBeFocused()
+  await expect(page.locator('.sh-pv-ver video')).toHaveAttribute('src', /c1-v1/)
+  await page.getByRole('button', { name: '下一个片段' }).click()
+  await page.getByRole('button', { name: '下一个片段' }).click()
+  await expect(compare).toHaveCount(0)
+  expect(writes).toEqual([])
+})
+
+test('a broken comparison video can be retried without leaving the dialog', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 })
+  await withThreeClips(page)
+  let broken = true
+  await page.route('**/c1*.mp4', route => broken && route.request().url().includes('-v0')
+    ? route.fulfill({ status: 404 })
+    : route.fulfill({ contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(3) }))
+  await page.goto('/comic/film?episode=ep')
+  const compare = page.getByRole('button', { name: '对比成片' })
+  await expect(compare).toBeVisible({ timeout: 3500 })
+  await compare.click()
+  const modal = page.getByRole('dialog', { name: /成片对比/ })
+  await expect(modal.getByRole('alert')).toContainText('历史版')
+  await expect(modal.getByRole('button', { name: '同步播放' })).toBeDisabled()
+  expect(await modal.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  broken = false
+  await modal.getByRole('button', { name: '重试' }).click()
+  await expect(modal.getByRole('button', { name: '同步播放' })).toBeEnabled()
+  await expect(modal.getByRole('alert')).toHaveCount(0)
 })
 
 test('switching clips hides previously loaded versions while the new history is slow', async ({ page }) => {
@@ -535,7 +2434,7 @@ test('removing a reference waits for the edited draft and keeps its newly bound 
     const draft = '雨停了，@林逸 走进 @堂屋。'
     await editor(page).fill(draft)
     await page.getByRole('button', { name: '移除参考图 林逸' }).click()
-    await expect.poll(() => writes).toEqual([{ prompt: draft }])
+    await expect.poll(() => writes).toEqual([{ prompt: draft, expected_version: 1 }])
     release()
     await expect.poll(() => writes[1]).toMatchObject({
       prompt: '雨停了，林逸 走进 @堂屋。', expected_version: 2, referenced_asset_ids: ['room'],
@@ -560,7 +2459,7 @@ test('full prompt matches plain @ names to inline images and keeps the original 
   ].map(([kind, name, image], i) => ({
     id: 'asset-' + i, kind, name, image_url: `/comic-styles/${image}.webp`, status: 'ready', episode_indexes: [1],
   }))
-  const prompt = 'Scene: @林老头土屋堂屋\nCharacters: @林逸, @林老头\nObjects: @两张百元钞票, @茴香豆碟\n镜头缓慢推进。'
+  const prompt = 'Scene: @林老头土屋堂屋\nCharacters: @林逸, @林老头\nObjects: @两张百元钞票, @茴香豆碟\n镜头缓慢推进。<d>[Chinese]刚刚@林逸了，\n我在@街口等他。</d>'
   const look = { id: 'young', label: '年轻时', url: '/comic-styles/nineties-hong-kong-film.webp' }
   const first = { ...clip, prompt, referenced_asset_ids: assets.slice(0, 5).map(a => a.id),
     asset_looks: { [assets[1].id]: { look: look.id, url: look.url } } }
@@ -644,7 +2543,7 @@ test('a failed autosave keeps the draft and waits for an edit or explicit retry'
   await expect.poll(() => writes).toBe(2)
 })
 
-for (const destination of ['clip', 'episode']) {
+for (const destination of ['clip', 'episode', 'linked clip', 'linked episode']) {
   test(`switching ${destination} keeps the prompt editable when its save fails`, async ({ page }) => {
     await workspace(page)
     const first = { id: 'ep', project_id: 'film', index: 1, title: '开场' }
@@ -668,6 +2567,12 @@ for (const destination of ['clip', 'episode']) {
         : route.fulfill({ status: 503, json: { detail: '暂时无法保存' } })
     })
     const change = async () => {
+      if (destination.startsWith('linked')) {
+        return page.evaluate(url => {
+          history.pushState({}, '', url)
+          window.dispatchEvent(new PopStateEvent('popstate'))
+        }, destination === 'linked clip' ? '?episode=ep&fragment=f2' : '?episode=ep2&clip=c3')
+      }
       if (destination === 'clip') return page.getByRole('button', { name: '下一个片段' }).click()
       await page.locator('.sh-ws-ep button').click()
       await page.getByRole('option', { name: /夜景/ }).click()
@@ -678,11 +2583,12 @@ for (const destination of ['clip', 'episode']) {
     await change()
     await expect(page.getByRole('button', { name: /保存失败.*重试/ })).toBeVisible({ timeout: 2000 })
     await expect(editor(page)).toHaveText('灯光逐渐变暗')
+    if (destination.startsWith('linked')) await expect(page).toHaveURL(/episode=ep&clip=c$/, { timeout: 2000 })
     expect(writes).toEqual(['灯光逐渐变暗'])
     online = true
     await editor(page).fill('灯光逐渐熄灭')
     await change()
-    await expect(editor(page)).toHaveText(destination === 'clip' ? next.prompt : '夜色降临')
+    await expect(editor(page)).toHaveText(destination.endsWith('clip') ? next.prompt : '夜色降临')
     expect(writes.filter(value => value === '灯光逐渐熄灭')).toHaveLength(1)
   })
 }
@@ -813,4 +2719,123 @@ test('one slow task detail does not hide another failed generation', async ({ pa
   } finally {
     release()
   }
+})
+
+test('seeking into an unfinished preload keeps the requested position without autoplay', async ({ page }) => {
+  await withThreeClips(page)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/c*.mp4', async route => {
+    if (route.request().url().endsWith('c2.mp4')) await gate
+    await route.fulfill({ contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(8) })
+  })
+  const player = page.getByLabel('分镜播放器')
+  try {
+    await page.goto('/comic/film?episode=ep')
+    await expect(player.locator('video[src$="c2.mp4"]')).toHaveCount(1)
+    const second = player.locator('.sf-fseg').nth(1)
+    await second.click({ position: { x: (await second.boundingBox())!.width * 0.75, y: 4 } })
+    await expect(page.locator('.sh-tl-picked')).toHaveText('片段 02')
+  } finally {
+    release()
+  }
+  const video = player.locator('video.on')
+  await expect(video).toHaveAttribute('src', /c2\.mp4$/)
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime), { timeout: 2500 }).toBeGreaterThan(5.6)
+  expect(await video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeLessThan(6.4)
+  await expect(video).toHaveJSProperty('paused', true)
+})
+
+for (const reason of ['reload', 'conflict'] as const) {
+  test('a prompt draft survives ' + reason + ' and waits for explicit review against the saved version', async ({ page }) => {
+    const state = await workspace(page)
+    const writes: unknown[] = []
+    await page.route('**/clips/c', route => {
+      if (route.request().method() === 'GET') return route.fulfill({ json: { clip: state.clip } })
+      const body = route.request().postDataJSON()
+      writes.push(body)
+      if (body.expected_version !== state.clip.version) return route.fulfill({ status: 409, json: { detail: '提示词已更新' } })
+      state.clip = { ...state.clip, version: state.clip.version + 1, prompt: body.prompt }
+      return route.fulfill({ json: { clip: state.clip } })
+    })
+    await page.goto('/comic/film?episode=ep')
+    await expect(editor(page)).toHaveText(clip.prompt)
+    const draft = '雨停了，阿璃倚在车窗边。'
+    state.clip = { ...clip, prompt: '另一窗口保存的分镜', version: 2 }
+    await editor(page).fill(draft)
+    if (reason === 'reload') await page.reload()
+    const review = page.getByRole('button', { name: /核对两稿/ })
+    await expect(review).toBeVisible({ timeout: 4000 })
+    await expect(editor(page)).toHaveText(draft)
+    await review.click()
+    const dialog = page.getByRole('dialog', { name: /核对提示词/ })
+    await expect(dialog).toContainText(state.clip.prompt)
+    await expect(dialog).toContainText(draft)
+    expect(writes).toEqual(reason === 'reload' ? [] : [{ prompt: draft, expected_version: 1 }])
+    if (reason === 'reload') {
+      await dialog.getByRole('button', { name: '保存本地稿' }).click()
+      await expect.poll(() => writes).toEqual([{ prompt: draft, expected_version: 2 }])
+    } else {
+      await dialog.getByRole('button', { name: '保留项目稿' }).click()
+      await expect(editor(page)).toHaveText(state.clip.prompt)
+      expect(writes).toHaveLength(1)
+    }
+    await expect(review).toHaveCount(0)
+    await page.reload()
+    await expect(editor(page)).toHaveText(state.clip.prompt)
+    await expect(review).toHaveCount(0)
+    expect(writes).toHaveLength(1)
+  })
+}
+
+test('the editor keeps line breaks from native block input and does not join speakers on reload', async ({ page }) => {
+  const state = await workspace(page)
+  const lines = '列车内\n\n阿澈（心声）：到站了。\n广播：请带好随身物品。'
+  await page.goto('/comic/film?episode=ep')
+  await expect(editor(page)).toHaveText(clip.prompt)
+  await editor(page).fill(lines)
+  await page.reload()
+  await expect(editor(page)).toHaveText(lines)
+  await page.route('**/clips/c', route => route.fulfill({ json: { clip: state.clip } }))
+  await page.getByRole('button', { name: /核对两稿/ }).click()
+  const preview = page.getByRole('dialog', { name: '核对提示词' }).locator('pre').last()
+  expect(await preview.textContent()).toBe(lines)
+})
+
+test('a network failure during review never offers a blind overwrite and a racing update is protected', async ({ page }) => {
+  const state = await workspace(page)
+  const attempts: number[] = []
+  let online = false
+  await page.route('**/clips/c', route => {
+    if (route.request().method() === 'GET') return !online
+      ? route.fulfill({ status: 404, json: { detail: '片段暂不可用' } })
+      : route.fulfill({ json: { clip: state.clip } })
+    attempts.push(route.request().postDataJSON().expected_version)
+    return route.fulfill({ status: attempts.length === 1 ? 503 : 409, json: { detail: '保存失败' } })
+  })
+  await page.goto('/comic/film?episode=ep')
+  await expect(editor(page)).toHaveText(clip.prompt)
+  const draft = '小巷雨声渐弱。'
+  await editor(page).fill(draft)
+  await expect(page.getByRole('button', { name: /保存失败.*重试/ })).toBeVisible()
+  state.clip = { ...clip, version: 2, prompt: '远处传来一声鸟鸣。' }
+  await page.reload()
+  const review = page.getByRole('button', { name: /核对两稿/ })
+  await review.click()
+  const dialog = page.getByRole('dialog', { name: '核对提示词' })
+  const save = dialog.getByRole('button', { name: '保存本地稿' })
+  await expect(dialog.getByRole('alert')).toContainText('读取失败')
+  await expect(save).toBeDisabled()
+  online = true
+  await dialog.getByRole('button', { name: '重新读取' }).click()
+  await expect(dialog).toContainText(state.clip.prompt)
+  state.clip = { ...clip, version: 3, prompt: '一只猫穿过街头。' }
+  await save.click()
+  await expect(review).toContainText('版本冲突')
+  await review.click()
+  await expect(dialog).toContainText(state.clip.prompt)
+  await expect(dialog).toContainText(draft)
+  await dialog.getByRole('button', { name: '保留项目稿' }).click()
+  await expect(editor(page)).toHaveText(state.clip.prompt)
+  expect(attempts).toEqual([1, 2])
 })

@@ -51,6 +51,10 @@ class Session:
             return Rows(self.cloud_addresses)
         return Rows(self.clips if model is ProjectClip else self.fragments)
 
+    async def scalars(self, statement):
+        assert statement.column_descriptions[0]["entity"] is TaskRun
+        return Rows(list(self.children.values()))
+
     def get_bind(self):
         return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
 

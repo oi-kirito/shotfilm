@@ -25,6 +25,29 @@ def _clip(*lines_by_shot):
 
 
 @pytest.mark.asyncio
+async def test_source_turns_restore_stale_speakers_and_times_without_changing_the_document():
+    member = _member("林逸（心声）：别动。女孩：别动。林逸：快走！")
+    clip = _clip([("女孩", "别动。", 0.2, 1.2), ("林逸", "别动。", 1.4, 2.4), ("林逸", "快走！", 2.5, 3.8)])
+    clip.shots[0]["speech"][-1]["speech_type"] = "voice_over"
+    prompt, speech = await _clip_video_prompt(None, clip, [member], profile=H3)
+    assert speech == "女孩：别动。；林逸：快走！"
+    assert prompt.count("别动。") == 2 and prompt.count("快走！") == 1
+    assert [(c["speaker"], c["start"]) for c in comic._voice_cues(clip, [member])] == [
+        ("", 0.2), ("女孩", 1.4), ("林逸", 2.5)]
+    assert comic._audio_speakers(clip, [member]) == ["女孩", "林逸"]
+    assert clip.shots[0]["speech"][0]["speaker"] == "女孩"
+    assert clip.shots[0]["speech"][-1]["speech_type"] == "voice_over"
+
+
+def test_source_turns_do_not_reassign_an_unmatched_line_to_a_different_character():
+    clip = _clip([("女孩", "明天见。", 0.2, 1.2)])
+    members = [_member("林逸：再见。")]
+    normalized = comic._normalize_shot_speech(clip.shots, members)
+    assert normalized[0]["speech"][0]["speaker"] == "女孩"
+    assert comic._shot_speech_source_issues(normalized, members)
+
+
+@pytest.mark.asyncio
 async def test_fast_h3_inner_voice_and_dialogue_of_same_visible_person_keep_their_windows():
     member = _member("林逸（内心）：怎么是她？\n林逸：早上好。")
     clip = _clip([("林逸", "怎么是她？", 0.2, 1.5), ("林逸", "早上好。", 2, 3)])
@@ -63,9 +86,19 @@ async def test_fast_compiler_keeps_identical_thought_and_spoken_line_distinct(mo
     plan = FastPlan(prompt, known_names=["林逸"])
     result = plan.fill({uid: "A calm reaction." for uid in plan.units})
     assert result.count("<d>[Chinese] 不可能。</d>") == 2
-    assert "off-screen voiceover: <d>[Chinese] 不可能。</d> Speak only within 0.20-1.50" in result
+    assert "off-screen voiceover: <d>[Chinese] 不可能。</d> while all visible lips remain completely closed. Speak only within 0.20-1.50" in result
     assert "(S1) says: <d>[Chinese] 不可能。</d> Speak only within 2.00-3.00" in result
     assert "lips closed, no lip-sync" in result and not requests_subtitles(result)
+
+
+@pytest.mark.asyncio
+async def test_reverse_shot_listeners_stay_silent_as_a_voice_is_heard_from_outside_frame():
+    clip = _clip([("女孩", "等等我。", 1, 2), ("林逸", "怎么了？", 3, 4)])
+    prompt, _ = await _clip_video_prompt(None, clip, [_member("女孩：等等我。\n林逸：怎么了？")], profile=H3)
+    assert "the off-screen speaker 女孩 (S1) says in an off-screen voiceover" in prompt
+    assert "等等我。</d> while all visible lips remain completely closed." in prompt
+    assert "the on-screen speaker 林逸 (S2) says: <d>[Chinese] 怎么了？</d>" in prompt
+    assert prompt.count("while all visible lips remain completely closed") == 1
 
 
 @pytest.mark.asyncio

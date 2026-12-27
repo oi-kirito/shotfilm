@@ -1,8 +1,9 @@
 /* 项目包进度弹窗的补充样式（基础 .sh-pkg-* 在 comic-home.css） */
-.sh-pkg-card.sh-pkg-card-wide { width: min(520px, calc(100vw - 48px)); }
+.sh-pkg-card.sh-pkg-card-wide { width: min(520px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; }
 .sh-pkg-ico.ok { background: rgba(80, 200, 120, 0.16); color: #6fdc95; }
 .sh-pkg-ico.warn { background: rgba(255, 190, 80, 0.16); color: #ffc76a; }
-.sh-pkg-main .msg.wrap { white-space: normal; line-height: 1.6; }
+.sh-pkg-main .msg.wrap { white-space: normal; line-height: 1.6; overflow-wrap: anywhere; }
+.sh-pkg-main time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 .sh-pkg-phases {
   display: flex; gap: 4px; margin: 6px 0 2px; padding: 0; list-style: none;
@@ -49,3 +50,9 @@
 .sh-pkg-fails .n { color: #ececf1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sh-pkg-fails .r { grid-column: 2; color: #a6a6b0; line-height: 1.5; }
 .sh-pkg-main .acts { flex-wrap: wrap; gap: 8px; }
+@media (max-width: 480px) {
+  .sh-pkg-card.sh-pkg-card-wide { padding: 16px; }
+  .sh-pkg-card-wide .sh-pkg-ico, .sh-pkg-card-wide .sh-pkg-spin { display: none; }
+  .sh-pkg-phases li { flex-direction: column; padding-inline: 0; }
+  .sh-pkg-main .acts button { flex: 1 0 auto; min-height: 36px; }
+}

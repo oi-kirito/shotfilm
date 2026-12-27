@@ -137,6 +137,9 @@ SCHEMA_PATCHES: list[str] = [
     "ALTER TABLE project_fragments ADD COLUMN IF NOT EXISTS ref_image_urls JSONB",
     "ALTER TABLE project_fragments ADD COLUMN IF NOT EXISTS ref_video_urls JSONB",
     "ALTER TABLE project_fragments ADD COLUMN IF NOT EXISTS ref_audio_urls JSONB",
+    # --- 12-24：跨镜头角色参考显式选择（人物一致性），本镜明确指定要用的角色资产 id，覆盖自动匹配 ---
+    # None=未设置，按旧逻辑走；additive-only，不影响老行（见 models/project.py 的字段注释）。
+    "ALTER TABLE project_fragments ADD COLUMN IF NOT EXISTS character_asset_ids JSONB",
     # --- 分镜正文：一镜只留「类型 + 正文 + 时长」（对齐 aimetis /manual 的口径）---
     # 老的 7 个台本列（dialogue/camera/…/sound）**不删**，改成只读历史。
     #

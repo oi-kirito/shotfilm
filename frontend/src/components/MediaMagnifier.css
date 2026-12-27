@@ -1,0 +1,8 @@
+.sf-media-zoom { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; color: #fff; background: transparent; cursor: zoom-in; }
+.sf-media-zoom:focus-visible { outline-offset: -3px; }
+.sf-media-zoom svg { position: absolute; right: 6px; bottom: 6px; padding: 5px; background: #0d0d16b3; border-radius: 6px; box-sizing: content-box; }
+.sf-media-zoom[aria-pressed=true] { cursor: zoom-out; touch-action: none; }
+.sf-media-zoom[aria-pressed=true]:active { cursor: grabbing; }
+:is(img,video):has(+ .sf-media-zoom[aria-pressed=true]) {
+  transform: scale(2.5); transform-origin: var(--detail-origin, center);
+}

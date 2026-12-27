@@ -35,6 +35,13 @@ def test_bad_reference_or_duration_is_not_silently_replaced():
         _normalize_workflow_duration(plan(), 12)
 
 
+def test_duplicate_image_edges_do_not_shift_h3_picture_numbers():
+    source = plan()
+    source['shots'][0]['reference_keys'] = ['woman', 'woman']
+    cleaned = _sanitize_actions([source], {'nodes': [], 'edges': []})[0]
+    assert cleaned['shots'][0]['reference_keys'] == ['woman']
+
+
 def test_one_click_loads_production_skill_but_layout_does_not():
     assert '一键出片' in [name for name, _ in _canvas_skills('用ComfyUI一键出片10秒')]
     assert not _canvas_skills('把画布排紧凑')
@@ -85,6 +92,9 @@ async def test_u30_pins_the_selected_workflow_and_links_only_consecutive_same_sc
     first, second = source['shots']
     first.update(scene_key='street')
     second.update(scene_key='street', scene_change=False)
+    first.update(characters=['甲', '乙'])
+    second.update(characters=['乙'])
+    source['shots'].append({**second, 'label': 'reverse angle', 'characters': ['丙']})
     source['shots'].append({**second, 'label': 'next scene', 'scene_key': 'house', 'scene_change': True})
 
     async def resolve(*args, **kwargs):
@@ -101,9 +111,9 @@ async def test_u30_pins_the_selected_workflow_and_links_only_consecutive_same_sc
     monkeypatch.setattr(canvas_agent, 'ark_chat', chat)
     monkeypatch.setattr(canvas_agent, 'compile_production_h3', compile_h3)
     result = await canvas_agent.canvas_agent_reply(None, graph={'nodes': [], 'edges': []},
-        message='用U30一键整片 15秒，生成并合成', selected_node_ids=[], model_str=None,
+        message='用U30一键整片 20秒，生成并合成', selected_node_ids=[], model_str=None,
         available_workflows=[{'id': 'quality', 'prompt_profile': 'h3', 'quality_u30': True}])
     action = result['actions'][0]
     assert action['params']['video_model'] == '__comfy_workflow__:quality'
-    assert [bool(shot.get('continuity_reference')) for shot in action['shots']] == [False, True, False]
+    assert [bool(shot.get('continuity_reference')) for shot in action['shots']] == [False, True, False, False]
     assert result['actions'][-1]['type'] == 'generate'

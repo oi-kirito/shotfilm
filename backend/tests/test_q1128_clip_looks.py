@@ -71,7 +71,10 @@ def test_look_switched_between_clips():
 
 
 def test_wiring_in_render_and_continuity_and_writer():
-    assert "apply_clip_looks" in inspect.getsource(comic._h3_reference_assets)
+    for select_refs in (comic._h3_reference_assets, comic._visual_reference_assets):
+        assert "_reference_candidates" in inspect.getsource(select_refs)
+    assert "_clip_assets_with_images" in inspect.getsource(comic._reference_candidates)
+    assert "apply_clip_looks" in inspect.getsource(comic._clip_assets_with_images)
     assert "_clip_look_switched" in inspect.getsource(comic._requires_previous_frame)
     src = inspect.getsource(comic._generate_official_h3_impl)
     assert "look_labels" in src and "look_descs" in src and "服装以本段定妆图为准" in src

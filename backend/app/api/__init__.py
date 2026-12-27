@@ -14,6 +14,7 @@ from app.api import (
     comfyui,
     conversations,
     episode_export,
+    jianying_export,
     generations,
     junction_verify,
     projects,
@@ -40,6 +41,7 @@ api_router.include_router(assets.router)
 api_router.include_router(projects.router)
 api_router.include_router(project_canvas.router)
 api_router.include_router(episode_export.router)
+api_router.include_router(jianying_export.router)
 api_router.include_router(junction_verify.router)
 api_router.include_router(character_check.router)
 api_router.include_router(project_cases.router)

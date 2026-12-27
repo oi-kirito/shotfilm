@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { FolderOpen, LayoutGrid } from 'lucide-react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../lib/store'
 import { ApiError, get } from '../lib/api'
@@ -193,31 +194,41 @@ export default function ShuoHeader() {
   /* ---------- AI 助手统一入口：只在有上下文的页面出现，自动交给当前页面的面板 ---------- */
   const aiCtx: '' | 'workspace' | 'canvas' = canvasId ? 'canvas' : /^\/comic\/[^/]+/.test(loc.pathname) ? 'workspace' : ''
   const [aiOpen, setAiOpen] = useState(false)
-  useEffect(() => {
+  const pendingAi = useRef(false)
+  const aiEvent = aiCtx === 'workspace' ? WORKSPACE_ASSISTANT_EVENT : CANVAS_AGENT_EVENT
+  useLayoutEffect(() => {
+    if (!aiCtx || pendingAi.current) setAiOpen(false)
+    pendingAi.current = false
     const onState = (event: Event) => {
       const detail = (event as CustomEvent<AiStateDetail>).detail
-      if (detail) setAiOpen(detail.open)
+      if (detail?.source !== aiCtx) return
+      if (pendingAi.current) {
+        pendingAi.current = false
+        if (!detail.open) {
+          window.dispatchEvent(new CustomEvent<AiToggleDetail>(aiEvent, { detail: { toggle: true } }))
+          return
+        }
+      }
+      setAiOpen(detail.open)
     }
     window.addEventListener(AI_STATE_EVENT, onState)
     return () => window.removeEventListener(AI_STATE_EVENT, onState)
-  }, [])
-  useEffect(() => {
-    if (!aiCtx) setAiOpen(false)
-  }, [aiCtx])
+  }, [aiCtx, aiEvent, loc.pathname])
   function toggleAi() {
     const detail: AiToggleDetail = { toggle: true }
-    if (aiCtx === 'workspace') {
-      window.dispatchEvent(new CustomEvent<AiToggleDetail>(WORKSPACE_ASSISTANT_EVENT, { detail }))
-      return
+    window.dispatchEvent(new CustomEvent<AiToggleDetail>(aiEvent, { detail }))
+    // 顶栏先于页面模块加载。只在本页首次报告状态时兑现，连按两次抵消。
+    if (!detail.handled) {
+      pendingAi.current = !pendingAi.current
+      setAiOpen(pendingAi.current)
     }
-    window.dispatchEvent(new CustomEvent<AiToggleDetail>(CANVAS_AGENT_EVENT, { detail }))
   }
 
   return (
     <header className="sh-header">
       <div className="sh-left">
         {/* 版本号不再常驻顶栏（设置 → 常规 / 错误诊断里有），悬停 logo 可看 */}
-        <Link to="/projects" className="sh-logo" title={`ShotFilm V${pkg.version} · 回到首页`} onClick={event => {
+        <Link to="/projects" className="sh-logo" aria-label="ShotFilm" title={`ShotFilm V${pkg.version} · 回到首页`} onClick={event => {
           if (!canvasId || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
           event.preventDefault()
           void leave(() => nav('/projects'))
@@ -229,6 +240,15 @@ export default function ShuoHeader() {
       </div>
       <div className="sh-center" aria-hidden="true" />
       <div className="sh-right">
+        {(loc.pathname === '/projects' || loc.pathname === '/assets') && (
+          <div className="sh-pts sh-library-link">
+            {loc.pathname === '/projects' ? (
+              <Link to="/assets"><FolderOpen size={15} aria-hidden />素材库</Link>
+            ) : (
+              <Link to="/projects?list=1"><LayoutGrid size={15} aria-hidden />我的项目</Link>
+            )}
+          </div>
+        )}
         {aiCtx ? (
           <button type="button" className={`sh-ai-entry${aiOpen ? ' on' : ''}`} aria-pressed={aiOpen}
             title={aiCtx === 'canvas' ? 'AI 助手：会带上当前画布和选中的节点' : 'AI 助手：会带上当前项目、分集和所在步骤'}

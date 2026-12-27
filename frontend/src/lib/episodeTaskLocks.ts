@@ -46,7 +46,17 @@ export function episodeTaskLocks(
     ids.forEach((id) => reserved.add(id))
     /* p12：「连续生成」往后带出来的段只记在 result.render_scope_ids（payload 里只有用户点的那几段）。
        也算排队范围：被带上的段在轮到之前显示「排队中」，不再像没任务一样显示「待生成 / 未出片」 */
-    if (Array.isArray(result.render_scope_ids)) result.render_scope_ids.forEach((id) => reserved.add(String(id)))
+    if (Array.isArray(result.render_scope_ids) && result.render_scope_ids.length) {
+      result.render_scope_ids.forEach((id) => reserved.add(String(id)))
+    } else if (payload.follow_chain === true && !payload.render_parent_id && ids.length > 1) {
+      const picked = new Set(ids)
+      const positions = clips.flatMap((clip, i) => clip.source_segment_ids.some(id => picked.has(id)) ? [i] : [])
+      if (positions.length > 1) {
+        for (const clip of clips.slice(positions[0] + 1, positions[positions.length - 1])) {
+          clip.source_segment_ids.forEach(id => reserved.add(id))
+        }
+      }
+    }
     // 整批结束前失败的片段仍要防重复提交，但不能再当成待出片。
     if (Array.isArray(result.video_failures)) {
       for (const failure of result.video_failures) {

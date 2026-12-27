@@ -1,0 +1,89 @@
+{
+  "1": {
+    "class_type": "AICG3D_Image_ModelLoader",
+    "inputs": {
+      "主模型": "Krea2\\Krea2-rayArtshoot_v5_int8_convrot.safetensors",
+      "精度": "default",
+      "文本编码器": "qwen3vl_4b_fp8_scaled.safetensors",
+      "编码器类型": "krea2",
+      "VAE": "Wan2_1_VAE_bf16.safetensors",
+      "LoRA_1": "无",
+      "LoRA_1_强度": 1,
+      "LoRA_1_启用": false,
+      "LoRA_2": "无",
+      "LoRA_2_强度": 1,
+      "LoRA_2_启用": false,
+      "LoRA_3": "krea2-Cc-MJ-风格滤镜.safetensors",
+      "LoRA_3_强度": 0.45,
+      "LoRA_3_启用": true,
+      "LoRA_4": "K2-MJ美学增强Afterlight_v1.safetensors",
+      "LoRA_4_强度": 0.32,
+      "LoRA_4_启用": true,
+      "LoRA_5": "无",
+      "LoRA_5_强度": 1,
+      "LoRA_5_启用": false,
+      "LoRA_6": "无",
+      "LoRA_6_强度": 1,
+      "LoRA_6_启用": false,
+      "LoRA_7": "无",
+      "LoRA_7_强度": 1,
+      "LoRA_7_启用": false,
+      "LoRA_8": "无",
+      "LoRA_8_强度": 1,
+      "LoRA_8_启用": false,
+      "LoRA_9": "无",
+      "LoRA_9_强度": 1,
+      "LoRA_9_启用": false
+    }
+  },
+  "2": {
+    "class_type": "AICG3D_Image_Prompt",
+    "inputs": {
+      "模型包": [
+        "1",
+        0
+      ],
+      "正面提示词": "",
+      "负面提示词": "",
+      "分辨率": "自定义",
+      "宽高比": "16:9 横屏",
+      "宽度": 1536,
+      "高度": 864,
+      "批次": 1,
+      "条件重平衡": "均衡(推荐)",
+      "倍数": 32
+    }
+  },
+  "3": {
+    "class_type": "AICG3D_Image_Sampler",
+    "inputs": {
+      "渲染管线": [
+        "2",
+        0
+      ],
+      "随机种": 0,
+      "步数": 10,
+      "CFG": 1,
+      "采样器": "heunpp2",
+      "调度器": "simple",
+      "降噪": 1,
+      "添加噪声": "开启",
+      "起始步数": 0,
+      "结束步数": 10000,
+      "返回剩余噪声": "关闭",
+      "超分放大": "关闭",
+      "超分倍数": 2,
+      "采样预览": "关闭"
+    }
+  },
+  "4": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "3",
+        0
+      ],
+      "filename_prefix": "ShotFilm/Character"
+    }
+  }
+}

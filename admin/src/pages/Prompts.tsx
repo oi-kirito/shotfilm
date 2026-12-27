@@ -44,7 +44,7 @@ type Builtin = {
   updated_at: string | null
 }
 
-/** 出片质检反复命中的问题；采纳后写进该题材 clip 阶段的系统提示词。 */
+/** 采纳后写进对应题材和阶段的系统提示词。 */
 type QaCandidate = {
   id: string
   project_type: string
@@ -80,14 +80,18 @@ export default function Prompts() {
   const [ptKey, setPtKey] = useState('')
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
-  const [cands, setCands] = useState<QaCandidate[]>([])
+  const [cands, setCands] = useState<QaCandidate[] | null>(null)
+  const [cRefresh, setCRefresh] = useState(0)
+  const [cError, setCError] = useState('')
   const [cCounts, setCCounts] = useState<Record<string, number>>({})
   const [cStatus, setCStatus] = useState('pending')
 
   async function load() {
     try {
-      const r = await get<Resp>('/admin/prompt-templates')
-      const b = await get<{ items: Builtin[] }>('/admin/prompt-templates/builtin')
+      const [r, b] = await Promise.all([
+        get<Resp>('/admin/prompt-templates'),
+        get<{ items: Builtin[] }>('/admin/prompt-templates/builtin'),
+      ])
       setData(r)
       setBin(b.items)
       setErr('')
@@ -101,26 +105,29 @@ export default function Prompts() {
     void load()
   }, [])
 
-  async function loadCands() {
-    try {
-      const r = await get<{ items: QaCandidate[]; counts: Record<string, number> }>(
-        '/admin/qa-candidates',
-        { status: cStatus, project_type: ptype },
-      )
+  useEffect(() => {
+    if (!ptype) return
+    let active = true
+    setCands(null)
+    setCError('')
+    void get<{ items: QaCandidate[]; counts: Record<string, number> }>(
+      '/admin/qa-candidates',
+      { status: cStatus, project_type: ptype },
+    ).then((r) => {
+      if (!active) return
       setCands(r.items)
       setCCounts(r.counts || {})
-    } catch (e) {
-      setErr((e as Error).message || '候选规则加载失败')
-    }
-  }
-
-  useEffect(() => {
-    if (ptype) void loadCands()
-    // 只跟「题材 + 状态」两个条件走，其余刷新由显式调用触发
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cStatus, ptype])
+    }).catch((e) => {
+      if (active) setCError((e as Error).message || '候选规则加载失败')
+    })
+    return () => { active = false }
+  }, [cStatus, ptype, cRefresh])
 
   async function act(c: QaCandidate, action: 'adopt' | 'dismiss' | 'undo') {
+    if (action !== 'dismiss' && bsel?.stage === c.stage && bdraft !== bsel.body) {
+      setErr(`请先保存「${bsel.stage_label}」的修改，再处理这条规则。`)
+      return
+    }
     setSaving(true)
     try {
       await post(`/admin/qa-candidates/${c.id}/${action}`)
@@ -128,7 +135,8 @@ export default function Prompts() {
         action === 'adopt' ? '已采纳进提示词' : action === 'undo' ? '已撤销采纳' : '已丢弃',
       )
       setErr('')
-      await Promise.all([loadCands(), load()])
+      setCRefresh((n) => n + 1)
+      if (action !== 'dismiss') await load()
     } catch (e) {
       setErr((e as Error).message || '操作失败')
     } finally {
@@ -287,7 +295,7 @@ export default function Prompts() {
   }
 
   function selectType(key: string) {
-    if (key !== ptype && !confirmLeave()) return
+    if (key === ptype || !confirmLeave()) return
     setPtype(key)
     setSelId('')
     setDraft(null)
@@ -324,7 +332,7 @@ export default function Prompts() {
           : '加载中…'
       }
       actions={
-        <button className="ad-btn" onClick={() => void load()} disabled={saving}>
+        <button className="ad-btn" onClick={() => { void load(); setCRefresh((n) => n + 1) }} disabled={saving}>
           刷新
         </button>
       }
@@ -340,6 +348,7 @@ export default function Prompts() {
           <button
             key={p.key}
             className={`ad-btn sm${ptype === p.key ? ' primary' : ''}`}
+            disabled={saving}
             onClick={() => selectType(p.key)}
           >
             {p.label}
@@ -406,7 +415,7 @@ export default function Prompts() {
         <div className="ad-row wrap" style={{ gap: 8, alignItems: 'center' }}>
           <span style={{ fontWeight: 600 }}>质检候选规则</span>
           <span className="ad-small ad-muted">
-            出片质检反复命中的问题，以及用户标「满意」的做法；采纳后写进当前题材「片段提示词」的系统提示词，新项目首次生成就带上
+            采纳后，规则会写入卡片所示题材和阶段的系统提示词。
           </span>
           <div className="ad-grow" />
           {(['pending', 'adopted', 'dismissed'] as const).map((s) => (
@@ -416,14 +425,21 @@ export default function Prompts() {
               onClick={() => setCStatus(s)}
               disabled={saving}
             >
-              {QA_STATUS[s]} {cCounts[s] ?? 0}
+              {QA_STATUS[s]} {cands ? cCounts[s] ?? 0 : '…'}
             </button>
           ))}
         </div>
-        {cands.length === 0 ? (
+        {cError ? (
+          <div role="alert" className="ad-row" style={{ marginTop: 10, color: 'var(--err)' }}>
+            {cError}
+            <button className="ad-btn sm" onClick={() => setCRefresh((n) => n + 1)}>重试</button>
+          </div>
+        ) : !cands ? (
+          <div role="status" className="ad-small ad-muted" style={{ marginTop: 10 }}>正在加载候选规则…</div>
+        ) : cands.length === 0 ? (
           <div className="ad-small ad-muted" style={{ marginTop: 10 }}>
             {cStatus === 'pending'
-              ? '当前题材还没有候选规则 —— 出片质检打回的问题会自动进这里，用户标「满意」的做法也会进来'
+              ? '当前题材暂无待处理的质检问题或用户反馈'
               : '这个状态下还没有记录'}
           </div>
         ) : (
@@ -438,6 +454,7 @@ export default function Prompts() {
             >
               <div className="ad-row wrap" style={{ gap: 6, alignItems: 'center' }}>
                 <span className="ad-tag">{c.project_type_label}</span>
+                <span className="ad-tag">{blist.find((b) => b.stage === c.stage)?.stage_label || c.stage}</span>
                 {c.kind === 'good' ? (
                   <span className="ad-tag accent">正例 · 要沿用</span>
                 ) : (
@@ -580,6 +597,7 @@ export default function Prompts() {
                 className="ad-textarea"
                 style={{ minHeight: 420, fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
                 value={bdraft}
+                readOnly={saving}
                 onChange={(e) => setBdraft(e.target.value)}
               />
               <div className="ad-row" style={{ gap: 12, alignItems: 'center', marginTop: 10 }}>

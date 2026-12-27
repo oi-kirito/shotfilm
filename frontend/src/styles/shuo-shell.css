@@ -49,6 +49,14 @@ body:has(.sh-auth) {
 .sh-pts a { display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; color: #ececf1; text-decoration: none; font-size: 12.5px; }
 .sh-pts a + a { border-left: 1px solid #2a2a31; padding: 0 10px; }
 .sh-pts a:hover { background: #1c1c22; }
+.sh-library-link a:focus-visible { outline: 2px solid var(--focus-color, #b9a6ff); outline-offset: -2px; border-radius: 7px; }
+@media (max-width: 440px) {
+  .sh-library-link a { padding-inline: 8px; white-space: nowrap; }
+  .sh-header:has(.sh-library-link) { column-gap: 6px; }
+}
+@media (max-width: 374px) {
+  .sh-header:has(.sh-library-link) .sh-logo span { display: none; }
+}
 .sh-pts .ic { font-size: 14px; }
 .sh-bell { position: relative; width: 32px; height: 30px; border-radius: 8px; border: 1px solid #2a2a31; background: #111115; color: #ececf1; display: grid; place-items: center; cursor: pointer; }
 .sh-bell:hover { background: #1c1c22; }

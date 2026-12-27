@@ -40,6 +40,43 @@ describe('canvas media prompt sources', () => {
     ])
   })
 
+  it('keeps this shot’s script and skips the scripts behind the previous video, audio and reference sheet', () => {
+    const nodes = [
+      node('target', 'video_generation'), node('prev', 'video_generation'),
+      node('audio', 'audio_generation'), node('sheet', 'image_generation'),
+      node('stale', 'prompt', '林老头：任务交给你。'), node('now', 'prompt', '乘客转身。'),
+    ]
+    const edges = ['prev', 'sheet', 'audio'].flatMap((source, i) => [
+      { id: source, source: 'stale', target: source },
+      { id: source + 'out', source, target: 'target', data: { role: ['tail_frame', 'reference', ''][i] } },
+    ])
+    expect(canvasTextSources('target', new Map(nodes.map(n => [n.id, n])), [
+      ...edges, { id: 'text', source: 'now', target: 'target' },
+    ])).toEqual([{ id: 'now', label: '提示词', text: '乘客转身。' }])
+  })
+
+  it('shows the supplied text on a connected image without copying it into the editable prompt', () => {
+    const text = node('source', 'prompt', '老街下雨。', '画面')
+    const image = node('target', 'image_generation')
+    expect(sources([text, image], [['source', 'target']])).toEqual([
+      { id: 'source', label: '画面', text: '老街下雨。' },
+    ])
+    expect(image.data.prompt).toBe('')
+  })
+
+  it('does not borrow old dialogue when using a captured frame for another image', () => {
+    const frame = node('frame', 'image_generation')
+    frame.data.asset_id = 'saved-frame'
+    frame.data.params = { size: '原帧' }
+    const nodes = [
+      node('old', 'prompt', '上一镜的台词'), node('previous', 'video_generation'),
+      frame, node('target', 'image_generation'), node('new', 'prompt', '站台空镜'),
+    ]
+    expect(sources(nodes, [
+      ['old', 'previous'], ['previous', 'frame'], ['frame', 'target'], ['new', 'target'],
+    ]).map(s => s.text)).toEqual(['站台空镜'])
+  })
+
   it('keeps workspace clips and unrelated node types out of the media composer', () => {
     const text = node('source', 'prompt', '开场')
     const clip = node('target', 'video_generation')

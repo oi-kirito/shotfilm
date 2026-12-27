@@ -55,7 +55,7 @@ import ComfySettings from './ComfySettings'
 import ChenyuCloudControls, { type ChenyuCloudState } from './ChenyuCloudControls'
 import CloudAccountBar from './CloudAccountBar'
 import pkg from '../../package.json'
-import { CANVAS_TABS_RESET_EVENT, OPEN_SETTINGS_EVENT, type SettingsSection } from '../lib/settingsEvents'
+import { CANVAS_TABS_RESET_EVENT, OPEN_SETTINGS_EVENT, REFRESH_MODELS_EVENT, type SettingsSection } from '../lib/settingsEvents'
 import '../styles/settings-modal.css'
 
 /* ======================================================================
@@ -626,10 +626,15 @@ export function SettingsModalHost() {
   const [open, setOpen] = useState(false)
   const [closing, setClosing] = useState(false)
   const closeTimer = useRef<number | null>(null)
+  const visitedModels = useRef(false)
   const [section, setSection] = useState<SettingsSection>(() => {
     const saved = readLocal(LAST_SECTION_KEY)
     return isSection(saved) ? resolveSection(saved, false) : 'models'
   })
+
+  useEffect(() => {
+    if (open && section === 'models') visitedModels.current = true
+  }, [open, section])
 
   useEffect(() => {
     const onOpen = (event: Event) => {
@@ -666,6 +671,10 @@ export function SettingsModalHost() {
       closeTimer.current = null
       setOpen(false)
       setClosing(false)
+      if (visitedModels.current) {
+        visitedModels.current = false
+        window.dispatchEvent(new Event(REFRESH_MODELS_EVENT))
+      }
       if (leavingRoute) nav('/projects', { replace: true })
     }, 150)
   }

@@ -49,7 +49,8 @@ def _asset(asset_id: str, status: str):
 
 
 @pytest.mark.asyncio
-async def test_generate_all_splits_pending_assets_into_four_disjoint_tasks(monkeypatch):
+@pytest.mark.parametrize("options,tier", [({}, "2K"), ({"size": "1K"}, "1K"), ({"size": "4K"}, "4K")])
+async def test_generate_all_splits_pending_assets_into_four_disjoint_tasks(monkeypatch, options, tier):
     rows = [
         _asset("ready-1", "ready"),
         _asset("ready-2", "ready"),
@@ -72,7 +73,8 @@ async def test_generate_all_splits_pending_assets_into_four_disjoint_tasks(monke
     monkeypatch.setattr(projects, "task_out", lambda task: {"id": task.id})
     monkeypatch.setattr(projects, "resync_ai_character_voices", resync_voices)
 
-    out = await projects.generate_all_assets("p1", None, FakeSession(rows))
+    out = await projects.generate_all_assets("p1", None, FakeSession(rows), **options)
+    assert all(task["payload"]["size"] == tier for task in captured)
 
     batches = [task["payload"]["asset_ids"] for task in captured]
     flattened = [asset_id for batch in batches for asset_id in batch]

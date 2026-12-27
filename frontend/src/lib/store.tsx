@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -276,6 +277,8 @@ export type AskOpts = {
   content?: ReactNode
   okText?: string
   cancelText?: string
+  /** 只在用户主动按下次要按钮时执行，Esc 和遮罩只关闭弹窗。 */
+  onCancelClick?: () => void
   /** 危险操作：红色图标 + 红色确认键 */
   danger?: boolean
   /** 带输入框（替代 window.prompt） */
@@ -348,7 +351,8 @@ export function AskProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(t)
   }, [req])
 
-  useEffect(() => {
+  // 和按钮的自动聚焦同步，避免刚打开时第一下 Escape 落到被遮挡的页面。
+  useLayoutEffect(() => {
     if (!req) return
     const onKey = (e: KeyboardEvent) => {
       /* q1126z：中文输入法选词时按 Enter / Esc 只是确认或取消候选词，不能把输入框里打了一半的名字直接提交 / 把询问框关掉 */
@@ -437,7 +441,10 @@ export function AskProvider({ children }: { children: ReactNode }) {
 
             <div className="sf-ask-foot">
               {/* 打开时焦点落在按钮上，Enter 直接按下；危险操作默认落在「取消」上，免得误按 Enter 删掉 */}
-              <button className="sf-btn ghost sm" onClick={cancel} autoFocus={req.kind === 'confirm' && danger}>
+              <button className="sf-btn ghost sm" onClick={() => {
+                cancel()
+                req.onCancelClick?.()
+              }} autoFocus={req.kind === 'confirm' && danger}>
                 {req.cancelText ?? '取消'}
               </button>
               <button

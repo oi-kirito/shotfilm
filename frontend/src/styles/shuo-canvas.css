@@ -133,6 +133,24 @@
   font: inherit; cursor: pointer; color: #fafafa; background: #292933;
 }
 .sf-canvas-save-notice button:hover { background: #393946; }
+.sf-recovery-message { margin: 0; line-height: 1.65; font-size: 14px; }
+.sf-recovery-text {
+  margin: 14px 0 0; max-height: 36dvh; overflow: auto; padding: 12px 14px;
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; overscroll-behavior: contain;
+  font: inherit; font-size: 13px; line-height: 1.75; background: #101015; border: 1px solid #32323b; border-radius: 10px;
+}
+.sf-recovery-hint { display: block; margin-top: 12px; color: #adadb8; line-height: 1.5; }
+.sf-recovery-actions { display: flex; width: 100%; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.sf-recovery-actions .sf-btn:first-child { margin-right: auto; }
+@media (max-width: 480px), (max-height: 480px) {
+  .sf-mask:has(.sf-recovery-actions) { padding: 10px; }
+  .sf-modal:has(.sf-recovery-actions) { max-height: calc(100dvh - 20px); }
+  .sf-modal:has(.sf-recovery-actions) :is(.sf-modal-head, .sf-modal-body, .sf-modal-foot) { padding: 12px 14px; }
+  .sf-recovery-actions .sf-btn { min-height: 40px; padding-inline: 9px; }
+}
+@media (max-height: 480px) {
+  .sf-recovery-text { max-height: none; }
+}
 @media (max-width: 760px) {
   .sf-canvas-save-notice { top: 72px; flex-wrap: wrap; max-width: calc(100% - 24px); }
   .sf-canvas-save-notice > span:not(.sf-spin) { flex-basis: 100%; text-align: center; }
@@ -274,9 +292,15 @@
 .sf-app.sh-shell .sf-canvas-tools .sf-canvas-zoom-out-tool,
 .sf-app.sh-shell .sf-canvas-tools .sf-canvas-zoom-in-tool { display: none; }
 .sh-zoom-slider { width: 96px; min-width: 32px; accent-color: #3b82f6; cursor: pointer; margin: 0 4px; }
-@media (min-width: 761px) and (max-width: 900px) {
+@media (min-width: 761px) {
+  .sf-canvas-editor .sf-graph-stage { container: canvas-stage / inline-size; }
+}
+@container canvas-stage (max-width: 730px) {
   .sf-app.sh-shell .sf-canvas-tools { gap: 1px; max-width: calc(100% - 32px); }
   .sf-app.sh-shell .sf-canvas-tools .sh-zoom-slider { width: 50px; }
+}
+@container canvas-stage (max-width: 515px) {
+  .sf-app.sh-shell .sf-canvas-tools .sf-canvas-tool-sep { display: none; }
 }
 .sf-app.sh-shell .sf-canvas-zoom-value { min-width: 44px; font-variant-numeric: tabular-nums; color: #ececf1 !important; }
 .sf-view-options { position: relative; }
@@ -290,7 +314,7 @@
   padding: 0 10px; font-size: 13px;
 }
 .sf-view-panel kbd { color: var(--cv-text-dim); font: 12px monospace; }
-.sf-view-panel button::after {
+.sf-view-panel button[aria-pressed]::after {
   content: ''; margin-left: auto; width: 20px; height: 12px; border-radius: 10px;
   background: radial-gradient(circle at 6px 50%, white 3px, transparent 4px) #555561;
 }
@@ -311,8 +335,18 @@
   box-shadow: 0 12px 28px rgba(109, 124, 255, 0.45) !important; right: 20px !important; bottom: 18px !important;
 }
 .sf-app.sh-shell .sf-canvas-agent-trigger span { display: none; }
-@media (max-width: 900px) { .sh-canvas-info { display: none; } .sh-ctabs { display: none; } }
+.sf-canvas-editor .sf-canvas-tools .sf-view-panel .sf-canvas-compact-retry { display: none; }
+@container canvas-stage (max-width: 1160px) {
+  .sh-canvas-info span:nth-child(n+3), .sh-canvas-info:has(button) span { display: none; }
+}
+@container canvas-stage (max-width: 930px) {
+  .sh-canvas-info { display: none; }
+  .sf-canvas-editor .sf-canvas-tools .sf-view-panel .sf-canvas-compact-retry { display: flex; }
+}
+@media (max-width: 900px) { .sh-ctabs { display: none; } }
 @media (max-width: 760px) {
+  .sh-canvas-info { display: none; }
+  .sf-canvas-editor .sf-canvas-tools .sf-view-panel .sf-canvas-compact-retry { display: flex; }
   .sf-app.sh-shell .sf-canvas-create-tools.sh-left-tools {
     left: 92px !important; top: 10px !important; transform: none;
     flex-direction: row; padding: 2px 4px; gap: 2px;
@@ -328,7 +362,7 @@
     padding: 3px; gap: 1px; height: 48px;
   }
   .sf-app.sh-shell .sf-canvas-tools .sf-view-options > button { width: 42px; height: 42px; }
-  .sf-app.sh-shell .sf-canvas-tools .sh-zoom-slider { width: clamp(32px, calc(100vw - 296px), 96px); min-width: 0; margin: 0; }
+  .sf-app.sh-shell .sf-canvas-tools .sh-zoom-slider { width: 96px; min-width: 0; margin: 0; }
   .sf-app.sh-shell .sf-canvas-tools .sf-view-panel button { height: 42px; }
   .sf-canvas-start { width: min(440px, calc(100% - 32px)); left: 50%; }
   .sf-canvas-selection-info { max-width: calc(100% - 16px); overflow-x: auto; }
@@ -444,6 +478,13 @@
   transform: translateX(-50%) scale(var(--canvas-inverse-scale, 1)) !important;
   transform-origin: 50% 100%;
 }
+
+.sf-node-card:has(.sf-node-composer[data-side="compact"]) .sh-video-toolbar {
+  bottom: calc(100% + 26px * var(--canvas-inverse-scale, 1)) !important;
+  padding: 3px; gap: 1px;
+}
+.sf-node-card:has(.sf-node-composer[data-side="compact"]) .sh-video-toolbar button { min-width: 26px; height: 32px; padding: 0 5px !important; }
+.sf-node-card:has(.sf-node-composer[data-side="compact"]) .sh-video-toolbar :is(.lb, .sep) { display: none; }
 
 
 /* ================= 第 8 轮：多剧本工坊 + 内嵌工作台 + 分镜网格 ================= */

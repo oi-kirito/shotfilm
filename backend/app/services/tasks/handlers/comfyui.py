@@ -157,10 +157,13 @@ from app.services.comfyui import (
     reference_slot_capacity,
     set_h3_task_type,
 )
+from app.services import krea_sheet
 from app.services.model_catalog import resolve as resolve_model_entry
+from app.services.dialogue import silent_visual_prompt
 from app.services.production_prompts import compile_canvas_h3
 from app.services.tasks.context import STATUS_AWAITING_POLL, HandlerError, TaskContext, TaskOutcome
 from app.services.tasks.handlers._shared import fail_outcome, friendly_error, make_asset, size_for
+from app.services.tasks.handlers.video import audio_mode_rules, task_shot_rules
 from app.services.tasks.progress import (
     COMFY_DECODE_HI,
     COMFY_SUBMIT_PROGRESS,
@@ -931,11 +934,14 @@ class ComfyGenerate:
         if expected_output_type and expected_output_type != actual_output_type:
             expected_label = "图片" if expected_output_type == "image" else "视频"
             raise HandlerError(f"请选择 ComfyUI {expected_label}工作流")
+        sheet = workflow_id == krea_sheet.WORKFLOW_ID
+        if sheet and not workflow.enabled:
+            raise HandlerError("本地角色三视图工作流已停用")
         instance = await choose_instance(
             ctx.session,
             user_id=ctx.task.user_id,
-            pool=ctx.param("connection_pool"),
-            required_tags=list(ctx.param("required_tags") or []),
+            pool="remote" if sheet else ctx.param("connection_pool"),
+            required_tags=[krea_sheet.INSTANCE_TAG] if sheet else list(ctx.param("required_tags") or []),
             workflow=workflow.workflow_json,
             submission=submission,
             **({"exclude_instance_ids": exclude_instance_ids} if exclude_instance_ids else {}),
@@ -990,6 +996,7 @@ class ComfyGenerate:
         first_reference_is_continuity = bool(
             first_frame_url and not first_frame_path and not dynamic_frames
         )
+        manual_opening = first_reference_is_continuity and ctx.param("canvas_manual_first_frame") is True
         h3_mode: str | None = None
         raw_audio_urls = ctx.param("ref_audio_urls") or []
         if isinstance(raw_audio_urls, str):
@@ -1005,6 +1012,15 @@ class ComfyGenerate:
             continuity_url=first_frame_url if first_reference_is_continuity else "",
         )
         wanted = len(references)
+        picture_names = {}
+        if ctx.param("canvas_node_id") and is_h3_video_workflow(workflow.workflow_json) and not is_swap:
+            labels = ctx.param("canvas_reference_labels") or {}
+            submitted_ids = {asset.id for url, asset in references if asset and url}
+            missing = [name for key, name in labels.items() if key not in submitted_ids]
+            if missing:
+                raise HandlerError("参考图缺失、重复或超出槽位：" + "、".join(missing) + "。请检查连线后再生成")
+            picture_names = {i: labels[asset.id] for i, (_, asset) in enumerate(references, 1)
+                             if asset and asset.id in labels}
         if is_swap and (wanted != 1 or first_frame_url or last_frame_url or audio_urls):
             raise HandlerError("OpenJutsu 单角色替换需要恰好一张目标角色图，原声从源视频保留；请移除其他参考输入")
         if last_frame_url and not last_frame_path and not dynamic_frames:
@@ -1067,6 +1083,15 @@ class ComfyGenerate:
                 and is_h3_video_workflow(base_workflow)
             ),
         )
+        if sheet:
+            if wanted or ctx.param("ref_asset_ids"):
+                raise HandlerError("本地角色三视图仅支持文字描述")
+            base_workflow = krea_sheet.build_sheet(
+                base_workflow, field_values["positive_prompt"], ctx.param("size") or "1K",
+                int(field_values["seed"]),
+            )
+            # 固定输出尺寸和构图，不再让通用字段映射覆盖局部重绘节点。
+            field_map = {}
         prompt_result = {}
         if is_swap:
             field_values["seed"] = int(field_values["seed"]) % (2**32)
@@ -1085,37 +1110,44 @@ class ComfyGenerate:
                 h3_has_first_frame=bool(first_frame_path and first_frame_url)
                 and not (dynamic_frames and wanted),
             )
-        if (
-            ctx.param("canvas_node_id")
-            and actual_output_type == "video"
-            and is_h3_video_workflow(base_workflow)
-            and not is_swap
-            and str(ctx.param("prompt") or "").strip()
-        ):
+        canvas_prompt = str(ctx.param("prompt") or "").strip() if (
+            ctx.param("canvas_node_id") and actual_output_type == "video" and not is_swap
+        ) else ""
+        if canvas_prompt and is_h3_video_workflow(base_workflow):
             duration = field_values.get("duration")
             if duration is None and (path := _field_path(field_map, "duration")):
                 node_id, _, key = path.partition(".inputs.")
                 duration = (base_workflow.get(node_id) or {}).get("inputs", {}).get(key)
             entry = await resolve_model_entry(ctx.session, None, scene="text_generation")
             pictures = [
-                "previous frame for physical continuity"
+                "actual opening frame" if manual_opening and index == 0
+                else "previous frame for physical continuity"
                 if (first_reference_is_continuity and index == 0)
                 or (ctx.param("continuity_reference") is True and reference_urls and url == reference_urls[-1])
+                else f"visual reference ({picture_names[index + 1]})" if index + 1 in picture_names
                 else f"visual reference ({asset.title})" if asset and asset.title
                 else "visual reference"
                 for index, (url, asset) in enumerate(references)
             ]
             try:
                 field_values["positive_prompt"] = await compile_canvas_h3(
-                    str(ctx.param("prompt")).strip(),
+                    canvas_prompt,
                     float(duration or 5),
                     get_ark_client(entry.provider_key) if entry else None,
                     entry.upstream_model if entry else None,
                     pictures=pictures,
+                    picture_names=picture_names,
                     audio_count=len(audio_urls),
+                    voice_actors=ctx.param("canvas_voice_actors"),
                     has_video=source_video_asset is not None,
                     first_frame=bool(first_frame_path and first_frame_url),
                     last_frame=bool(last_frame_path and last_frame_url),
+                    speaker=str(ctx.param("speaker") or "").strip(),
+                    dialogue=str(ctx.param("dialogue") or "").strip(),
+                    audio_mode=str(ctx.param("audio_mode") or "").strip(),
+                    characters=ctx.param("characters"),
+                    scene=ctx.param("scene_name") or ctx.param("scene"),
+                    scene_time=ctx.param("scene_time"),
                 )
             except ValueError as exc:
                 raise HandlerError(str(exc)) from exc
@@ -1123,6 +1155,17 @@ class ComfyGenerate:
                 "h3_execution_prompt": field_values["positive_prompt"],
                 "h3_workflow_id": workflow.id,
             }
+        elif canvas_prompt and ctx.param("audio_mode") != "singing":
+            spec = field_map.get("positive_prompt")
+            if not isinstance(spec, dict) or spec.get("value") is None:
+                rules, mode = task_shot_rules(ctx, canvas_prompt, str(ctx.param("audio_mode") or ""))
+                if mode == "silent":
+                    field_values["positive_prompt"] = silent_visual_prompt(
+                        field_values["positive_prompt"], str(ctx.param("speaker") or ""), ctx.param("characters")
+                    )
+                field_values["positive_prompt"] += rules
+                if mode_rule := audio_mode_rules(mode):
+                    field_values["positive_prompt"] += "\n\n" + mode_rule
         prompt_json = apply_fields(
             base_workflow,
             field_map,
@@ -1227,7 +1270,7 @@ class ComfyGenerate:
                         {
                             "picture": index,
                             "kind": (
-                                "continuity_frame"
+                                ("first_frame" if manual_opening else "continuity_frame")
                                 if first_reference_is_continuity and index == 1
                                 else "reference"
                             ),

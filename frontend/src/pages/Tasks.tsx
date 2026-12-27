@@ -17,7 +17,7 @@ import type { TaskFeed } from '../lib/useTasks'
 import type { ListOut, Task } from '../lib/types'
 import { formatElapsedSeconds, isTerminal, parseServerDate, relativeTime } from '../lib/format'
 import { projectViewPath } from '../lib/projectView'
-import { taskMultiTarget, taskShot } from '../lib/taskShot'
+import { chainClipId, chainStopReason, taskMultiTarget, taskShot } from '../lib/taskShot'
 import { usesVideoStage, videoTaskStage } from '../lib/videoGenerationState'
 import { taskProgressText } from '../lib/taskProgress'
 import { useJustBecame } from '../lib/useJustBecame'
@@ -188,7 +188,7 @@ function jumpOf(t: Task): { path: string; label: string } | null {
   const episode = str(p.episode_id)
   if (t.domain === 'comic' && episode) {
     const q = new URLSearchParams({ episode })
-    const clip = str(r.clip_id) || (Array.isArray(p.clip_ids) && p.clip_ids.length === 1 ? String(p.clip_ids[0]) : '')
+    const clip = chainClipId(t) || str(r.clip_id) || (Array.isArray(p.clip_ids) && p.clip_ids.length === 1 ? String(p.clip_ids[0]) : '')
     const fragment =
       str(p.fragment_id) || (Array.isArray(p.fragment_ids) && p.fragment_ids.length === 1 ? String(p.fragment_ids[0]) : '')
     if (clip) q.set('clip', clip)
@@ -562,9 +562,10 @@ function CompactRow({ t, ctx, child }: { t: Task; ctx: RowCtx; child?: boolean }
   const jump = jumpOf(t)
   const scope = assetScope(t)
   const blocked = Array.isArray(R(t).blocked_clip_ids) ? (R(t).blocked_clip_ids as unknown[]).length : 0
-  const partial = t.status === 'succeeded' && blocked > 0
+  const stopped = chainStopReason(t)
+  const partial = t.status === 'succeeded' && (blocked > 0 || !!stopped)
   const tone = t.status === 'succeeded' ? (partial ? 'warn' : 'ok') : t.status === 'failed' ? 'err' : ''
-  const summary = partial ? `${summaryOf(t)} · ${blocked} 个镜头未出片` : summaryOf(t, !scope || ctx.latestAssets.has(t.id))
+  const summary = stopped || (partial ? `${summaryOf(t)} · ${blocked} 个镜头未出片` : summaryOf(t, !scope || ctx.latestAssets.has(t.id)))
   const nextLine = t.status === 'failed' ? nextStepLine(taskFailureOf(t)?.nextStep) : ''
   const sizeNote = t.status === 'succeeded' ? taskSizeNote(t) : ''
   const busy = ctx.retrying.has(t.id)
@@ -577,7 +578,7 @@ function CompactRow({ t, ctx, child }: { t: Task; ctx: RowCtx; child?: boolean }
       <span className={`tk-dot ${tone}`} />
       <span className="tk-name" title={taskName(t)}>{child && scope?.mine === 1 ? '1 个素材' : taskName(t)}</span>
       {!child && <ProjectChip t={t} ctx={ctx} />}
-      {partial ? <span className="tk-tag warn">部分完成</span> : t.status !== 'succeeded' ? <span className={`tk-tag ${tone}`}>{STATUS_TEXT[t.status]}</span> : null}
+      {partial ? <span className="tk-tag warn">{stopped ? '连续生成已停止' : '部分完成'}</span> : t.status !== 'succeeded' ? <span className={`tk-tag ${tone}`}>{STATUS_TEXT[t.status]}</span> : null}
       {newer ? <span className="tk-tag">已重试</span> : null}
       <span className="tk-summary" title={t.status === 'failed' ? [t.error || summary, nextLine].filter(Boolean).join('\n') : [summary, sizeNote].filter(Boolean).join('\n')}>
         {t.status === 'failed' ? explainError(t.error).title : summary}

@@ -1090,12 +1090,11 @@ def collect_asset_refs(texts: list[str], assets: list[tuple[str, str]]) -> list[
     `assets` 是 (asset_id, name) 列表。名字出现在正文里就算引用到 ——
     与 `api/projects.py` 的 `_assets_in_frag` 同一套口径（按名字比对）。
     """
+    from app.services.asset_aliases import mentioned_names
+
     blob = "\n".join(t for t in texts if t)
-    out: list[str] = []
-    for aid, name in assets:
-        if name and name in blob and aid not in out:
-            out.append(aid)
-    return out
+    hits = mentioned_names(blob, (name for _, name in assets))
+    return list(dict.fromkeys(aid for aid, name in assets if aid and name in hits))
 
 
 def first_scene_label(base_settings: dict | None, shots: list[dict]) -> str:

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react'
+import { useEffect, useId, useRef, type ReactNode, type RefObject } from 'react'
 import { IconClose } from './Icons'
 
 /* 打开中的弹窗栈：Esc 只关最上面那一个 */
@@ -24,33 +24,12 @@ function focusableIn(root: HTMLElement) {
 /* q1126z：加上模型选择器的浮层（.mp-layer）。它的 Esc 监听挂在 document 上，比这里挂在 window 上的晚一步，
    原来在项目设置里打开模型下拉按 Esc，会把整个项目设置弹窗一起关掉 */
 function hasNestedLayerOpen() {
-  return !!document.querySelector('.sf-cs-menu-portal, .sf-chip-select.open, .sf-ask-mask, .sf-lightbox, .mp-layer')
+  return !!document.querySelector('.sf-cs-menu-portal, .sf-chip-select.open, .sf-ask-mask, .sf-lightbox, .mp-layer, .sf-node-mention-menu')
 }
 
-export default function Modal({
-  open,
-  title,
-  sub,
-  onClose,
-  children,
-  footer,
-  width,
-}: {
-  open: boolean
-  title: string
-  /** 标题下的一行说明，没有就不占位 */
-  sub?: string
-  onClose: () => void
-  children: ReactNode
-  footer?: ReactNode
-  width?: number
-}) {
+export function useModalFocus(open: boolean, dialogRef: RefObject<HTMLElement | null>, onClose: () => void) {
   const closeRef = useRef(onClose)
   closeRef.current = onClose
-  const dialogRef = useRef<HTMLDivElement>(null)
-  const titleId = useId()
-  /* 按下发生在遮罩上才算「点外部」：从弹窗里拖选文字拖到外面松手不会误关 */
-  const downOnMask = useRef(false)
   useEffect(() => {
     if (!open) return
     const token = Symbol('modal')
@@ -67,6 +46,7 @@ export default function Modal({
       if (event.key === 'Escape') {
         /* 中文输入法选词时按 Esc 只是取消候选，不关弹窗 */
         if (event.isComposing || event.keyCode === 229) return
+        if (event.target instanceof HTMLInputElement && event.target.type === 'search' && event.target.value) return
         if (hasNestedLayerOpen()) return
         event.preventDefault()
         event.stopPropagation()
@@ -108,7 +88,32 @@ export default function Modal({
         })
       }
     }
-  }, [open])
+  }, [open, dialogRef])
+}
+
+export default function Modal({
+  open,
+  title,
+  sub,
+  onClose,
+  children,
+  footer,
+  width,
+}: {
+  open: boolean
+  title: string
+  /** 标题下的一行说明，没有就不占位 */
+  sub?: string
+  onClose: () => void
+  children: ReactNode
+  footer?: ReactNode
+  width?: number
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const titleId = useId()
+  /* 按下发生在遮罩上才算「点外部」：从弹窗里拖选文字拖到外面松手不会误关 */
+  const downOnMask = useRef(false)
+  useModalFocus(open, dialogRef, onClose)
   if (!open) return null
   return (
     <div

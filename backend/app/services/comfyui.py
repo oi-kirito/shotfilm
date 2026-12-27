@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ComfyInstance
+from app.services.krea_sheet import INSTANCE_TAG
 
 INSTANCE_STALE_SECONDS = 15
 _remote_submissions: Counter[str] = Counter()
@@ -1726,6 +1727,11 @@ async def choose_instance(
             row.status = "offline"
     if excluded:
         rows = [row for row in rows if str(row.id) not in excluded]
+    # 角色板只使用专属回环地址，同时避免其他工作流被分配到这台机器。
+    sheet = INSTANCE_TAG in (required_tags or [])
+    rows = [row for row in rows if (INSTANCE_TAG in (row.tags or [])) == sheet]
+    if sheet:
+        rows = [row for row in rows if row.scope == "remote" and row.base_url.rstrip("/") == "http://127.0.0.1:8188"]
     remote_rows = [row for row in rows if row.scope == "remote"]
     probe_started = time.monotonic()
     probes = await asyncio.gather(*(probe_instance(row.base_url) for row in remote_rows))

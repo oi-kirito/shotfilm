@@ -24,6 +24,16 @@ def test_mixed_audio_keeps_line_order_and_broadcast_separate_from_characters():
     assert h3.card_dialogue([body, second]) == ["等等。", "等等。", "即将到站。", "天快亮了。", "走吧。"]
 
 
+def test_multiple_turns_after_action_keep_the_actual_voice_owner_and_index():
+    body = "△ 小满停步。阿泽（犹豫）：等等。小满（内心）：难道又来晚了？广播：即将到站。阿泽（轻声）：好"
+    card = h3.card_text([(5, body)])
+    assert "第2句｜Internal voice-over｜音色：小满" in card
+    assert "第3句｜PA announcement" in card
+    assert "配音指令：阿泽｜状态：犹豫" in card and "配音指令：阿泽｜状态：轻声" in card
+    assert card.count("难道又来晚了？") == 1
+    assert h3.card_dialogue([body]) == ["等等。", "难道又来晚了？", "即将到站。", "好"]
+
+
 def test_audio_only_rules_keep_the_voice_separate_from_faces_and_text():
     rules = h3.PLATFORM_RULES
     assert "Internal voice-over (S2), audio only: <d>[Chinese]原句</d>" in rules

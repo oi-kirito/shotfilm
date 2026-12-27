@@ -238,8 +238,9 @@ class ProjectGraphEdgeIn(BaseModel):
     source_handle: str | None = Field(default=None, max_length=32)
     target_handle: str | None = Field(default=None, max_length=32)
     role: Literal[
-        "reference", "first_frame", "tail_frame", "singing", "source_video"
+        "reference", "first_frame", "tail_frame", "singing", "source_video", "voice_reference"
     ] | None = None
+    voice_actor: str | None = Field(default=None, max_length=64)
 
 
 class ProjectCanvasIn(BaseModel):
@@ -292,11 +293,13 @@ class CanvasPreviewIn(BaseModel):
 class CanvasRunIn(CanvasPreviewIn):
     revision: int = Field(ge=0)
     confirmed: bool = False
+    sequential: bool = False
 
 
 class CanvasFrameIn(BaseModel):
     url: str = Field(min_length=1, max_length=4096)
     time_sec: float = Field(default=0, ge=0, le=86_400)
+    asset_title: str | None = Field(default=None, max_length=160)
 
 
 class CanvasMediaOpIn(BaseModel):
@@ -304,6 +307,7 @@ class CanvasMediaOpIn(BaseModel):
 
     url: str = Field(min_length=1, max_length=4096)
     op: Literal["reverse", "extract_audio", "mute", "trim"]
+    asset_title: str | None = Field(default=None, max_length=160)
     start_sec: float = Field(default=0, ge=0, le=86_400)
     end_sec: float | None = Field(default=None, ge=0, le=86_400)
 
@@ -336,6 +340,7 @@ class AssetBatchIds(BaseModel):
 # ====================================================================== 项目
 class ProjectIn(BaseModel):
     title: str = Field(default="未命名项目", max_length=128)
+    canvas_asset_ids: list[str] = Field(default_factory=list, max_length=30)
     description: str | None = Field(default=None, max_length=2000)
     # 项目类型 = 题材（六选一，取值见 models/project.py 的 PROJECT_TYPES）。
     # 这里不在 schema 层用 Literal 卡死：未知值在接口层回退到首项，
@@ -463,6 +468,8 @@ class QaCandidateIn(BaseModel):
 
     note: str
     stage: str = "clip"
+    # good=满意的做法（沿用）；issue=手动记录的问题（之前只有自动质检打回才会写，现在用户也能主动记）
+    kind: str = "good"
 
 
 class RenderEpisodeIn(BaseModel):
@@ -567,6 +574,10 @@ class FragmentPatch(BaseModel):
     ref_image_urls: list[str] | None = None
     ref_video_urls: list[str] | None = None
     ref_audio_urls: list[str] | None = None
+    # 12-24：本镜显式选定的角色资产 id（跨镜头角色参考持久化，人物一致性）。
+    # None=不改动当前值；[] 会清空显式选择、退回自动匹配（与 ref_image_urls 等字段同一惯例，
+    # 见 api/projects.py 的 _apply_fragment_fields / _FRAGMENT_REF_FIELDS）。
+    character_asset_ids: list[str] | None = None
 
 
 class FragmentOptimizeIn(BaseModel):
@@ -634,7 +645,7 @@ class ProjectAssetIn(BaseModel):
     kind: Literal["character", "scene", "prop"] = "character"
     name: str = Field(min_length=1, max_length=60)
     description: str | None = Field(default=None, max_length=2000)
-    prompt: str | None = Field(default=None, max_length=2000)
+    prompt: str | None = Field(default=None, max_length=16000)
     audio_text: str | None = Field(default=None, max_length=600)
     voice_key: str | None = Field(default=None, max_length=32)
     # 11-24：属于哪几集（继续导入新建素材时带上新集号；不传 = 不限，每一集都算）
@@ -668,7 +679,7 @@ class ClipBridgeIn(BaseModel):
 class ProjectAssetPatch(BaseModel):
     name: str | None = Field(default=None, max_length=60)
     description: str | None = Field(default=None, max_length=2000)
-    prompt: str | None = Field(default=None, max_length=2000)
+    prompt: str | None = Field(default=None, max_length=16000)
     image_prompt_override: str | None = Field(default=None, max_length=16000)
     # 配音文案 + 音色（voice_key 传空串 = 清除绑定）
     audio_text: str | None = Field(default=None, max_length=600)

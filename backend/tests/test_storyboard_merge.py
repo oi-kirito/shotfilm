@@ -7,6 +7,7 @@
 from app.services.tasks.handlers.comic import (
     MERGED_SHOT_DURATIONS,
     merge_voiceover_shots,
+    shot_fragment_fields,
     speech_seconds,
 )
 
@@ -65,3 +66,28 @@ def test_merge_keeps_the_first_shots_picture_prompt():
     b["prompt"] = "另一张画面"
     out = merge_voiceover_shots([a, b])
     assert out[0]["prompt"] == a["prompt"]
+
+
+def test_do_not_merge_across_scene_voice_or_speaker_boundaries():
+    a = {**_shot("小白：你到了吗？"), "continuity_key": "1", "voice_key": "one"}
+    for change in ({"body": "小陈：我到了。"}, {"body": "小白（心声）：快迟到了。"},
+                   {"continuity_key": "2"}, {"voice_key": "two"}):
+        b = {**a, **change}
+        assert merge_voiceover_shots([a, b]) == [a, b]
+
+
+def test_a_camera_cut_or_distinct_sound_effect_is_not_lost_when_the_speaker_stays_the_same():
+    shot = {"body": "阿七：你来晚了。", "video_prompt": "雨夜车站", "shot_size": "近景", "group": "1"}
+    a = shot_fragment_fields(shot, 1)
+    for change in ({"shot_size": "远景"}, {"camera_movement": "切到对面"}, {"sound_effects": "汽笛声"}):
+        b = shot_fragment_fields({**shot, "body": "阿七：快上车。", **change}, 2)
+        assert merge_voiceover_shots([a, b]) == [a, b]
+
+
+def test_merged_voiceover_keeps_both_sentences_in_the_render_prompt():
+    fields = [shot_fragment_fields({"body": "旁白：" + line, "video_prompt": "夜色中火车远去。"}, i)
+              for i, line in enumerate(("他离开了。", "她没回头。"), 1)]
+    merged, = merge_voiceover_shots(fields)
+    assert merged["prompt"] == merged["video_prompt"]
+    assert merged["prompt"].count("他离开了。") == merged["prompt"].count("她没回头。") == 1
+    assert "闭口" in merged["prompt"]

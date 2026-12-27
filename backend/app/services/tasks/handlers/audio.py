@@ -6,6 +6,7 @@ from app.services.ark import get_ark_client
 from app.services.ark.music import generate_music, music_duration_is_sufficient
 from app.services.tasks.context import HandlerError, TaskContext, TaskOutcome
 from app.services.tasks.handlers._shared import (
+    check_canvas_model,
     fail_outcome,
     friendly_error,
     make_asset,
@@ -55,8 +56,10 @@ class AudioGenerate:
         entry = await pick_model(ctx, "audio_generation")
         if (entry.capabilities or {}).get("audio_protocol") != "acemusic":
             raise HandlerError("音频节点请选择 ACE Music 模型")
+        client = get_ark_client(entry.provider_key)
+        check_canvas_model(ctx, entry, client)
         result = await generate_music(
-            get_ark_client(entry.provider_key),
+            client,
             model=entry.upstream_model,
             prompt=prompt,
             lyrics=lyrics,

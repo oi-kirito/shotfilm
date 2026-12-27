@@ -10,7 +10,7 @@
    事件名、detail 结构都沿用 lib/aiAssistant.ts，没有改。 */
 import { Suspense, lazy, useEffect, useRef, useState, type ComponentProps, type ComponentType, type MutableRefObject } from 'react'
 import type WorkspaceAssistantComponent from '../../components/WorkspaceAssistant'
-import { WORKSPACE_ASSISTANT_EVENT, type WorkspaceAssistantEventDetail } from '../../lib/aiAssistant'
+import { WORKSPACE_ASSISTANT_EVENT, emitAiState, type WorkspaceAssistantEventDetail } from '../../lib/aiAssistant'
 
 type AssistantProps = ComponentProps<typeof WorkspaceAssistantComponent>
 
@@ -80,6 +80,7 @@ export default function LazyWorkspaceAssistant(props: AssistantProps) {
       if (prev?.toggle && detail.toggle && !prev.text && !detail.text) {
         pendingRef.current = null
         setWaiting(false)
+        emitAiState({ open: false, source: 'workspace' })
         return
       }
       pendingRef.current = { ...detail }
@@ -87,6 +88,7 @@ export default function LazyWorkspaceAssistant(props: AssistantProps) {
       setLoad(true)
     }
     window.addEventListener(WORKSPACE_ASSISTANT_EVENT, onEvent)
+    if (!readyRef.current && !pendingRef.current) emitAiState({ open: false, source: 'workspace' })
     return () => window.removeEventListener(WORKSPACE_ASSISTANT_EVENT, onEvent)
   }, [])
 

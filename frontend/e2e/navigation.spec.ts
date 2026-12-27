@@ -1,38 +1,36 @@
 import { expect, test } from '@playwright/test'
 import { enterDemoWorkspace } from './auth'
 
-test('sidebar can be hidden, restored and remembers the choice', async ({ page }) => {
+test('canvas navigation can be hidden, restored and remembers the choice', async ({ page }) => {
   await enterDemoWorkspace(page)
-
-  const sidebar = page.locator('.sf-side')
-  await expect(sidebar).toBeVisible()
-  await expect(sidebar).not.toHaveClass(/collapsed/)
-  const userName = page.locator('.sf-userchip-name')
-  const accountName = page.locator('.sf-userchip-sub')
-  expect(await userName.innerText()).not.toBe(await accountName.innerText())
-
-  await page.getByRole('button', { name: '隐藏菜单' }).click()
-  await expect(sidebar).toHaveClass(/collapsed/)
-  await expect.poll(async () => (await sidebar.boundingBox())?.width || 0).toBeLessThanOrEqual(60)
-
+  await page.getByRole('button', { name: '新建空白画布' }).click()
+  const rail = page.getByRole('complementary', { name: '画布节点导航' })
+  const toggle = page.getByRole('button', { name: '节点列表', exact: true })
+  await expect(toggle).toBeVisible()
+  if (!(await rail.isVisible())) await toggle.click()
+  await expect(rail).toBeVisible()
+  await page.getByRole('button', { name: '收起节点栏' }).click()
+  await expect(rail).toBeHidden()
   await page.reload()
-  await expect(sidebar).toHaveClass(/collapsed/)
-  await expect(page.getByRole('button', { name: '展开菜单' })).toBeVisible()
-
-  await page.getByRole('button', { name: '展开菜单' }).click()
-  await expect(sidebar).not.toHaveClass(/collapsed/)
-  await expect.poll(async () => (await sidebar.boundingBox())?.width || 0).toBeGreaterThan(100)
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  await expect(rail).toBeHidden()
+  await page.getByRole('button', { name: '展开节点栏' }).click()
+  await expect(rail).toBeVisible()
+  await expect.poll(async () => (await rail.boundingBox())?.width || 0).toBeGreaterThan(100)
+  await page.reload()
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+  await expect(rail).toBeVisible()
 })
 
-test('narrow layout keeps navigation available without a collapsed rail', async ({ page }) => {
+test('narrow layout keeps the library and projects in reach', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await enterDemoWorkspace(page)
-
-  await expect(page.getByRole('button', { name: '隐藏菜单' })).toBeHidden()
-  await expect(page.getByRole('link', { name: '项目' })).toBeVisible()
-  await expect(page.getByRole('link', { name: '素材库' })).toBeVisible()
-  const sidebar = page.locator('.sf-side')
-  await expect.poll(async () => (await sidebar.boundingBox())?.width || 0).toBeGreaterThan(380)
+  const header = page.getByRole('banner')
+  await header.getByRole('link', { name: '素材库', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '素材库' })).toBeVisible()
+  await header.getByRole('link', { name: '我的项目' }).click()
+  await expect(page.getByRole('heading', { name: '项目' })).toBeInViewport()
+  expect(await header.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
 })
 
 test('desktop update notice stays out of the way until an update exists', async ({ page }) => {
@@ -76,10 +74,9 @@ test('desktop update notice stays out of the way until an update exists', async 
   const notice = page.locator('.sf-update-notice')
   await expect(notice).toHaveAccessibleName('发现新版本 0.1.3')
   await expect(notice).toBeVisible()
-  const sidebar = page.locator('.sf-side')
-  const noticeBox = await notice.boundingBox()
-  const userBox = await page.locator('.sf-userchip').boundingBox()
-  expect(noticeBox && userBox && noticeBox.y < userBox.y).toBe(true)
+  await expect.poll(async () => (await notice.boundingBox())?.width || 0).toBeLessThanOrEqual(40)
+  const top = await page.getByRole('banner').boundingBox()
+  expect((await notice.boundingBox())!.y).toBeGreaterThan(top!.y + top!.height)
 
   await notice.click()
   await expect(page.getByRole('button', { name: '正在下载 58%' })).toBeVisible()
@@ -88,8 +85,8 @@ test('desktop update notice stays out of the way until an update exists', async 
     fullPage: true,
   })
 
-  await page.getByRole('button', { name: '隐藏菜单' }).click()
-  await expect(sidebar).toHaveClass(/collapsed/)
-  await expect(page.locator('.sf-update-notice-text')).toBeHidden()
-  await expect.poll(async () => (await notice.boundingBox())?.width || 0).toBeLessThanOrEqual(36)
+  await page.setViewportSize({ width: 390, height: 760 })
+  await expect(notice).toBeInViewport()
+  await expect(page.locator('.sf-update-notice-text')).toBeVisible()
+  expect((await notice.boundingBox())!.width).toBeLessThanOrEqual(354)
 })

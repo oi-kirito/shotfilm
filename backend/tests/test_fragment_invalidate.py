@@ -97,3 +97,31 @@ def test_body_without_lines_marks_audio_skipped():
     frag = _frag(body="林一（推眼镜）：是地砖松动。", audio_status="ready")
     _apply_fragment_fields(None, frag, {"body": "△ 镜头掠过空荡的走廊。"})
     assert frag.audio_status == "skipped"
+
+
+def test_audio_is_stale_when_the_same_words_change_speaker_or_voice_channel():
+    for body in ("苏晚：我在这里。", "林一（心声）：我在这里。"):
+        frag = _frag(body="林一：我在这里。", audio_status="ready")
+        _apply_fragment_fields(None, frag, {"body": body})
+        assert frag.audio_status == "pending"
+        assert frag.video_url and frag.first_frame_url
+
+
+def test_adding_a_short_reply_after_action_is_not_silent():
+    frag = _frag(body="△ 她转身。")
+    _apply_fragment_fields(None, frag, {"body": "△ 她转身。苏晚：嗯"})
+    assert frag.audio_status == "pending"
+
+
+def test_voice_change_invalidates_only_the_recording_and_only_when_needed():
+    frag = _frag(voice_key="a", audio_status="ready")
+    _apply_fragment_fields(None, frag, {"voice_key": "a"})
+    assert frag.audio_status == "ready"
+    _apply_fragment_fields(None, frag, {"voice_key": "b"})
+    assert (frag.voice_key, frag.audio_status) == ("b", "pending")
+    assert frag.video_url and frag.first_frame_url
+    frag.audio_status = "ready"
+    _apply_fragment_fields(None, frag, {"voice_key": None, "body": frag.body})
+    assert frag.voice_key is None and frag.audio_status == "pending"
+    _apply_fragment_fields(None, frag, {"voice_key": "a", "body": "△ 她转身。"})
+    assert frag.audio_status == "skipped"

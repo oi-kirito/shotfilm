@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from 'react-dom'
 import type { ChipOption } from './ChipSelect'
 import { IconCheck, IconChevron } from './Icons'
-import { openSettings } from '../lib/settingsEvents'
+import { openSettings, REFRESH_MODELS_EVENT } from '../lib/settingsEvents'
 import { get } from '../lib/api'
 import { useToast } from '../lib/store'
 import type { ModelItem, ModelsOut } from '../lib/types'
@@ -301,6 +301,8 @@ export default function ModelPicker(props: Parameters<typeof SceneModelPicker>[0
   return <SceneModelPicker key={props.scene} {...props} />
 }
 
+export type ModelReadiness = 'loading' | 'retry' | 'configure' | 'choose' | 'ready'
+
 function SceneModelPicker({
   scene,
   value: rawValue,
@@ -308,15 +310,18 @@ function SceneModelPicker({
   disabled,
   onSpecs,
   onH3ReferenceWorkflow,
-  autoDefault = true,
+  autoDefault: defaultMode = true,
+  preserveUnavailable = false,
   modelFilter,
   emptyLabel = '还没配置模型',
   dark = false,
   extraOptions = [],
+  extraWorkflowStatus,
   includeComfyWorkflows = false,
   menuWidth = 300,
   menuMaxHeight = 420,
   onSelectedLabel,
+  onReadinessChange,
   onPromptFormat,
 }: {
   scene: string
@@ -328,13 +333,16 @@ function SceneModelPicker({
   /**
    * 列表拉回来后，value 为空时是否自动选中默认模型。
    * 默认 true（独立使用时省得父组件自己挑一个；优先用该用途「上次用过」的模型）；
-   * 传 false 时空值表示「跟随项目设置」，由后端按场景取默认。
+   * false 跟随项目设置，'scene' 跟随模型服务默认并显示实际模型和预设，两者都不写回。
    */
-  autoDefault?: boolean
+  autoDefault?: boolean | 'scene'
+  /** 画布已保存的模型涉及生成费用和素材去向，失效时保留原选择，等用户手动更换。 */
+  preserveUnavailable?: boolean
   modelFilter?: (model: ModelItem) => boolean
   emptyLabel?: string
   dark?: boolean
   extraOptions?: ChipOption[]
+  extraWorkflowStatus?: 'loading' | 'ready' | 'error'
   includeComfyWorkflows?: boolean
   /** 二级（模型）浮层的宽度参考；一级固定约 260px */
   menuWidth?: number
@@ -342,6 +350,7 @@ function SceneModelPicker({
   menuMaxHeight?: number
   /** 当前选中项的展示名（给外面做「提示词格式 · xxx」这类标签用） */
   onSelectedLabel?: (label: string) => void
+  onReadinessChange?: (status: ModelReadiness) => void
   /**
    * 视频场景：回报当前实际生效模型的提示词格式名（如「MiniMax H3」）；空值时按场景默认模型算，
    * 场景里一个能用的都没有时回报空串。同时把触发按钮上的「跟随项目设置」换成实际会用到的模型。
@@ -350,12 +359,15 @@ function SceneModelPicker({
 }) {
   /* 调用方偶尔会传 undefined / null（项目配置还没读到），统一当空串，免得 .startsWith 之类崩 */
   const value = typeof rawValue === 'string' ? rawValue : ''
+  const autoDefault = defaultMode === true
+  const followScene = defaultMode === 'scene'
   const [data, setData] = useState<ModelsOut | null>(null)
   const [comfyWorkflows, setComfyWorkflows] = useState<ComfyWorkflow[]>([])
   const [modelsLoading, setModelsLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
-  const [workflowStatus, setWorkflowStatus] = useState<'loading' | 'ready' | 'error'>('ready')
+  const [internalWorkflowStatus, setWorkflowStatus] = useState<'loading' | 'ready' | 'error'>('ready')
+  const workflowStatus = extraWorkflowStatus ?? internalWorkflowStatus
   const [workflowReloadKey, setWorkflowReloadKey] = useState(0)
   const [recent, setRecent] = useState<string[]>(() => readRecent(scene))
 
@@ -469,7 +481,7 @@ function SceneModelPicker({
      照旧换成当前默认模型（autoDefault=false 时改成「跟随项目设置」），并弹一条提示带「去设置」（G1）。
      同一个模型一次会话只提示一次；没有任何能用的模型时不乱换，保持原值，由浮层顶部的警告说明。 */
   useEffect(() => {
-    if (!data || !value || !data.models.length) return
+    if (preserveUnavailable || !data || !value || !data.models.length) return
     if (value.startsWith(COMFY_WORKFLOW_VALUE_PREFIX)) return
     if (extraOptions.some((option) => option.value === value)) return
     const hit = data.models.find((model) => model.model_str === value)
@@ -485,7 +497,7 @@ function SceneModelPicker({
     noticeReplaced(value, oldName, usableDefault ?? null)
     if (usableDefault) onChange(autoDefault ? usableDefault.model_str : '')
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, value, autoDefault])
+  }, [data, value, autoDefault, preserveUnavailable])
 
   useEffect(() => {
     const selected = comfyWorkflows.find((workflow) => value === COMFY_WORKFLOW_VALUE_PREFIX + workflow.id)
@@ -493,9 +505,13 @@ function SceneModelPicker({
     onH3ReferenceWorkflow?.(selected?.prompt_profile === 'h3' && !fields.first_frame ? selected.id : null)
   }, [comfyWorkflows, onH3ReferenceWorkflow, value])
 
+  const sceneDefault = followScene && data ? usableDefaultOf(data.models) : undefined
   useEffect(() => {
-    if (data) onSpecs?.(data.models.find((model) => model.model_str === value)?.specs || {})
-  }, [data, onSpecs, value])
+    if (data) {
+      const selected = value ? data.models.find((model) => model.model_str === value) : sceneDefault
+      onSpecs?.(selected?.specs || {})
+    }
+  }, [data, onSpecs, value, sceneDefault])
 
   /* ---------- 整理成「厂商 → 模型」 ---------- */
   const models = data?.models
@@ -565,7 +581,7 @@ function SceneModelPicker({
   const isWorkflow = value.startsWith(COMFY_WORKFLOW_VALUE_PREFIX)
   const loading = !allEntries.length && (modelsLoading || workflowStatus === 'loading')
   const selectionPending = !current && (isWorkflow ? workflowStatus === 'loading' : modelsLoading)
-  const selectionError = !current && (isWorkflow ? workflowStatus === 'error' : !!loadError)
+  const selectionError = !current && (isWorkflow ? workflowStatus === 'error' : !!loadError || (!allEntries.length && workflowStatus === 'error'))
   const catalogReady = !modelsLoading && !loadError && workflowStatus === 'ready'
   const unavailable = !!value && !current && !selectionPending && !selectionError
   const unavailableName = isWorkflow
@@ -578,6 +594,15 @@ function SceneModelPicker({
     allEntries.find((e) => e.isModel && !e.disabled && e.tags.some((t) => t.kind === 'default')) ||
     allEntries.find((e) => !e.disabled)
   const noneUsable = catalogReady && allEntries.length > 0 && !usableAlt
+  const readiness: ModelReadiness = current && !current.disabled ? 'ready'
+    : loading || selectionPending ? 'loading'
+    : selectionError ? 'retry'
+    : noEntries || noneUsable ? 'configure'
+    : isFollow && usableAlt?.isModel ? 'ready'
+    : 'choose'
+  useEffect(() => {
+    onReadinessChange?.(readiness)
+  }, [onReadinessChange, readiness])
 
   const recentEntries = useMemo(
     () =>
@@ -624,12 +649,14 @@ function SceneModelPicker({
   )
 
   /* ---------- 选中项展示名（兼容旧的 onSelectedLabel 口径） ---------- */
+  const defaultName = sceneDefault && prettyName(sceneDefault.name || sceneDefault.model_name || sceneDefault.model_str)
+  const serviceLabel = defaultName ? '默认 · ' + defaultName : '未选默认模型'
   const selectedLabel = loading || selectionPending || selectionError
     ? ''
     : current
       ? current.name
       : isFollow
-        ? '跟随项目设置'
+        ? followScene ? serviceLabel : '跟随项目设置'
         : value
           ? unavailableName
           : allEntries.length === 0
@@ -639,7 +666,7 @@ function SceneModelPicker({
   onSelectedLabelRef.current = onSelectedLabel
   useEffect(() => {
     onSelectedLabelRef.current?.(selectedLabel)
-  }, [selectedLabel])
+  }, [selectedLabel, value])
 
   /* ---------- 提示词格式（用户：按钮上写出实际格式，别只写「跟随项目设置」） ---------- */
   const fallbackModel = useMemo(
@@ -662,7 +689,11 @@ function SceneModelPicker({
   useEffect(() => {
     onPromptFormatRef.current?.(promptFormat)
   }, [promptFormat])
-  const followName = onPromptFormat
+  const followName = followScene
+    ? serviceLabel
+    : scene === 'text_generation' && !autoDefault && preserveUnavailable
+    ? fallbackModel ? `默认 · ${prettyName(fallbackModel.name)}` : '默认文本模型'
+    : onPromptFormat
     ? fallbackModel ? `默认 · ${prettyName(fallbackModel.name)}` : '未选视频模型'
     : '跟随项目设置'
 
@@ -758,18 +789,23 @@ function SceneModelPicker({
   useLayoutEffect(() => {
     if (!open) return
     function measure(el: HTMLElement): number {
-      const prev = el.style.maxHeight
-      el.style.maxHeight = 'none'
-      const h = el.offsetHeight
-      el.style.maxHeight = prev
-      return h
+      // 解除限高会让内部列表瞬间不再溢出，浏览器随即把 scrollTop 清零。
+      const list = el.querySelector<HTMLElement>('.mp-scroll')
+      return el.offsetHeight + (list ? list.scrollHeight - list.clientHeight : 0)
+    }
+    function placeMenu(anchor: DOMRect, width: number, height: number) {
+      const pos = placeFloating(anchor, width, height)
+      // 横屏小窗口里，搜索和底栏可能挤掉全部选项。上下都放不下三行时允许覆盖触发按钮。
+      if (pos.maxHeight >= 224 || height <= pos.maxHeight) return pos
+      const maxHeight = Math.min(height, window.innerHeight - 16)
+      return { ...pos, maxHeight, top: (window.innerHeight - maxHeight) / 2 }
     }
     function update() {
       const trig = triggerRef.current
       const l1 = layer1Ref.current
       if (!trig || !l1) return
       const anchor = trig.getBoundingClientRect()
-      const next1 = placeFloating(anchor, LEVEL1_WIDTH, measure(l1), { prefer: 'up' })
+      const next1 = placeMenu(anchor, LEVEL1_WIDTH, measure(l1))
       setP1((prev) => (samePlacement(prev, next1) ? prev : next1))
       const width2 = Math.max(280, Math.min(menuWidth || 300, 360))
       const sideSpace = Math.max(next1.left, window.innerWidth - next1.left - next1.width)
@@ -787,7 +823,7 @@ function SceneModelPicker({
       const rowOffset = row.getBoundingClientRect().top - l1Rect.top
       const maxHeight = Math.max(menuMaxHeight || 0, 360)
       const next2 = stacked
-        ? placeFloating(anchor, width2, Math.min(measure(l2), maxHeight))
+        ? placeMenu(anchor, width2, Math.min(measure(l2), maxHeight))
         : placeSide(next1, next1.top + rowOffset, width2, measure(l2), { maxHeight })
       setP2((prev) => (samePlacement(prev, next2) ? prev : next2))
     }
@@ -926,7 +962,7 @@ function SceneModelPicker({
         disabled={entry.disabled}
         className={`mp-row is-compact${opts.active ? ' is-active' : ''}${selected ? ' is-current' : ''}`}
         title={`${entry.name}\n${entry.vendorName} · ${entry.rawId}${entry.reason ? `\n${reasonHint(entry.reason)}` : ''}`}
-        onMouseEnter={opts.onHover}
+        onMouseMove={opts.active ? undefined : opts.onHover}
         onClick={() => choose(entry)}
         {...navAttr}
       >
@@ -1004,8 +1040,9 @@ function SceneModelPicker({
                   aria-checked={isFollow}
                   data-nav1={i}
                   className={`mp-row is-compact${isActive ? ' is-active' : ''}${isFollow ? ' is-current' : ''}`}
-                  title="不单独指定，使用项目设置里的默认模型"
-                  onMouseEnter={() => {
+                  title={followScene ? '随模型服务中的默认选择变化' : '不单独指定，使用项目设置里的默认模型'}
+                  onMouseMove={() => {
+                    if (isActive && !openVendor) return
                     setLevel(1)
                     setActive1(i)
                     hoverVendor(null)
@@ -1015,7 +1052,7 @@ function SceneModelPicker({
                   <span className="mp-icon" style={{ background: '#3a3a44' }} aria-hidden="true">
                     ⟲
                   </span>
-                  <span className="mp-row-name">跟随项目设置</span>
+                  <span className="mp-row-name">{followScene ? '跟随默认模型' : '跟随项目设置'}</span>
                   <span className="mp-row-check">{isFollow ? <IconCheck size={13} /> : null}</span>
                 </button>
               )
@@ -1058,7 +1095,8 @@ function SceneModelPicker({
                   data-nav1={i}
                   className={`mp-row${isActive || isOpen ? ' is-active' : ''}${holdsCurrent ? ' is-current' : ''}${vendorReason ? ' is-muted' : ''}`}
                   title={vendorReason ? `${v.name}：${reasonHint(vendorReason)}` : `${v.name}（${usableN} 个可用）`}
-                  onMouseEnter={() => {
+                  onMouseMove={() => {
+                    if (isActive && openVendor === v.key) return
                     setLevel(1)
                     setActive1(i)
                     hoverVendor(v.key)
@@ -1128,7 +1166,10 @@ function SceneModelPicker({
         ) : current ? (
           <VendorIcon vendorKey={current.vendorKey} name={current.vendorName} size="sm" />
         ) : null}
-        {loading ? null : <span className="sf-cs-value">{triggerName}</span>}
+        {loading ? null : isFollow && defaultName && triggerName === followName ? <>
+          <span className="mp-tag is-default">默认</span>
+          <span className="sf-cs-value">{defaultName}</span>
+        </> : <span className="sf-cs-value">{triggerName}</span>}
         {currentBlocked ? <span className="mp-trigger-tag">{current?.reason}</span> : null}
         <IconChevron size={12} className="sf-cs-caret" />
       </button>
@@ -1154,7 +1195,8 @@ function SceneModelPicker({
                   <span>{[loadError && `模型列表加载失败：${loadError}`, workflowStatus === 'error' && 'ComfyUI 工作流加载失败'].filter(Boolean).join('；')}</span>
                   <button type="button" className="mp-btn" onClick={() => {
                     if (loadError) setReloadKey((k) => k + 1)
-                    if (workflowStatus === 'error') setWorkflowReloadKey((k) => k + 1)
+                    if (extraWorkflowStatus === 'error') window.dispatchEvent(new Event(REFRESH_MODELS_EVENT))
+                    else if (workflowStatus === 'error') setWorkflowReloadKey((k) => k + 1)
                   }}>重试</button>
                 </div>
               ) : null}

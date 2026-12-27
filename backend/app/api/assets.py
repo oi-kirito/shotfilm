@@ -1,5 +1,6 @@
 """素材中心：列表 / 上传 / 收藏 / 回收站。"""
 
+import asyncio
 import os
 import re
 import tempfile
@@ -276,26 +277,36 @@ async def upload(
             f"文件超过 {settings.upload_max_mb}MB 上限",
         )
     path, url = storage.save_upload(user.id, filename, data)
+    asset = await register_media(
+        session, user.id, project.id if project else None, path, url, filename, len(data)
+    )
+    return {"asset": asset}
+
+
+async def register_media(
+    session: SessionDep, user_id: str, project_id: str | None, path: Path, url: str, title: str, size: int,
+) -> dict:
+    """上传和画布处理共用已写好的文件，媒体探测不阻塞其他请求。"""
     kind = storage.guess_kind(path)
     # 音频没有视频流，probe_media 固定选 v:0 会直接失败
-    info = storage.probe_audio(path) if kind == "audio" else storage.probe_media(path)
+    info = await asyncio.to_thread(storage.probe_audio if kind == "audio" else storage.probe_media, path)
     asset = Asset(
-        user_id=user.id,
+        user_id=user_id,
         type=kind,
         url=url,
         cdn_url=url,
         width=info.get("width"),
         height=info.get("height"),
         duration_sec=info.get("duration_sec"),
-        file_size_bytes=info.get("file_size_bytes") or len(data),
+        file_size_bytes=info.get("file_size_bytes") or size,
         mime_type=storage.mime_of(path),
-        title=storage.human_title(file.filename, "上传素材"),
-        project_id=project.id if project else None,
-        library_visible=not bool(project),
+        title=storage.human_title(title, "上传素材"),
+        project_id=project_id,
+        library_visible=not bool(project_id),
     )
     session.add(asset)
     await session.flush()
-    return {"asset": asset_out(asset)}
+    return asset_out(asset)
 
 
 @router.post("/batch-delete", summary="批量移入回收站")

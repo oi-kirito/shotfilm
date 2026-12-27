@@ -38,8 +38,7 @@ class FakeSession:
         return _Result(self.rows)
 
     async def get(self, model, pk):
-        # body.model_str 没传时 _create_asset_tasks 会查一次项目，测试不需要真的项目。
-        return None
+        return SimpleNamespace(config_json={"image_model": "studio:illustration"})
 
     async def flush(self):
         self.flushes += 1
@@ -86,12 +85,24 @@ async def test_batch_regen_forces_ready_assets_back_to_pending(monkeypatch):
     assert a.status == "pending" and b.status == "pending"
     assert [c["payload"]["asset_ids"] for c in captured] == [["a1"], ["a2"]]
     assert all(c["task_type"] == "extract_assets" for c in captured)
+    assert all(c["payload"]["model_str"] == "studio:illustration" for c in captured)
     # ratio 不塞进 payload：交给 handler 按 kind 定（角色三视图横屏，其余 1:1）
     assert all("ratio" not in c["payload"] for c in captured)
     assert out == {
         "task": {"id": "t1"},
         "tasks": [{"id": "t1"}, {"id": "t2"}],
     }
+
+
+@pytest.mark.asyncio
+async def test_batch_regen_keeps_explicit_codex_selection_in_a_single_task(monkeypatch):
+    rows = [_asset(id="a1"), _asset(id="a2")]
+    _, tasks, _, _ = await _regen(
+        monkeypatch, rows, RegenAssetsIn(asset_ids=["a1", "a2"], model_str="codex-local:codex-image")
+    )
+    assert len(tasks) == 1
+    assert tasks[0]["payload"]["model_str"] == "codex-local:codex-image"
+    assert tasks[0]["payload"]["asset_ids"] == ["a1", "a2"]
 
 
 @pytest.mark.asyncio

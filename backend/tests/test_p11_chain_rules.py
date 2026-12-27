@@ -230,6 +230,36 @@ async def test_ready_clip_that_does_not_follow_is_skipped_not_rerendered(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tail", [False, True])
+async def test_chain_stops_before_stale_prompt_and_resumes_after_rewrite(monkeypatch, tail):
+    session = _episode(4)
+    session.clips[2].prompt_stale = True
+    _wire(monkeypatch, session, depends={"c2", "c3"} if tail else {"c2"})
+    ctx = _ctx(session, fragment_ids=["f1"], follow_chain=True)
+    assert await _scope(ctx) == ["f1", "f2"]
+    assert "片段 03 提示词已过期" in ctx.task.result["chain_stop"]
+    assert ctx.task.result["chain_next_clip_id"] == "c3"
+    session.clips[2].prompt_stale = False
+    assert await _scope(ctx) == ["f1", "f2", "f3", "f4"]
+    assert "chain_stop" not in ctx.task.result
+    assert "chain_next_clip_id" not in ctx.task.result
+
+
+@pytest.mark.asyncio
+async def test_chain_does_not_silently_include_an_unselected_stale_prompt(monkeypatch):
+    session = _episode(3)
+    session.clips[1].prompt_stale = True
+    created = _wire(monkeypatch, session, depends=set())
+    ctx = _ctx(session, fragment_ids=["f1", "f3"], follow_chain=True)
+    result = await comic.ComicRenderEpisode()._schedule_videos(ctx)
+    assert "片段 02 提示词已过期" in result.error
+    assert not created
+    # 选中旧稿并确认后仍可使用，关闭连续生成时也不干涉其他镜头。
+    assert await _scope(_ctx(session, fragment_ids=["f1", "f2", "f3"], follow_chain=True)) == ["f1", "f2", "f3"]
+    assert await _scope(_ctx(session, fragment_ids=["f1", "f3"], follow_chain=False)) == ["f1", "f3"]
+
+
+@pytest.mark.asyncio
 async def test_stale_clip_that_does_not_follow_stops_with_reason(monkeypatch):
     session = _episode(4)
     session.clips[2].video_status = "stale"  # c3 换场、成片过期：重出要花钱，停
@@ -269,15 +299,11 @@ def test_render_bodies_know_whether_follow_chain_was_sent():
 
 
 class _IdleSession:
-    def __init__(self, active, members, clip_members):
-        self._results = [_Rows(active), _Rows(members)]
-        self._clip_members = clip_members
+    def __init__(self, active):
+        self._results = [_Rows(active), _Rows([("f2", "c2", 2)])]
 
     async def execute(self, _statement):
         return self._results.pop(0)
-
-    async def scalars(self, _statement):
-        return _Rows(self._clip_members)
 
 
 @pytest.mark.asyncio
@@ -291,12 +317,12 @@ async def test_extended_scope_blocks_duplicate_submission(monkeypatch):
                               result={"render_scope_ids": ["f1", "f2"]})
     with pytest.raises(HTTPException) as err:
         await projects._ensure_episode_render_idle(
-            _IdleSession([running], [("f2", "c2")], ["f2"]), "user", "episode", ["f2"])
+            _IdleSession([running]), "user", "episode", ["f2"])
     assert err.value.status_code == 409
     # 没有扩到 f2 时照常放行
     running.result = {}
     await projects._ensure_episode_render_idle(
-        _IdleSession([running], [("f2", "c2")], ["f2"]), "user", "episode", ["f2"])
+        _IdleSession([running]), "user", "episode", ["f2"])
 
 
 # ---------------------------------------------------------------- 补标过期：官方模式 / 手动连续也要标

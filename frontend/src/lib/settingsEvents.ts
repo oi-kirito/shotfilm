@@ -15,6 +15,7 @@ export type SettingsSection =
   | 'shortcuts'
 
 export const OPEN_SETTINGS_EVENT = 'shuo:open-settings'
+export const REFRESH_MODELS_EVENT = 'shuo:refresh-models'
 /** 设置里清空了画布标签页：顶栏收到后重读 */
 export const CANVAS_TABS_RESET_EVENT = 'shuo:canvas-tabs-reset'
 

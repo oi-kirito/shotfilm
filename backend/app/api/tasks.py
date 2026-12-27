@@ -226,7 +226,7 @@ async def _failed_chain_members(session: SessionDep, old: TaskRun) -> list[str]:
     failed = {item["clip_id"] for item in result.get("video_failures") or [] if item.get("clip_id")}
     clips = (await session.scalars(select(ProjectClip).where(
         ProjectClip.project_id == old.payload["project_id"], ProjectClip.episode_id == old.payload["episode_id"],
-        ProjectClip.id.in_(failed),
+        ProjectClip.id.in_(failed), ProjectClip.is_current.is_(True),
     ).order_by(ProjectClip.index))).all()
     if len(clips) != len(failed):
         raise HTTPException(409, "失败片段已变更，请回到分镜脚本选择要生成的片段")
@@ -245,6 +245,65 @@ async def _failed_chain_members(session: SessionDep, old: TaskRun) -> list[str]:
     raise HTTPException(409, "没有可重试的失败片段，请回到分镜脚本查看当前进度")
 
 
+async def _prepare_retry(session: SessionDep, old: TaskRun) -> tuple[dict, TaskRun | None]:
+    """任务中心和管理端共用出片范围、重试起点和防重检查。"""
+    result = old.result or {}
+    if result.get("video_submission_pending"):
+        raise HTTPException(status.HTTP_409_CONFLICT, "视频提交结果尚未确认，请先到模型渠道核对任务记录，确认未创建后再重新提交")
+    payload = dict(old.payload or {})
+    video = (
+        old.domain == "comic" and old.task_type in ("render_fragment", "render_episode", "auto_episode")
+        and payload.get("mode") != "image" and bool(payload.get("episode_id"))
+    )
+    resume_chain = (
+        video and old.status == "failed" and old.task_type != "auto_episode"
+        and payload.get("follow_chain") is True and not payload.get("render_parent_id")
+        and bool(result.get("video_failures") or result.get("render_children") or result.get("ready"))
+    )
+    if video:
+        from app.api.projects import _ensure_episode_render_idle, _lock_episode_render_submission, _revive_failed_renders
+
+        await _lock_episode_render_submission(session, payload["episode_id"])
+        if resume_chain:
+            payload["fragment_ids"] = await _failed_chain_members(session, old)
+            payload.pop("fragment_id", None)
+    if old.domain == "comic" and old.task_type == "export_episode":
+        from app.api.episode_export import _active_export, check_export_reuse
+        from app.api.projects import _lock_episode_render_submission
+
+        episode_id = old.payload["episode_id"]
+        await _lock_episode_render_submission(session, episode_id)
+        running = await _active_export(session, old.user_id, episode_id)
+        if running is not None:
+            check_export_reuse(running, old.payload.get("segments"), old.payload.get("ratio"))
+            return payload, running
+    # 防重复提交：同样的任务（同类型、同参数）已经在排队或运行时，直接把那一个还回去，
+    # 不再另起一份 —— 连点「重试」或两个页面同时点都只会跑一次。
+    same = (
+        await session.execute(
+            select(TaskRun).where(
+                TaskRun.user_id == old.user_id,
+                TaskRun.domain == old.domain,
+                TaskRun.task_type == old.task_type,
+                TaskRun.status.in_(_STATUS_GROUPS["active"]),
+            )
+        )
+    ).scalars().all()
+    for running in same:
+        if (running.payload or {}) == payload:
+            return payload, running
+    if video:
+        ids = list(payload.get("fragment_ids") or [])
+        if payload.get("fragment_id"):
+            ids.append(payload["fragment_id"])
+        await _ensure_episode_render_idle(
+            session, old.user_id, payload["episode_id"], ids, follow_chain=payload.get("follow_chain") is True,
+        )
+        if resume_chain:
+            await _revive_failed_renders(session, payload["project_id"], payload["episode_id"], ids)
+    return payload, None
+
+
 @router.post("/{task_id}/retry", summary="重试失败的任务")
 async def retry_task(
     task_id: str, user: CurrentUser, session: SessionDep
@@ -261,49 +320,9 @@ async def retry_task(
             status.HTTP_400_BAD_REQUEST,
             "只有失败或已取消的任务能重试" + ("（这个已经成功过了）" if old.status == "succeeded" else ""),
         )
-    result = old.result or {}
-    if result.get("video_submission_pending"):
-        raise HTTPException(status.HTTP_409_CONFLICT, "视频提交结果尚未确认，请先到模型渠道核对任务记录，确认未创建后再重新提交")
-    payload = dict(old.payload or {})
-    resume_chain = (
-        old.status == "failed" and old.domain == "comic" and old.task_type in ("render_fragment", "render_episode")
-        and payload.get("follow_chain") is True and not payload.get("render_parent_id") and payload.get("mode") != "image"
-        and bool(result.get("video_failures") or result.get("render_children") or result.get("ready"))
-    )
-    if resume_chain:
-        from app.api.projects import _ensure_episode_render_idle, _lock_episode_render_submission, _revive_failed_renders
-
-        await _lock_episode_render_submission(session, payload["episode_id"])
-        payload["fragment_ids"] = await _failed_chain_members(session, old)
-        payload.pop("fragment_id", None)
-    if old.domain == "comic" and old.task_type == "export_episode":
-        from app.api.episode_export import _active_export, check_export_reuse
-        from app.api.projects import _lock_episode_render_submission
-
-        episode_id = old.payload["episode_id"]
-        await _lock_episode_render_submission(session, episode_id)
-        running = await _active_export(session, user.id, episode_id)
-        if running is not None:
-            check_export_reuse(running, old.payload.get("segments"), old.payload.get("ratio"))
-            return {"task": task_out(running), "retried_from": old.id, "duplicate": True}
-    # 防重复提交：同样的任务（同类型、同参数）已经在排队或运行时，直接把那一个还回去，
-    # 不再另起一份 —— 连点「重试」或两个页面同时点都只会跑一次。
-    same = (
-        await session.execute(
-            select(TaskRun).where(
-                TaskRun.user_id == user.id,
-                TaskRun.domain == old.domain,
-                TaskRun.task_type == old.task_type,
-                TaskRun.status.in_(_STATUS_GROUPS["active"]),
-            )
-        )
-    ).scalars().all()
-    for running in same:
-        if (running.payload or {}) == payload:
-            return {"task": task_out(running), "retried_from": old.id, "duplicate": True}
-    if resume_chain:
-        await _ensure_episode_render_idle(session, user.id, payload["episode_id"], payload["fragment_ids"])
-        await _revive_failed_renders(session, payload["project_id"], payload["episode_id"], payload["fragment_ids"])
+    payload, running = await _prepare_retry(session, old)
+    if running is not None:
+        return {"task": task_out(running), "retried_from": old.id, "duplicate": True}
     task = await task_svc.create_task(
         session,
         user,

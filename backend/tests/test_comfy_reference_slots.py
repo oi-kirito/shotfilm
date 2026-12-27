@@ -647,7 +647,170 @@ async def test_non_v2v_workflow_rejects_source_video(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_canvas_h3_submits_six_sections_for_the_selected_reference_workflow(monkeypatch):
+@pytest.mark.parametrize("mode", ["dialogue", "silent", "singing", "fixed", "other"])
+async def test_standard_canvas_video_directs_each_voice_without_touching_other_prompts(monkeypatch, mode):
+    submitted = {}
+    _fake_remote_setup(monkeypatch, [], submitted)
+    graph = {"1": {"class_type": "CLIPTextEncode", "inputs": {"text": "template"}}}
+    prompt = "车窗外灯光掠过。"
+    if mode in {"dialogue", "silent"}:
+        prompt += "\n林逸（内心）：她认识我？\n女孩：你坐这里吗？"
+    payload = {"prompt": prompt, "characters": ["林逸", "女孩"], "scene": "火车硬座车厢", "scene_time": "深夜",
+               "scene_change": True, "audio_mode": mode, "speaker": "林逸", "dialogue": "旧台词。"}
+    if mode != "other":
+        payload["canvas_node_id"] = "motion"
+    field = {"path": "1.inputs.text"}
+    if mode == "fixed":
+        field["value"] = "keep fixed"
+    await _run_remote_generate([], workflow_json=graph, saved_field_map={"positive_prompt": field},
+                               payload_overrides=payload)
+    result = submitted["prompt"]["1"]["inputs"]["text"]
+    if mode in {"fixed", "other", "singing"}:
+        assert result == ("keep fixed" if mode == "fixed" else prompt)
+        return
+    assert result.count("【本镜角色与连戏】") == 1 and "火车硬座车厢" in result and "换场" in result
+    assert result.count("时段：深夜") == 1
+    assert "旧台词" not in result
+    if mode == "silent":
+        assert "嘴唇自然闭合" in result
+        assert "车窗外灯光掠过" in result and "她认识我" not in result and "你坐这里吗" not in result
+    else:
+        assert result.count("她认识我？") == result.count("你坐这里吗？") == 1
+        assert "林逸的内心声" in result and "全员闭口" in result and "只有女孩开口" in result
+        assert "只有林逸开口" not in result and "不出字幕" in result
+
+
+@pytest.mark.asyncio
+async def test_manual_opening_is_not_described_as_a_frame_from_the_previous_scene(monkeypatch):
+    uploaded, submitted, saved = [], {}, {}
+    _fake_remote_setup(monkeypatch, uploaded, submitted)
+    monkeypatch.setattr(comfy_handler, "resolve_model_entry", AsyncMock(return_value=None))
+    compile_prompt = AsyncMock(return_value="compiled")
+    monkeypatch.setattr(comfy_handler, "compile_canvas_h3", compile_prompt)
+    await _run_remote_generate(
+        ["http://shotfilm/person.png"], first_frame_url="http://shotfilm/new-site.png", saved=saved,
+        payload_overrides={"canvas_node_id": "shot", "canvas_manual_first_frame": True, "prompt": "换到车厢。"},
+    )
+    assert compile_prompt.await_args.kwargs["pictures"] == ["actual opening frame", "visual reference"]
+    assert saved["picture_submission"][0]["kind"] == "first_frame"
+
+
+@pytest.mark.asyncio
+async def test_canvas_reorders_named_references_after_lookup_in_the_actual_h3_payload(monkeypatch):
+    uploaded, submitted, saved = [], {}, {}
+    _fake_remote_setup(monkeypatch, [], submitted, uploaded_video=uploaded)
+    monkeypatch.setattr(comfy_handler, "_asset_bytes", AsyncMock(side_effect=lambda _, a: a.id.encode()))
+    monkeypatch.setattr(comfy_handler, "resolve_model_entry", AsyncMock(return_value=None))
+    assets = [Asset(id=key, user_id="user-1", type="image", title="生成结果", url=f"http://shotfilm/{key}.png")
+              for key in ("lin", "su")]
+    source = (
+        "subject_definitions: <Subject 1> is 林一, the person shown in <Picture 1>.\n"
+        "<Subject 2> is 苏晚, the person shown in <Picture 2>.\n"
+        "summary: Two passengers on a train.\n"
+        "retention_analysis: Preserve both identities.\n"
+        "detailed_description: [Shot 1] <Subject 2> (苏晚) (S4) says: <d>[Chinese] 到了。</d>\n"
+        "overall_soundscape: Train wheels.\nnon_diegetic_music: N/A"
+    )
+    await _run_remote_generate(
+        [], reference_asset_ids=["su", "lin"], extra_assets=assets, saved=saved,
+        payload_overrides={"canvas_node_id": "shot", "prompt": source, "duration": 5,
+                           "speaker": "苏晚", "dialogue": "到了。", "audio_mode": "dialogue",
+                           "canvas_reference_labels": {"lin": "林一", "su": "苏晚"}},
+    )
+    result = submitted["prompt"]["316"]["inputs"]["prompt"]
+    assert [data for _, data, _ in uploaded] == [b"su", b"lin"]
+    assert "<Subject 2> is 苏晚, the person shown in <Picture 1>" in result
+    assert "<Subject 1> is 林一, the person shown in <Picture 2>" in result
+    assert "<Subject 2> (苏晚) (S4) says: <d>[Chinese] 到了。</d>" in result
+    assert result == saved["h3_execution_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_h3_two_way_turns_bind_uploaded_pictures_and_are_idempotent(monkeypatch):
+    submitted, uploaded, saved = {}, [], {}
+    _fake_remote_setup(monkeypatch, [], submitted, uploaded_video=uploaded)
+    monkeypatch.setattr(comfy_handler, "_asset_bytes", AsyncMock(side_effect=lambda _, a: a.id.encode()))
+    monkeypatch.setattr(comfy_handler, "resolve_model_entry", AsyncMock(return_value=None))
+    source = (
+        "subject_definitions: <Subject 1> is 林一, the person shown in <Picture 1>.\n"
+        "<Subject 2> is 苏晚, the person shown in <Picture 2>.\n"
+        "summary: A farewell.\nretention_analysis: Keep the two passengers distinct.\n"
+        "detailed_description: [Shot 1] <Subject 1> (林一) (S4) says: <d>[Chinese] 到了。</d> "
+        "<Subject 2> (苏晚) (S2) says: <d>[Chinese] 再见。</d>\n"
+        "overall_soundscape: Train wheels.\nnon_diegetic_music: N/A"
+    )
+    for _ in range(2):
+        assets = [Asset(id=key, user_id="user-1", type="image", url=f"http://shotfilm/{key}.png")
+                  for key in ("lin", "su")]
+        await _run_remote_generate(
+            [], reference_asset_ids=["su", "lin"], extra_assets=assets, saved=saved,
+            payload_overrides={"canvas_node_id": "shot", "prompt": source, "duration": 5,
+                               "dialogue": "林一：到了。\n苏晚：再见。", "audio_mode": "dialogue",
+                               "characters": ["苏晚", "林一"], "canvas_reference_labels": {"lin": "林一", "su": "苏晚"}},
+        )
+        source = submitted["prompt"]["316"]["inputs"]["prompt"]
+        assert source == saved["h3_execution_prompt"]
+        assert source.count("<d>") == source.count("listeners keep their lips closed") == 2
+        assert "到了。</d> Only <Picture 2> articulates" in source
+        assert "再见。</d> Only <Picture 1> articulates" in source
+    assert [data for _, data, _ in uploaded] == [b"su", b"lin"] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repaired", [True, False])
+async def test_canvas_checks_the_actual_speaking_picture_before_remote_video_submission(monkeypatch, repaired):
+    from app.services import production_prompts
+
+    submitted, uploaded, saved = {}, [], {}
+    _fake_remote_setup(monkeypatch, [], submitted, uploaded_video=uploaded)
+    monkeypatch.setattr(comfy_handler, "_asset_bytes", AsyncMock(side_effect=lambda _, a: a.id.encode()))
+    monkeypatch.setattr(comfy_handler, "resolve_model_entry", AsyncMock(
+        return_value=SimpleNamespace(provider_key="text", upstream_model="test-model")))
+    monkeypatch.setattr(comfy_handler, "get_ark_client", lambda _: SimpleNamespace(enabled=True))
+    assets = [Asset(id=key, user_id="user-1", type="image", url=f"http://shotfilm/{key}.png")
+              for key in ("lin", "su")]
+    wrong = (
+        "subject_definitions: <Picture 1> is the first passenger. <Picture 2> is the second passenger.\n"
+        "summary: A conversation on a train.\nretention_analysis: Keep both identities.\n"
+        "detailed_description: [Shot 1] <Picture 1> (S4) says: <d>[Chinese] 到了。</d>\n"
+        "overall_soundscape: Train wheels.\nnon_diegetic_music: N/A"
+    )
+    corrected = wrong.replace("<Picture 1> (S4)", "<Picture 2> (S4)")
+    chat = AsyncMock(side_effect=[SimpleNamespace(text=wrong), SimpleNamespace(text=corrected if repaired else wrong)])
+    monkeypatch.setattr(production_prompts, "chat", chat)
+    run = _run_remote_generate(
+        [], reference_asset_ids=["su", "lin"], extra_assets=assets, saved=saved,
+        payload_overrides={"canvas_node_id": "shot", "prompt": "林一：到了。", "duration": 5,
+                           "characters": ["林一", "苏晚"], "audio_mode": "dialogue",
+                           "canvas_reference_labels": {"lin": "林一", "su": "苏晚"}},
+    )
+    if repaired:
+        await run
+        assert submitted["prompt"]["316"]["inputs"]["prompt"] == corrected == saved["h3_execution_prompt"]
+        assert [data for _, data, _ in uploaded] == [b"su", b"lin"]
+    else:
+        with pytest.raises(comfy_handler.HandlerError, match="林一.*<Picture 2>"):
+            await run
+        assert not uploaded and not submitted
+    assert chat.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_canvas_h3_checks_named_references_before_uploading_or_compiling(monkeypatch):
+    uploaded, submitted = [], {}
+    _fake_remote_setup(monkeypatch, uploaded, submitted)
+    with pytest.raises(comfy_handler.HandlerError, match='参考图.*林一'):
+        await _run_remote_generate(
+            [], reference_asset_ids=['deleted'],
+            payload_overrides={'canvas_node_id': 'video-1', 'prompt': '两人走进车厢。',
+                               'canvas_reference_labels': {'deleted': '林一'}},
+        )
+    assert not uploaded and not submitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heading", ["", "场景：高速公路\n时段：深夜\n"])
+async def test_canvas_h3_submits_six_sections_for_the_selected_reference_workflow(monkeypatch, heading):
     from app.services import production_prompts
 
     uploaded, submitted, saved = [], {}, {}
@@ -667,7 +830,9 @@ async def test_canvas_h3_submits_six_sections_for_the_selected_reference_workflo
         return SimpleNamespace(provider_key="text", upstream_model="text-model")
 
     async def chat(client, *, messages, **kwargs):
-        assert messages[-1]["content"] == source
+        card = messages[-1]["content"]
+        assert source in card and card.count("高速公路") == card.count("深夜") == 1
+        assert card.count("等等，别动！") == 1
         assert "<Picture 1>: visual reference" in messages[0]["content"]
         assert "5 seconds" in messages[0]["content"]
         return SimpleNamespace(text=english)
@@ -677,7 +842,8 @@ async def test_canvas_h3_submits_six_sections_for_the_selected_reference_workflo
     monkeypatch.setattr(production_prompts, "chat", chat)
     await _run_remote_generate(
         ["http://shotfilm/driver.png"],
-        payload_overrides={"canvas_node_id": "video-1", "prompt": source, "duration": 5},
+        payload_overrides={"canvas_node_id": "video-1", "prompt": heading + source, "duration": 5,
+                           "scene": "高速公路", "scene_time": "深夜"},
         saved=saved,
     )
     assert submitted["prompt"]["316"]["inputs"]["prompt"] == english

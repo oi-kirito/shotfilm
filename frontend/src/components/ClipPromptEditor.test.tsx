@@ -81,6 +81,30 @@ describe('ClipPromptEditor', () => {
     expect(onChange).not.toHaveBeenCalled()
   })
 
+  it('keeps the keyboard choice under a stationary pointer and reaches the end of an episode cast', () => {
+    const frame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 0)
+    try {
+      const cast = Array.from({ length: 17 }, (_, i) => ({ ...asset, id: `role-${i}`, name: `角色${i + 1}` }))
+      const onChange = vi.fn()
+      render(<ClipPromptEditor value="" onChange={onChange} assets={cast} />)
+      const editor = screen.getByRole('textbox')
+      fireEvent.click(screen.getByRole('button', { name: '插入图片引用' }))
+      fireEvent.mouseEnter(screen.getByText('角色2'))
+      expect(document.querySelector('.sf-atitem.on')?.textContent).toBe('角色1')
+      fireEvent.pointerMove(screen.getByText('角色3'))
+      expect(screen.getByRole('option', { selected: true }).textContent).toBe('角色3')
+      for (let i = 0; i < 3; i++) fireEvent.keyDown(editor, { key: 'ArrowUp' })
+      const last = screen.getByRole('option', { selected: true })
+      expect(last.textContent).toBe('角色17')
+      expect(editor.getAttribute('aria-activedescendant')).toBe(last.id)
+      fireEvent.keyDown(editor, { key: 'Enter' })
+      expect(onChange).toHaveBeenLastCalledWith('角色17[creative-asset:role-16] ')
+      expect(editor.hasAttribute('aria-activedescendant')).toBe(false)
+    } finally {
+      frame.mockRestore()
+    }
+  })
+
   it('keeps the highlighted asset when results reorder and falls back safely when it disappears', () => {
     const frame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 0)
     try {

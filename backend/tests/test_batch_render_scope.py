@@ -1,14 +1,18 @@
-import ast
-import pathlib
+import pytest
 
-SRC = pathlib.Path(__file__).resolve().parents[1] / "app" / "services" / "tasks" / "handlers" / "comic.py"
+from test_p11_chain_rules import _ctx, _episode, _scope, _wire
 
 
-def test_batch_render_expansion_skips_clips_without_prompt():
-    """批量出片按顺序提交时，顺带出片的后续 / 中间片段必须已有提示词（不替没写稿的段花钱）。"""
-    text = SRC.read_text(encoding="utf-8")
-    ast.parse(text)
-    i = text.find("Include intervening shots")
-    block = text[i:i + 4000]
-    assert 'if not str(following.prompt or "").strip():' in block
-    assert "f.clip_index not in no_prompt" in block
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [False, True])
+async def test_batch_render_expansion_skips_clips_without_prompt(monkeypatch, stale):
+    """旧客户端批量出片也不能替缺稿或稿件过期的中间段和后续段花钱。"""
+    session = _episode(5)
+    for clip in (session.clips[1], session.clips[3]):
+        if stale:
+            clip.prompt_stale = True
+        else:
+            clip.prompt = "  "
+    _wire(monkeypatch, session, depends={"c2", "c3", "c4", "c5"})
+    ctx = _ctx(session, fragment_ids=["f1", "f3"])
+    assert await _scope(ctx) == ["f1", "f3"]

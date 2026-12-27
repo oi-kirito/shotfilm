@@ -123,7 +123,6 @@ async def h3_compile_inputs(session, project, clip, workflow, *,
     附加参考图 = 成员 ref_image_urls 的绝对地址去重后接在身份参考图后面。
     参考图超过工作流上限时抛 ValueError（中文原因，与出片时相同）。
     """
-    from app.services import storage
     from app.services.production_prompts import bind_additional_pictures
     from app.services.tasks.handlers import comic as comic_handlers
     from app.services.video_prompt_profiles import H3, resolve_character_reference_mode
@@ -136,23 +135,22 @@ async def h3_compile_inputs(session, project, clip, workflow, *,
     if not members:
         return None
     limit = comic_handlers.ComicRenderEpisode._comfy_reference_limit(workflow)
-    asset_limit = comic_handlers._h3_asset_limit(limit, members)
     mode = resolve_character_reference_mode(None, fields)
+    clip_cast = await comic_handlers._clip_character_override(session, clip, members)
     source, _ = await comic_handlers._clip_video_prompt(
-        session, clip, list(members), profile=H3, project=project, reference_limit=asset_limit,
+        session, clip, list(members), profile=H3, project=project, reference_limit=limit,
+        override_character_ids=clip_cast,
         character_reference_mode=mode, reference_offset=0,
         include_reference_definitions=True, include_saved_edits=True,
     )
     if require_workbench and not source.startswith("subject_definitions:"):
         return None
+    extras = []
     pictures = await comic_handlers._h3_reference_images(
-        session, clip, limit=asset_limit, crop_bust=mode == "bust",
+        session, clip, limit=limit, crop_bust=mode == "bust",
+        override_character_ids=clip_cast, members=members, extra_images=extras,
     )
     pictures = list(dict.fromkeys(url for url in pictures if url))
-    extras = list(dict.fromkeys(
-        storage.absolute_url(url) for member in members
-        for url in (getattr(member, "ref_image_urls", None) or []) if url
-    ))
     extras = [url for url in extras if url not in set(pictures)]
     if extras:
         start = len(pictures) + 1

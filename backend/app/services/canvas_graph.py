@@ -5,8 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import defaultdict, deque
 from typing import Any
+
+from app.services.asset_aliases import opposite_scene_light, scene_period, scene_variant
+from app.services.dialogue import is_empty_cast
 
 NODE_TYPES = {
     "prompt",
@@ -52,6 +56,38 @@ COMPATIBLE = {
     "group": set(),
     "note": set(),
 }
+
+
+def shot_cut_reason(previous: dict, current: dict) -> str:
+    """仅用明确的分镜资料判断接戏，缺字段的旧画布仍能续拍。"""
+    if current.get("scene_change") is True or current.get("transition_type") in ("scene_change", "time_jump"):
+        return "scene_change"
+    old_key, new_key = (str(item.get("scene_key") or "").strip() for item in (previous, current))
+    if old_key and new_key and old_key != new_key:
+        return "scene_change"
+    # 「内景」「EXT.」表明拍摄环境，不能用它们来判定两处地点相同。
+    if not old_key or not new_key or old_key.lower().rstrip(".") in {"内景", "外景", "内", "外", "日", "夜", "int", "ext"}:
+        places = [str(item.get("scene_name") or item.get("scene") or "").strip().removeprefix("@").strip().removesuffix("。")
+                  for item in (previous, current)]
+        if all(places) and scene_variant(places[0])[0] != scene_variant(places[1])[0]:
+            return "scene_change"
+    times = [scene_period(item.get("scene_time")) for item in (previous, current)]
+    if (all(times) and times[0] != times[1]) or opposite_scene_light(previous, current):
+        return "scene_change"
+
+    def cast(shot: dict) -> set[str]:
+        names = shot.get("characters")
+        if not isinstance(names, list):
+            return set()
+        return {str(name or "").strip().removeprefix("@").strip() for name in names} - {""}
+
+    before, after = cast(previous), cast(current)
+    # 允许新人从镜外入画。双人切单人时，上镜尾帧还带着离场的人，不能当作本镜首帧。
+    if is_empty_cast(after) and not is_empty_cast(before):
+        return "cast_change"
+    if before and after and before - after and (before.isdisjoint(after) or not current.get("continuity_reference")):
+        return "cast_change"
+    return ""
 
 
 def starter_graph() -> dict:
@@ -202,6 +238,10 @@ def validate_graph(graph: dict) -> None:
             raise ValueError(f"不支持的节点类型：{node_type}")
         if not isinstance(node.get("data", {}), dict):
             raise ValueError("节点参数必须是对象")
+        data = node.get("data", {})
+        params = data.get("params")
+        if params is not None and not isinstance(params, dict):
+            raise ValueError(f"「{data.get('label') or node_id}」的节点设置格式不正确")
         node_by_id[node_id] = node
 
     seen_edges: set[str] = set()
@@ -224,6 +264,10 @@ def validate_graph(graph: dict) -> None:
         target_type = node_by_id[target]["type"]
         if target_type not in COMPATIBLE.get(source_type, set()):
             raise ValueError(f"{source_type} 不能连接到 {target_type}")
+        if edge.get("role") == "voice_reference" and (
+            target_type != "video_generation" or not is_audio_source(node_by_id[source])
+        ):
+            raise ValueError("角色音色只能从音频节点连接到视频生成节点")
         adjacency[source].append(target)
         indegree[target] += 1
 
@@ -295,20 +339,27 @@ def choose_outputs(graph: dict, requested: list[str] | None) -> list[str]:
     return targets
 
 
-def ancestor_ids(graph: dict, target_id: str) -> set[str]:
+def parent_ids(graph: dict) -> dict[str, list[str]]:
     parents: dict[str, list[str]] = defaultdict(list)
     for edge in graph.get("edges") or []:
         parents[edge["target"]].append(edge["source"])
-    out: set[str] = set()
-    stack = [target_id]
+    return parents
+
+
+def _upstream_ids(parents: dict[str, list[str]], targets: list[str]) -> set[str]:
+    out = set(targets)
+    stack = list(targets)
     while stack:
         node_id = stack.pop()
         for parent in parents.get(node_id, []):
             if parent not in out:
                 out.add(parent)
                 stack.append(parent)
-    out.add(target_id)
     return out
+
+
+def ancestor_ids(graph: dict, target_id: str) -> set[str]:
+    return _upstream_ids(parent_ids(graph), [target_id])
 
 
 def _canonical(value: Any) -> str:
@@ -356,10 +407,41 @@ def is_video_source(node: dict) -> bool:
     return node.get("type") == "video_generation" or (node.get("data") or {}).get("asset_kind") == "video"
 
 
+def is_audio_source(node: dict) -> bool:
+    return node.get("type") == "audio_generation" or (
+        node.get("type") == "project_asset" and (node.get("data") or {}).get("asset_kind") == "audio"
+    )
+
+
+def _cut_inputs(graph: dict, nodes: dict[str, dict]) -> dict[str, tuple[str, str]]:
+    """换场/换人后只保留切镜原因，不把未采用的上镜画面算进本镜缓存。"""
+    links: dict[str, list[dict]] = defaultdict(list)
+    for edge in graph.get("edges") or []:
+        if nodes[edge["target"]]["type"] == "video_generation" and is_video_source(nodes[edge["source"]]):
+            links[edge["target"]].append(edge)
+    cuts = {}
+    for target, edges in links.items():
+        if len(edges) != 1 or edges[0].get("role") not in (None, "", "tail_frame"):
+            continue
+        source = edges[0]["source"]
+        if nodes[source]["type"] == "video_generation":
+            prior = (nodes[source].get("data") or {}).get("params") or {}
+            current = (nodes[target].get("data") or {}).get("params") or {}
+            if reason := shot_cut_reason(prior, current):
+                cuts[target] = (source, reason)
+    return cuts
+
+
 def graph_signatures(graph: dict) -> dict[str, str]:
+    graph = _with_shot_headers(graph)
     nodes = {node["id"]: node for node in graph.get("nodes") or []}
+    return _signature_sets(graph, nodes, _cut_inputs(graph, nodes))[0]
+
+
+def _signature_sets(graph: dict, nodes: dict[str, dict], cuts: dict[str, tuple[str, str]]) -> tuple[dict, dict]:
     parents: dict[str, list[tuple[str, str]]] = defaultdict(list)
     tail_targets: set[str] = set()
+    song_targets: set[str] = set()
     for edge in graph.get("edges") or []:
         role = str(edge.get("role") or "")
         source_video = is_video_source(nodes.get(edge["source"], {}))
@@ -367,6 +449,10 @@ def graph_signatures(graph: dict) -> dict[str, str]:
         # 旧任务把指定的首尾图混入普通参考图，不能复用那次结果。
         if target_type == "video_generation" and not source_video and role in ("first_frame", "tail_frame"):
             role += ".image.v2"
+        if role == "voice_reference":
+            role += "." + str(edge.get("voice_actor") or "").strip()
+        elif is_audio_source(nodes[edge["source"]]):
+            song_targets.add(edge["target"])
         parents[edge["target"]].append((edge["source"], role))
         if (
             source_video
@@ -374,32 +460,26 @@ def graph_signatures(graph: dict) -> dict[str, str]:
             and edge.get("role") in (None, "", "tail_frame")
         ):
             tail_targets.add(edge["target"])
+    # 合片、跨镜共用的歌曲时间轴、旧版本的缓存仍需完整签名。
+    full: dict[str, str] = {}
     signatures: dict[str, str] = {}
 
-    def visit(node_id: str) -> str:
-        if node_id in signatures:
-            return signatures[node_id]
-        upstream = sorted(
-            [visit(parent), role]
-            for parent, role in parents.get(node_id, [])
-        )
-        digest = hashlib.sha256(
-            _canonical(
-                {
-                    "node": _signature_payload(
-                        nodes[node_id],
-                        has_tail_frame=node_id in tail_targets,
-                    ),
-                    "upstream": upstream,
-                }
-            ).encode("utf-8")
-        ).hexdigest()
-        signatures[node_id] = digest
-        return digest
-
     for node_id in topological_order(graph):
-        visit(node_id)
-    return signatures
+        # 视频的参考图编号、上游剧本拼接顺序都由连线顺序决定。
+        incoming = parents.get(node_id, [])
+        video = nodes[node_id].get("type") == "video_generation"
+        upstream = [[full[parent], role] for parent, role in incoming]
+        if not video:
+            upstream.sort()
+        payload = _signature_payload(nodes[node_id], has_tail_frame=node_id in tail_targets)
+        full[node_id] = hashlib.sha256(_canonical({"node": payload, "upstream": upstream}).encode()).hexdigest()
+        signatures[node_id] = full[node_id]
+        if video and cuts and node_id not in song_targets:
+            unused, reason = cuts.get(node_id, (None, None))
+            used = [[reason if parent == unused else signatures[parent], role] for parent, role in incoming]
+            if used != upstream:
+                signatures[node_id] = hashlib.sha256(_canonical({"node": payload, "upstream": used}).encode()).hexdigest()
+    return signatures, full
 
 
 def _cached_asset_ids(cached: dict) -> list[str]:
@@ -410,32 +490,132 @@ def _cached_asset_ids(cached: dict) -> list[str]:
     return [str(asset_id) for asset_id in ids if asset_id]
 
 
+def ordered_video_nodes(graph: dict, target_id: str) -> list[str]:
+    """输出按直连分支顺序拼接。分支内按拓扑序，公共前镜只在第一次出现时加入。"""
+    videos = {node["id"] for node in graph["nodes"] if node["type"] == "video_generation"}
+    parents = parent_ids(graph)
+    branch: dict[str, int] = {}
+    for index, direct in enumerate(parents.get(target_id, [])):
+        if direct not in videos:
+            continue
+        stack = [direct]
+        while stack:
+            current = stack.pop()
+            if current in branch:
+                continue
+            branch[current] = index
+            stack.extend(parents.get(current, []))
+    return sorted((key for key in topological_order(graph) if key in branch and key in videos), key=branch.__getitem__)
+
+
 def _ordered_video_source_ids(
     graph: dict, target_id: str, previous: dict[str, dict]
 ) -> list[str]:
-    """Return the exact video order a composed output must use in this cache state."""
-    nodes = {node["id"]: node for node in graph.get("nodes") or []}
-    ancestors = ancestor_ids(graph, target_id)
-    source_ids: list[str] = []
-    for node_id in topological_order(graph):
-        if node_id == target_id or node_id not in ancestors:
-            continue
-        if nodes[node_id].get("type") != "video_generation":
-            continue
-        source_ids.extend(_cached_asset_ids(previous.get(node_id) or {}))
-    return source_ids
+    return list(dict.fromkeys(
+        asset_id for source in ordered_video_nodes(graph, target_id)
+        for asset_id in _cached_asset_ids(previous.get(source) or {})
+    ))
 
 
 def is_captured_frame(node: dict) -> bool:
     data = node.get("data") or {}
+    # 画布保存时会去掉运行状态，截帧的「原帧」尺寸会随素材保留。
+    params = data.get("params")
+    state = data.get("run_state")
     return (
         node.get("type") == "image_generation"
         and bool(data.get("asset_id"))
-        and (data.get("run_state") or {}).get("stage") == "视频截帧"
+        and (
+            (isinstance(params, dict) and params.get("size") == "原帧")
+            or (isinstance(state, dict) and state.get("stage") == "视频截帧")
+        )
     )
 
 
+_SHOT_FIELD = re.compile(
+    r"^[ \t]*(?:[-•*][ \t]+)?(?:"
+    r"(?P<scene>场景名称|场景|地点|scene)[ \t]*(?:[（(](?P<key>[^）)\r\n]+)[）)])?|"
+    r"(?P<scene_time>场景时间|时段|time(?: of day)?)|"
+    r"(?P<characters>在场角色|出镜角色|出场角色|出场人物|人物|角色|characters|cast)|"
+    r"(?P<props>本镜道具|道具|objects|props))[ \t]*[：:][ \t]*(?P<value>[^\r\n]+)",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def shot_headers(text: str) -> dict:
+    """只读取单镜稿中独立标注的栏目，不从叙述或发声人猜测谁在画面中。"""
+    result = {}
+    if "<d>" in text or len(re.findall(r"(?m)^[ \t#*【]*(?:镜头|分镜|shot)\s*[\d一二三四五六七八九十]+", text, re.I)) > 1:
+        return result
+    for field in _SHOT_FIELD.finditer(text.replace("**", "")):
+        key = next(k for k in ("scene", "scene_time", "characters", "props") if field[k])
+        value = field["value"].strip().removesuffix("。").strip()
+        if not value or value == "按本镜画面重新建立":
+            continue
+        if key in result:
+            return {}  # 多镜共用的原文没有唯一的出镜名单或场景。
+        if key in ("characters", "props"):
+            names = [s.strip().removeprefix("@").strip() for s in re.split(r"[、，,]", value)]
+            if all(0 < len(s) <= 40 and not re.search(r"[。！？；：:<>]", s) for s in names):
+                result[key] = names
+        elif len(value) <= 100 and not re.search(r"[。！？；<>]", value):
+            result[key] = value.removeprefix("@").strip()
+            if field["key"]:
+                result["scene_key"] = field["key"].strip()
+    return result
+
+
+def missing_shot_setting(prompt: str, scene: object, period: object, scene_key: object = "") -> list[str]:
+    """节点参数补齐单镜稿缺失的栏位，稿件中明确写出的场景和时段优先。"""
+    if not (scene or period or scene_key):
+        return []
+    fields = shot_headers(prompt)
+    lines = []
+    place = str(scene or "").strip()
+    key = str(scene_key or "").strip()
+    when = str(period or "").strip()
+    if (place or key) and "scene" not in fields:
+        label = f"（{key}）" if key else ""
+        lines.append(f"场景{label}：{place or '沿用本镜提示词中的场景'}")
+    if when and "scene_time" not in fields:
+        lines.append(f"时段：{when}")
+    return lines
+
+
+def _with_shot_headers(graph: dict) -> dict:
+    texts = {n["id"]: (n.get("data") or {}).get("prompt") for n in graph.get("nodes") or [] if n["type"] == "prompt"}
+    direct: dict[str, list[str]] = defaultdict(list)
+    for edge in graph.get("edges") or []:
+        if texts.get(edge["source"]):
+            direct[edge["target"]].append(edge["source"])
+    sources = {}
+    updated = []
+    for node in graph.get("nodes") or []:
+        data = node.get("data") or {}
+        params = data.get("params") or {}
+        if node["type"] == "video_generation" and not data.get("workspace_id") and isinstance(params, dict):
+            own = str(data.get("prompt") or "")
+            linked = direct.get(node["id"], [])
+            fields = shot_headers(own)
+            if len(linked) == 1 and "<d>" not in own:
+                source = linked[0]
+                if source not in sources:
+                    sources[source] = shot_headers(str(texts[source]))
+                upstream = sources[source]
+                location = params.get("scene_name") or params.get("scene") or fields.get("scene")
+                if not location or not upstream.get("scene") or upstream["scene"] == location:
+                    fields = {**upstream, **fields}
+            if params.get("scene_name") or params.get("scene") or params.get("scene_key"):
+                fields.pop("scene", None)
+                fields.pop("scene_key", None)
+            if fields.keys() - params.keys():
+                node = {**node, "data": {**data, "params": {**fields, **params}}}
+        updated.append(node)
+    return {**graph, "nodes": updated}
+
+
 def graph_for_execution(graph: dict) -> dict:
+    graph = _with_shot_headers(graph)
     captured_ids = {node["id"] for node in graph.get("nodes") or [] if is_captured_frame(node)}
     if not captured_ids:
         return graph
@@ -497,6 +677,7 @@ def build_preview(
     previous: dict[str, dict] | None = None,
     force_target: bool = False,
     target_node_ids: list[str] | None = None,
+    sequential: bool = False,
 ) -> dict:
     validate_graph(graph)
     graph = graph_for_execution(graph)
@@ -506,10 +687,14 @@ def build_preview(
         targets = [choose_output(graph, target_node_id)]
     target = targets[0]
     target_set = set(targets)
-    selected: set[str] = set()
-    for item in targets:
-        selected |= ancestor_ids(graph, item)
-    signatures = graph_signatures(graph)
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    parents = parent_ids(graph)
+    # 单独出这一镜时，明确不采用的上镜尾帧不应触发重拍。合片和整链重跑仍按原拓扑执行。
+    cuts = _cut_inputs(graph, nodes)
+    if not all_nodes and len(targets) == 1 and target in cuts:
+        parents[target].remove(cuts[target][0])
+    selected = _upstream_ids(parents, targets)
+    signatures, full_signatures = _signature_sets(graph, nodes, cuts)
     previous = previous or {}
     entries: list[dict] = []
     reuse = 0
@@ -523,31 +708,27 @@ def build_preview(
     for node_id in topological_order(graph):
         if node_id not in selected:
             continue
-        node = next(item for item in graph["nodes"] if item["id"] == node_id)
+        node = nodes[node_id]
         node_type = node["type"]
         runnable = node_type in RUNNABLE_TYPES and not is_captured_frame(node)
         cached = previous.get(node_id) or {}
-        parents = [
-            edge["source"]
-            for edge in graph.get("edges") or []
-            if edge["target"] == node_id
-        ]
         upstream_ready = all(
             action_by_node.get(parent) in ("reuse", "pass")
-            for parent in parents
+            for parent in parents.get(node_id, [])
+            if node_id not in cuts or parent != cuts[node_id][0]
         )
         cached_result = cached.get("result") or cached.get("result_json") or {}
         output_sources_match = True
-        if node_type == "output":
+        if node_type == "output" and cached and upstream_ready:
             expected_sources = _ordered_video_source_ids(graph, node_id, previous)
             cached_sources = [
                 str(asset_id)
                 for asset_id in cached_result.get("source_asset_ids") or []
                 if asset_id
             ]
-            output_sources_match = bool(expected_sources) and (
-                cached_sources == expected_sources
-            )
+            output_sources_match = bool(expected_sources) and cached_sources == expected_sources
+            if output_sources_match and cuts:
+                output_sources_match = all(action_by_node.get(source) != "run" for source in ordered_video_nodes(graph, node_id))
         can_reuse = (
             not all_nodes
             and not (force_target and node_id in target_set)
@@ -555,7 +736,7 @@ def build_preview(
             and upstream_ready
             and output_sources_match
             and cached.get("status") in ("succeeded", "reused")
-            and cached.get("input_signature") == signatures[node_id]
+            and cached.get("input_signature") in (signatures[node_id], full_signatures[node_id])
             and bool(cached.get("asset_ids") or cached.get("result_json"))
         )
         node_credits, node_seconds = estimate_node(node)
@@ -569,10 +750,12 @@ def build_preview(
             credits += node_credits
             duration += node_seconds
             action = "run"
-            if node_type == "output" or (
-                node_type == "comfyui"
-                and (node.get("data") or {}).get("scope") in ("local", "lan")
-            ):
+            data = node.get("data") or {}
+            scope = data.get("scope") if node_type == "comfyui" else data.get("connection_pool")
+            workflow = node_type == "comfyui" or (
+                node_type in ("image_generation", "video_generation") and data.get("execution_engine") == "comfyui"
+            )
+            if node_type == "output" or (workflow and (scope or "local") in ("local", "lan")):
                 local += 1
             else:
                 cloud += 1
@@ -590,9 +773,32 @@ def build_preview(
             }
         )
 
+    # 逐镜生成按每一路输入首次需要的镜头排队，同一镜内保持拓扑顺序。
+    videos_only = all(nodes[key]["type"] == "video_generation" for key in targets)
+    video_batch = len(targets) > 1 and videos_only
+    sequence_error = ""
+    if video_batch:
+        rank: dict[str, int] = {}
+        for index, key in enumerate(targets):
+            if key in rank:
+                earlier = targets[rank[key]]
+                sequence_error = (f"「{_node_label(nodes[earlier], earlier)}」依赖后面的「{_node_label(nodes[key], key)}」，"
+                                  "请调整镜头顺序或输入连线")
+                break
+            for branch_id in _upstream_ids(parents, [key]):
+                rank.setdefault(branch_id, index)
+    if sequential:
+        if not videos_only or sequence_error:
+            raise ValueError(sequence_error or "逐镜生成只支持视频节点")
+        if video_batch:  # 重试最后一镜时只剩一个目标
+            entries.sort(key=lambda entry: rank[entry["node_id"]])
+
     return {
         "target_node_id": target,
         "target_node_ids": targets,
+        "sequential_supported": video_batch and not sequence_error,
+        "sequence_error": sequence_error,
+        "sequential": sequential,
         "entries": entries,
         "reuse_count": reuse,
         "rerun_count": rerun,
@@ -663,9 +869,7 @@ def plan_retry_targets(
         else:
             targets.append(node_id)
 
-    covered: set[str] = set()
-    for node_id in targets:
-        covered |= ancestor_ids(graph, node_id)
+    covered = _upstream_ids(parent_ids(graph), targets)
     for raw in failed_node_ids or ():
         node_id = str(raw or "")
         if not node_id or node_id in seen:

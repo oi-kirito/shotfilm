@@ -77,6 +77,78 @@ test('task history and total request use the selected project', async ({ page })
   await expect(page.getByRole('tab', { name: /失败.*64/ })).toBeVisible()
 })
 
+test('mobile home title and project controls fit without stray lines or horizontal scrolling', async ({ page }) => {
+  await page.route('**/api/v1/projects?**', route => route.fulfill({ json: {
+    items: [{ id: 'film', title: '街灯', config: {}, status: 'active' }],
+  } }))
+  await page.goto('/projects')
+  const title = page.getByRole('heading', { name: /从一个想法/ })
+  await expect(title).toBeVisible()
+  await page.getByRole('button', { name: '最近创建' }).click()
+  await page.getByRole('option', { name: '最久未更新' }).click()
+  const manage = page.getByRole('button', { name: '批量管理' })
+  await expect(manage).toBeVisible()
+  for (const width of [320, 360, 390, 430, 641, 720, 768]) {
+    await page.setViewportSize({ width, height: 780 })
+    const lines = await title.evaluate(el => {
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      return range.getClientRects().length
+    })
+    expect(lines).toBe(1)
+    const sort = page.locator('.sh-sort .sf-cs-value')
+    await expect(sort).toHaveText('最久未更新')
+    expect(await sort.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
+    expect((await manage.boundingBox())!.y).toBe((await page.locator('.sh-sort').boundingBox())!.y)
+    for (const selector of ['.sh-home', '.sh-composer', '.sh-proj-tools']) {
+      expect(await page.locator(selector).evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    }
+  }
+})
+
+test('an interrupted duplicate import keeps its upload and displays readable dates, counts and progress', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 })
+  let uploads = 0, choices = 0, processing = false
+  const duplicate = {
+    id: 'film', title: '街灯', updated_at: '2026-12-23T22:10:00',
+    incoming_exported_at: '2026-12-23T22:10:00Z', incoming_counts: { episodes: 2, clips: 12, node_runs: 30 },
+  }
+  await page.route('**/projects/import-package', route => {
+    uploads++
+    return route.fulfill({ json: { job: { id: 'first' } } })
+  })
+  await page.route('**/project-packages/jobs/first', route => route.fulfill({ json: { job: choices < 2
+    ? { stage: 'duplicate', duplicate, percent: 4 }
+    : processing ? { stage: 'done', done: true, percent: 100, counts: { clips: 12 } }
+      : { stage: 'read', message: '正在读取项目包', percent: 10 } } }))
+  await page.route('**/project-packages/jobs/first/decision', route => {
+    expect(route.request().postDataJSON()).toEqual({ action: 'new' })
+    return ++choices === 1 ? route.fulfill({ status: 503, json: { detail: '服务暂不可用' } }) : route.fulfill({ json: {} })
+  })
+  await page.goto('/projects')
+  await page.locator('input[accept=".aicpkg,.zip"]').setInputFiles({
+    name: '街灯.aicpkg', mimeType: 'application/zip', buffer: Buffer.from('test'),
+  })
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('2 集')
+  await expect(dialog).toContainText('12 个片段')
+  await expect(dialog).not.toContainText('node_runs')
+  const dates = dialog.locator('time')
+  await expect(dates).toHaveCount(2)
+  expect(await dates.first().innerText()).toBe(await dates.last().innerText())
+  expect(await dialog.locator('.sh-pkg-card').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  const save = dialog.getByRole('button', { name: '另存为新项目' })
+  await save.click()
+  await expect(dialog.getByRole('alert')).toContainText('请重新选择')
+  await save.click()
+  await expect(dialog.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '37')
+  processing = true
+  await expect(dialog).toContainText('导入完成')
+  expect([uploads, choices]).toEqual([1, 2])
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+})
+
 test('home creation keeps actions aligned with long model names and validation hints', async ({ page }) => {
   await page.route('**/models/available?scene=text_generation', route => route.fulfill({ json: { models: [{
     model_str: 'text:flash', name: 'Deepseek V4.1 Flash', provider_key: 'text', is_winner: true,
@@ -372,6 +444,42 @@ test('leaving the workspace before the autosave delay writes the latest edit onc
   await expect.poll(() => writes, { timeout: 2500 }).toEqual(['刚改的开场'])
   await page.goBack()
   await expect(input).toHaveValue('刚改的开场')
+})
+
+test('a failed background draft can be recovered and retried after leaving the workspace', async ({ page }) => {
+  const path = '**/projects/failed-exit'
+  const writes: string[] = []
+  let saved = '第一稿'
+  let release!: () => void
+  const hold = new Promise<void>(resolve => { release = resolve })
+  await page.route(path, async route => {
+    const draft = route.request().postDataJSON()?.config?.story_draft
+    if (typeof draft === 'string') {
+      writes.push(draft)
+      if (writes.length === 1) {
+        await hold
+        return route.fulfill({ status: 409, json: { detail: '保存失败' } })
+      }
+      saved = draft
+    }
+    return route.fulfill({ json: { project: { id: 'failed-exit', config: { stage: 'script', story_draft: saved } } } })
+  })
+  await page.route(path + '/script', route => route.fulfill({ json: { raw_text: '', characters: [], episodes: [] } }))
+  await page.goto('/comic/failed-exit')
+  const input = page.getByPlaceholder(/把小说或剧本原文粘贴到这里/)
+  await input.fill('离开前写完的对白')
+  await page.getByTitle('返回剧本项目').click()
+  await expect(page).toHaveURL(/\/projects$/)
+  await expect.poll(() => writes).toEqual(['离开前写完的对白'])
+  release()
+  await expect(page.getByText(/离开前的编辑未能保存/)).toBeVisible()
+  await page.goBack()
+  await expect(input).toHaveValue('离开前写完的对白', { timeout: 3500 })
+  await page.getByRole('button', { name: '重试保存' }).click()
+  await expect(page.getByText('草稿已自动保存', { exact: true })).toBeVisible()
+  await page.reload()
+  await expect(input).toHaveValue('离开前写完的对白')
+  expect(writes).toEqual(['离开前写完的对白', '离开前写完的对白'])
 })
 
 test('adopting a partial story keeps its backup until the draft is saved', async ({ page }) => {
@@ -844,4 +952,75 @@ test('saves edits in order when switching assets while a write is pending', asyn
   release()
   await expect(editor).toHaveValue('最终版')
   expect(writes).toEqual(['第一版', '最终版'])
+})
+
+test('a canvas round trip keeps failed asset edits open and waits for the retry before returning', async ({ page }) => {
+  const asset = { id: 'hero', name: '阿禾', kind: 'character', status: 'pending', description: '' }
+  const writes: string[] = []
+  let release!: () => void
+  const hold = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/projects/film', route => route.fulfill({ json: { project: { id: 'film', config: { stage: 'assets' } } } }))
+  await page.route('**/film/script', route => route.fulfill({ json: { characters: [], episodes: [], raw_text: '' } }))
+  await page.route('**/film/assets', route => route.fulfill({ json: { items: [asset] } }))
+  await page.route('**/image-prompt', route => route.fulfill({ json: { prompt: '蓝色外套' } }))
+  await page.route('**/film/assets/hero', async route => {
+    writes.push(route.request().postDataJSON().image_prompt_override)
+    if (writes.length === 1) return route.fulfill({ status: 422, json: { detail: '写入失败' } })
+    await hold
+    await route.fulfill({ json: { asset } })
+  })
+  await page.goto('/comic/film?step=assets&from=canvas')
+  const editor = page.locator('textarea.sh-side-prompt')
+  await expect(editor).toHaveValue('蓝色外套')
+  const back = page.locator('.sh-ws-back')
+  await expect(back).toContainText('回到画布')
+  await editor.fill('带银扣的蓝色外套')
+  await back.click()
+  await expect(page.locator('.sh-side-save.err')).toBeVisible()
+  await expect(editor).toHaveValue('带银扣的蓝色外套')
+  await back.click()
+  await expect.poll(() => writes.length).toBe(2)
+  await expect(page).toHaveURL(/\/comic\/film/)
+  await expect(back).toBeDisabled()
+  release()
+  await expect(page).toHaveURL(/\/projects\/film\/canvas$/)
+  expect(writes).toEqual(['带银扣的蓝色外套', '带银扣的蓝色外套'])
+  await page.goto('/comic/film')
+  await expect(back).toContainText('剧本项目')
+})
+
+test('asset prompts can return to the description template without a charge or a hidden override', async ({ page }) => {
+  const asset = { id: 'hero', name: '阿禾', kind: 'character', status: 'pending', description: '深蓝外套',
+    prompt: '定制服装', prompt_customized: true }
+  const writes: string[] = []
+  let submits = 0
+  await page.route('**/projects/film', route => route.fulfill({ json: { project: { id: 'film', config: { stage: 'assets' } } } }))
+  await page.route('**/film/script', route => route.fulfill({ json: { characters: [], episodes: [], raw_text: '' } }))
+  await page.route('**/film/assets', route => route.fulfill({ json: { items: [asset] } }))
+  await page.route('**/image-prompt', route => route.fulfill({ json: { prompt: asset.prompt } }))
+  await page.route('**/film/assets/hero', route => {
+    writes.push(route.request().postDataJSON().image_prompt_override)
+    asset.prompt = '自动提示词 · 深蓝外套'
+    asset.prompt_customized = false
+    return route.fulfill({ json: { asset } })
+  })
+  await page.route('**/film/assets/hero/generate*', route => {
+    submits++
+    return route.fulfill({ status: 422, json: { detail: '只检查提交参数' } })
+  })
+  await page.goto('/comic/film')
+  const editor = page.locator('textarea.sh-side-prompt')
+  await expect(editor).toHaveValue('定制服装')
+  const reset = page.getByRole('button', { name: '恢复自动提示词' })
+  await reset.click()
+  await page.locator('.sf-ask').getByRole('button', { name: '取消', exact: true }).click()
+  expect(writes).toHaveLength(0)
+  await reset.click()
+  await page.locator('.sf-ask').getByRole('button', { name: '恢复自动', exact: true }).click()
+  await expect(editor).toHaveValue('自动提示词 · 深蓝外套')
+  await expect(reset).toHaveCount(0)
+  expect(submits).toBe(0)
+  await page.locator('.sh-side-gen').click()
+  await expect.poll(() => submits).toBe(1)
+  expect(writes).toEqual([''])
 })

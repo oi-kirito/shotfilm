@@ -1,5 +1,5 @@
-import type { MouseEvent } from 'react'
-import { toggleVoice, useVoicePlaying } from '../lib/voicePlayer'
+import { useEffect, type MouseEvent } from 'react'
+import { stopVoice, toggleVoice, useVoicePlaying } from '../lib/voicePlayer'
 import { useToast } from '../lib/store'
 import { IconPlay } from './Icons'
 
@@ -12,13 +12,18 @@ export default function VoicePlayButton({
   label,
   className = '',
   size = 'sm',
+  stopOnUnmount = false,
 }: {
   url: string
   label: string
   className?: string
   size?: 'sm' | 'md'
+  stopOnUnmount?: boolean
 }) {
   const playing = useVoicePlaying(url)
+  useEffect(() => {
+    if (stopOnUnmount) return () => stopVoice(url)
+  }, [url, stopOnUnmount])
   const toast = useToast()
   const title = playing ? `暂停：${label}` : `试听声音：${label}`
 

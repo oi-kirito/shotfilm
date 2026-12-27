@@ -12,6 +12,7 @@ from app.services.tasks.handlers.comic import (
     _SHOT_SYSTEM,
     _split_speech_line,
     duration_for_speech,
+    shot_fragment_fields,
     split_shot_for_speech,
     split_inline_speech,
     speech_seconds,
@@ -121,6 +122,30 @@ def test_one_shot_holds_at_most_max_speech_chars():
     assert MAX_SPEECH_CHARS == int((10 - 0.8) * 4.5)
 
 
+def test_split_dialogue_preserves_shot_label_and_voice_channel_on_each_sentence():
+    assert _split_speech_line("镜头2：宋安：（心声）她知道了。得赶紧走。") == [
+        "镜头2：宋安：（心声）她知道了。", "镜头2：宋安：（心声）得赶紧走。",
+    ]
+
+
+def test_long_inner_voice_is_heard_without_lip_sync_in_the_continuation_shot():
+    body = "宋安：（心声）" + "不能回头。" * 12
+    first, second = split_shot_for_speech(_shot(body))
+    assert first["prompt"] == "画面提示词"
+    assert second["kind"] == "旁白"
+    assert all(line.startswith("宋安：（心声）") for line in second["body"].splitlines())
+    for key in ("frame_prompt", "video_prompt"):
+        assert "闭口" in second[key] and "不出字幕" in second[key] and "对应的口型" not in second[key]
+
+
+def test_mixed_continuation_shot_only_animates_the_current_speakers_mouth():
+    body = "宋安： " + "别" * (MAX_SPEECH_CHARS - 1) + "！\n梁宁（OS）：不能回头。\n宋安：我先走了。"
+    _, second = split_shot_for_speech(_shot(body))
+    assert second["kind"] == "对白"
+    assert "当前说话人" in second["video_prompt"] and "心声" in second["video_prompt"]
+    assert "闭口" in second["video_prompt"]
+
+
 def test_punctuation_only_remnant_is_merged_back_not_a_shot():
     """硬切一句话时可能剩下只剩标点的一片 —— 别为它单开一镜。
 
@@ -161,3 +186,33 @@ def test_action_and_speech_on_one_line_get_split_apart():
 def test_pure_action_line_is_left_alone():
     body = "△ 玄关传来拖鞋声，毛利兰端着两杯麦茶停在门口。"
     assert split_inline_speech(body) == body
+
+
+def test_inline_speakers_are_preserved_when_splitting_for_duration():
+    one = "林一（心声）：" + "前" * (MAX_SPEECH_CHARS - 2) + "。"
+    two = "苏晚：快走！"
+    assert split_inline_speech("△ 列车进站。" + one + two).splitlines() == ["△ 列车进站。", one, two]
+    parts = split_shot_for_speech(_shot(one + two, 5.0))
+    assert [part["body"] for part in parts] == [one, two]
+
+
+def test_timed_split_sends_only_each_shots_own_words_and_preserves_sound_cues():
+    one = "雨" * (MAX_SPEECH_CHARS - 1) + "。"
+    body = "△ 她回头。江宁（心声）：" + one + "叶青：快走！"
+    fields = shot_fragment_fields({"frame_prompt": "两人在车站对视。", "body": body, "sound_effects": "风声"}, 1)
+    first, second = split_shot_for_speech(fields)
+    assert first["prompt"] == first["video_prompt"] and second["prompt"] == second["video_prompt"]
+    assert first["prompt"].count(one) == 1 and "快走" not in first["prompt"]
+    assert "江宁" in first["prompt"] and "闭口" in first["prompt"] and "【音效】风声" in first["prompt"]
+    assert second["prompt"].count("快走！") == 1 and "叶青" in second["prompt"] and one not in second["prompt"]
+    assert len(split_shot_for_speech(_shot(body))) == 2
+
+
+def test_single_syllable_reply_keeps_its_own_shot_and_voice():
+    fields = shot_fragment_fields({"body": "△ 她回头。苏晚：嗯", "prompt": "车站。"}, 1)
+    assert fields["audio_status"] == "pending"
+    assert "嗯" in fields["video_prompt"] and "苏晚" in fields["video_prompt"]
+    assert speech_seconds(fields["body"]) > 0
+    first, last = split_shot_for_speech(_shot("林一：" + "快" * MAX_SPEECH_CHARS + "\n苏晚：嗯"))
+    assert "嗯" not in first["body"] and last["body"] == "苏晚：嗯"
+    assert last["kind"] == "对白"

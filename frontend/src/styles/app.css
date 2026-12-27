@@ -2950,9 +2950,10 @@ button.sf-manual-caret svg {
   /* 跟着光标走（left/top 由组件算），不再钉在框底 */
   position: absolute;
   z-index: 20;
-  min-width: 200px;
+  width: min(220px, calc(100% - 16px));
   max-height: 216px;
   overflow: auto;
+  overscroll-behavior: contain;
   border: 1px solid var(--border);
   border-radius: var(--r);
   background: var(--panel-2);
@@ -2970,7 +2971,6 @@ button.sf-manual-caret svg {
   text-align: left;
   cursor: pointer;
 }
-.sf-atitem:hover,
 .sf-atitem.on {
   background: var(--accent-soft);
   color: var(--text);
@@ -5798,6 +5798,25 @@ button.sf-manual-caret svg {
 }
 .sf-player-more-menu button:hover {
   background: var(--panel-3);
+}
+.sf-player-retry {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 14px 18px;
+  border-radius: 14px;
+  background: rgba(14, 14, 19, .85);
+  font-size: 13px;
+  color: #d8d8df;
+}
+.sf-player-retry strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 14px;
+  border-radius: 20px;
+  background: #f2f2f6;
+  color: #16161b;
 }
 .sf-playbig-icon {
   width: 64px;
@@ -17286,8 +17305,7 @@ button.sf-manual-caret svg {
   object-fit: cover;
 }
 
-.sf-node-inline-reference::after {
-  content: '\00d7';
+.sf-node-inline-reference-remove {
   position: absolute;
   top: -5px;
   right: -5px;
@@ -17309,8 +17327,10 @@ button.sf-manual-caret svg {
   transition: opacity 0.12s ease;
 }
 
-.sf-node-inline-reference:hover::after,
-.sf-node-inline-reference:focus-within::after {
+.sf-node-inline-reference-remove::before { content: '\00d7'; }
+.sf-node-prompt-rich[aria-readonly="true"] .sf-node-inline-reference-remove { display: none; }
+.sf-node-inline-reference:hover .sf-node-inline-reference-remove,
+.sf-node-inline-reference:focus-within .sf-node-inline-reference-remove {
   opacity: 1;
 }
 
@@ -19095,7 +19115,7 @@ button.sf-manual-caret svg {
 .sf-canvas-editor
   .sf-node-composer
   :is(.sf-node-prompt-input, .sf-node-prompt-rich) {
-  max-height: 110px;
+  max-height: var(--sf-prompt-room, 110px);
   overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: #3a424d transparent;
@@ -20937,16 +20957,25 @@ html.sf-canvas-route .sf-ask-foot .sf-btn.primary {
   font-size: 6.5px;
 }
 
-.sf-node-inline-reference::after {
+.sf-node-inline-reference-remove {
   top: -6px;
   right: -6px;
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   border-color: #4c525c;
   background: #22262c;
   color: #d4d8de;
   font-size: 10px;
   box-shadow: 0 2px 7px rgba(0, 0, 0, 0.4);
+}
+
+.sf-node-inline-reference-remove:is(:hover, :focus-visible) {
+  background: #b63c4e;
+  color: #fff;
+}
+
+@media (hover: none) {
+  .sf-node-inline-reference-remove { opacity: 1; width: 19px; height: 19px; }
 }
 
 .sf-node-inline-reference.is-audio {

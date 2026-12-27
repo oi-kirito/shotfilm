@@ -25,11 +25,13 @@ import {
   removePromptMention,
   removeWorkflowStarterOutputEdge,
   replaceVideoNodeWithShots,
+  splitVideoEdges,
   resolveAgentGenerationTarget,
   resolveGenerationTargetId,
   v2vSourceValidationError,
   workflowConnections,
   workflowShotParams,
+  workflowVideoPrompt,
   workflowStartPosition,
   type FlowNode,
 } from './ProjectCanvas'
@@ -81,6 +83,40 @@ describe('model-aware prompt optimization', () => {
     expect(promptPolishContext(video, nodes, [link, { ...link, id: 'end-frame', source: end.id }]).input_mode).toBe('fl2va')
     video.data.params = { scene_change: true }
     expect(promptPolishContext(video, nodes, [link]).input_mode).toBe('t2va')
+  })
+
+  it.each([
+    [{ scene: '堂屋' }, { scene: '车厢' }, 't2va'],
+    [{ scene_name: '车厢', scene_time: '日' }, { scene: '车厢', scene_time: '夜' }, 't2va'],
+    [{ scene: ' @车厢' }, { scene_name: '车厢' }, 'i2va'],
+    [{ scene_key: 'house' }, { scene_key: 'house', transition_type: 'time_jump' }, 't2va'],
+    [{ characters: ['甲'] }, { characters: ['乙'], continuity_reference: true }, 't2va'],
+    [{ characters: ['甲', '@乙'] }, { characters: ['乙'] }, 't2va'],
+    [{ characters: ['乙'] }, { characters: ['甲', '@乙'] }, 'i2va'],
+    [{ characters: ['甲', '@乙'] }, { characters: ['乙'], continuity_reference: true }, 'ref2va'],
+  ] as const)('uses only a compatible previous frame for %j → %j', (from, to, mode) => {
+    const prev = flowNode('previous', 'video_generation', 0, { params: from, outputUrl: '/static/old.mp4' })
+    const video = flowNode('video', 'video_generation', 500, { params: to })
+    const nodes = [prev, video]
+    const edges = [{ id: 'e', source: prev.id, target: video.id, data: { role: 'tail_frame' } }]
+    expect(promptPolishContext(video, nodes, edges).input_mode).toBe(mode)
+    if (mode === 't2va') expect(canvasReferenceLinks(nodes, edges, []).referenceAssetsByNode.get('video')).toEqual([])
+  })
+
+  it('stops showing a previous video as an input on scene change or disconnection', () => {
+    const prev = flowNode('prev', 'video_generation', 0, { outputUrl: '/static/room.mp4', params: { scene_key: 'room' } })
+    const video = flowNode('video', 'video_generation', 500, { params: { scene_key: 'room' } })
+    const nodes = [video, prev]
+    const edge = { id: 'e', source: 'prev', target: 'video' }
+    expect(promptPolishContext(video, nodes, [edge]).input_mode).toBe('i2va')
+    video.data.params = { scene_key: 'train', continuity_reference: true }
+    const inputs = [{ ...edge, data: { role: 'tail_frame' } }]
+    expect(promptPolishContext(video, nodes, inputs).input_mode).toBe('t2va')
+    expect(canvasReferenceLinks(nodes, inputs, []).referenceAssetsByNode.get('video')).toEqual([])
+    expect(promptPolishContext(video, nodes, []).input_mode).toBe('t2va')
+    video.data.params.scene_key = 'room'
+    expect(promptPolishContext(video, nodes, inputs).input_mode).toBe('ref2va')
+    expect(canvasReferenceLinks(nodes, inputs, []).referenceAssetsByNode.get('video')).toHaveLength(1)
   })
 })
 
@@ -498,6 +534,19 @@ describe('CanvasAgent create_workflow', () => {
     expect(links.referenceAssetsByNode.get('second')).toEqual([role, scene])
   })
 
+  it('preserves picture numbers when a thumbnail is only available from the canvas', () => {
+    const scene = refAsset('scene', 'b')
+    const links = canvasReferenceLinks([
+      flowNode('a', 'project_asset', 0, { asset_id: 'actor', asset_url: '/static/actor.png' }),
+      flowNode('b', 'project_asset', 180, { asset_id: scene.id }),
+      flowNode('video', 'video_generation', 360),
+    ], [
+      { id: '1', source: 'a', target: 'video' },
+      { id: '2', source: 'b', target: 'video' },
+    ], [scene])
+    expect(links.referenceAssetsByNode.get('video')?.map(asset => asset.id)).toEqual(['actor', 'scene'])
+  })
+
   it('keeps inline layout assets that have no media-node edge', () => {
     const inline = {
       ...refAsset('asset-inline', 'missing-node'),
@@ -780,6 +829,22 @@ describe('CanvasAgent create_workflow', () => {
     expect(merged[0].data.previewUrl).toBe(role.image_url)
   })
 
+  it('drops the old picture and global id when a project look is replaced or cleared', () => {
+    const role = projectAsset('role', '顾辰', '/static/old.png')
+    const previous = flowNode('asset:role', 'project_asset', 0, {
+      project_asset_id: role.id, label: role.name, asset_id: 'old',
+      asset_url: '/static/old.png', previewUrl: '/static/old.png',
+    })
+    const [uploaded] = mergeProjectAssetNodes([previous], [{ ...role, asset_id: null, image_url: '/static/new.png' }])
+    expect(uploaded.data.asset_id).toBeUndefined()
+    expect(uploaded.data.previewUrl).toBe('/static/new.png')
+    const [cleared] = mergeProjectAssetNodes([previous], [{ ...role, asset_id: null, image_url: null, status: 'pending' }])
+    expect(cleared.data.asset_id).toBeUndefined()
+    expect(cleared.data.previewUrl).toBeUndefined()
+    expect(cleared.data.asset_url).toBeUndefined()
+    expect(cleared.data.project_asset_id).toBe(role.id)
+  })
+
   it('redirects a legacy asset node to the matching project asset node', () => {
     const role = projectAsset('project-role', '顾辰', '/static/guchen.png')
     const legacy = flowNode('asset-legacy-role', 'project_asset', 0, {
@@ -878,6 +943,61 @@ describe('CanvasAgent create_workflow', () => {
       resolution: '1080p',
     })
     expect(nodes[1].position.x - nodes[0].position.x).toBe(WORKFLOW_NODE_GAP)
+  })
+
+  it('keeps the workflow across split shots but never carries a stale line or old actor', () => {
+    const model = { execution_engine: 'comfyui' as const, workflow_id: 'h3', connection_pool: 'lan' as const }
+    const target = flowNode('old', 'video_generation', 300, {
+      ...model, asset_id: 'old-result',
+      params: { ratio: '16:9', duration: 10, generate_audio: true, audio_mode: 'dialogue',
+        scene_key: 'house', characters: ['老者'], dialogue: '坐下。', speaker: '老者', continuity_reference: true },
+    })
+    const nodes = replaceVideoNodeWithShots({
+      type: 'replace_video_node', node_id: 'old', name: '进站', params: { resolution: '1080p' },
+      shots: [
+        { label: '空镜', duration: 5, lyrics: '', video_prompt: '列车驶过站台。', scene: '站台', audio_mode: 'silent' },
+        { label: '旅客', duration: 5, lyrics: '', video_prompt: '他四处张望。', characters: ['林一'], speaker: '林一',
+          dialogue: '来晚了。', audio_mode: 'voiceover', scene: '车厢', scene_change: true },
+      ],
+    }, target, 'split')
+    for (const { data } of nodes) {
+      expect(data).toMatchObject({ ...model, params: { ratio: '16:9', resolution: '1080p', generate_audio: true } })
+      expect(data.asset_id).toBeUndefined()
+      expect(data.params?.scene_key).toBeUndefined()
+      expect(data.params?.continuity_reference).toBeUndefined()
+    }
+    expect(nodes[0].data.params?.speaker).toBeUndefined()
+    expect(nodes[0].data.params?.dialogue).toBeUndefined()
+    expect(nodes[0].data.params?.characters).toBeUndefined()
+    expect(nodes[1].data.params?.speaker).toBe('林一')
+    expect(nodes[1].data.prompt).not.toContain('唯一主说话人')
+  })
+
+  it('keeps the opening and ending at the real boundaries and shares only applicable images within a scene', () => {
+    const parts = [
+      flowNode('v', 'video_generation', 0, { params: { scene: '车厢', characters: ['林一', '苏晚'] } }),
+      flowNode('b', 'video_generation', 320, { params: { scene: '车厢', characters: ['苏晚'] } }),
+      flowNode('c', 'video_generation', 640, { params: { scene: '站外', characters: ['苏晚'] } }),
+    ]
+    const inputs = [
+      flowNode('first', 'image_generation', 0), flowNode('end', 'image_generation', 0),
+      flowNode('prev', 'video_generation', 0), flowNode('audio', 'audio_generation', 0),
+      flowNode('lin', 'project_asset', 0, { asset_kind: 'character', label: '林一' }),
+      flowNode('su', 'image_generation', 0, { production_role: 'character', label: '角色 · 苏晚' }),
+      flowNode('train', 'project_asset', 0, { asset_kind: 'scene', label: '车厢' }),
+    ]
+    const edges: Edge[] = inputs.map(({ id }, i) => ({
+      id, source: id, target: 'v', data: { role: ['first_frame', 'tail_frame', 'tail_frame', 'singing'][i] || 'reference' },
+    }))
+    edges.push({ id: 'edit', source: 'v', target: 'next', data: { role: 'source_video' } })
+    const changed = splitVideoEdges(edges, inputs, parts)
+    const upstream = (target: string) => changed.filter(edge => edge.target === target).map(edge => edge.source)
+    expect(upstream('v')).toEqual(['first', 'prev', 'audio', 'lin', 'su', 'train'])
+    expect(upstream('b')).toEqual(['su', 'train'])
+    expect(upstream('c')).toEqual(['end'])
+    expect(changed.find(e => e.id === 'edit')).toEqual({ ...edges.at(-1), source: 'c' })
+    expect(new Set(changed.map(e => e.id)).size).toBe(changed.length)
+    expect(edges[1].target).toBe('v')
   })
 
   it('keeps one-click generation on outputs and defaults to the latest output', () => {
@@ -1030,6 +1150,34 @@ describe('CanvasAgent create_workflow', () => {
       source: videos.at(-1)?.id,
       target: nodes.at(-1)?.id,
     })
+  })
+
+  it('uses the voice owner without giving a silent or off-screen character a speaking cue', () => {
+    const shot = { ...shots[0], lyrics: '', speaker: '林逸', dialogue: '她认识我？', video_prompt: '林逸转眼望向车窗。' }
+    const thought = workflowVideoPrompt({ ...shot, audio_mode: 'voiceover' })
+    expect(thought).toContain('林逸（画外音）：她认识我？')
+    expect(thought).toContain('闭口')
+    expect(thought).not.toContain('唯一主说话人')
+    expect(workflowVideoPrompt({ ...shot, audio_mode: 'silent' })).not.toContain('她认识我？')
+  })
+
+  it('keeps an off-camera line audible without bringing the speaker into the reverse shot', () => {
+    const shot = { ...shots[0], lyrics: '', characters: ['林一'], speaker: '苏晚', dialogue: '别回头。', video_prompt: '林一握紧车票。' }
+    const prompt = workflowVideoPrompt({ ...shot, audio_mode: 'dialogue' })
+    expect(prompt).toContain('苏晚（画外音）：别回头。')
+    expect(prompt).not.toContain('唯一主说话人')
+    expect(workflowShotParams({ ...shot, audio_mode: 'dialogue' }).audio_mode).toBe('voiceover')
+    expect(workflowShotParams({ ...shot, speaker: '@林一', audio_mode: 'dialogue' }).audio_mode).toBe('dialogue')
+  })
+
+  it('retains a short answer when the same word is part of the action', () => {
+    const shot = { ...shots[0], lyrics: '', speaker: '林一', characters: ['林一'], dialogue: '好', video_prompt: '林一收好车票。' }
+    expect(workflowVideoPrompt({ ...shot, audio_mode: 'dialogue' })).toContain('台词（林一）：好')
+    expect(workflowVideoPrompt({ ...shot, audio_mode: 'voiceover' })).toContain('林一（画外音）：好')
+    expect(workflowVideoPrompt({ ...shot, video_prompt: '林一：好', audio_mode: 'dialogue' }).match(/好/g)).toHaveLength(1)
+    expect(workflowVideoPrompt({ ...shot, video_prompt: '画面：好天气', audio_mode: 'dialogue' })).toContain('台词（林一）：好')
+    expect(workflowVideoPrompt({ ...shot, video_prompt: '林一说“好。”', audio_mode: 'dialogue' }).match(/好/g)).toHaveLength(1)
+    expect(workflowVideoPrompt({ ...shot, video_prompt: '林一：[', dialogue: '[', audio_mode: 'dialogue' })).not.toContain('台词（林一）')
   })
 
   it('keeps speaker, scene and continuity fields on each video node', () => {

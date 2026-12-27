@@ -20,6 +20,16 @@ it('a single render does not lock an unrelated shot or whole-episode continuatio
   expect(locks.structure).toBe(false)
 })
 
+it('reserves the ordered gap before the first poll without pretending it is rendering', () => {
+  const three = [...clips, { id: 'c3', source_segment_ids: ['f3'] }]
+  const payload = { fragment_ids: ['f3', 'f1'], follow_chain: true }
+  const pending = episodeTaskLocks([task('render_fragment', payload)], 'e1', three)
+  expect(pending.reserved.has('f2')).toBe(true)
+  expect(pending.rendering.has('f2')).toBe(false)
+  const independent = episodeTaskLocks([task('render_fragment', { ...payload, follow_chain: false })], 'e1', three)
+  expect(independent.reserved.has('f2')).toBe(false)
+})
+
 it('separates queued shots from rendering shots while preventing duplicate batch submission', () => {
   const locks = episodeTaskLocks([
     task('auto_episode', {}, { phase: 'render', render_children: { c1: 'child' } }),

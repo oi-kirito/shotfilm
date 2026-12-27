@@ -44,11 +44,6 @@ def _ffmpeg() -> str:
     return exe
 
 
-def _ffprobe(ffmpeg: str) -> str:
-    candidate = Path(ffmpeg).with_name("ffprobe" + Path(ffmpeg).suffix)
-    return str(candidate) if candidate.is_file() else "ffprobe"
-
-
 def test_rejects_non_video_and_escape():
     assert video_previews.source("../../etc/passwd") is None
     assert video_previews.source("/etc/passwd") is None
@@ -93,27 +88,10 @@ def test_builds_low_bitrate_preview():
         assert dest is not None and dest.is_file()
         assert dest.stat().st_size < src.stat().st_size
 
-        probe = subprocess.run(
-            [
-                _ffprobe(ff),
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=width,height",
-                "-of",
-                "csv=p=0",
-                str(dest),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=30,
-        )
-        width, height = [int(x) for x in probe.stdout.strip().split(",")]
-        assert width <= video_previews.MAX_WIDTH
-        assert height <= video_previews.MAX_HEIGHT
+        # 与启动脚本支持的环境一致，只有 imageio-ffmpeg 时也要验证实际转码尺寸。
+        info = storage.probe_media(dest)
+        assert 0 < info["width"] <= video_previews.MAX_WIDTH
+        assert 0 < info["height"] <= video_previews.MAX_HEIGHT
     finally:
         _cleanup()
 

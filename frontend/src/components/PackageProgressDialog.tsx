@@ -3,10 +3,15 @@
 import { useEffect, useState } from 'react'
 import type { Project } from '../lib/types'
 import { copyText } from '../lib/clipboard'
+import { parseServerDate } from '../lib/format'
 import '../styles/package-dialog.css'
 
 export type PackageFailure = { kind: string; name: string; reason: string }
-export type PackageDuplicate = { id: string; title: string; updated_at?: string | null; count?: number }
+export type PackageDuplicate = {
+  id: string; title: string; updated_at?: string | null; count?: number
+  // 12-24：跨设备同步时用来对照「两边差多少」的只读信息，不参与自动判断
+  incoming_exported_at?: string | null; incoming_counts?: Record<string, number> | null
+}
 export type PackageResult = {
   project: Project | null
   counts: Record<string, number> | null
@@ -145,9 +150,15 @@ export default function PackageProgressDialog({
     : pkg.result
       ? '导入完成'
       : pkg.duplicate
-        ? '这个项目包已经导入过'
+        ? '已找到同一项目'
         : pkg.title
   const counts = pkg.result?.counts || {}
+  const localTime = parseServerDate(pkg.duplicate?.updated_at)
+  const exportTime = parseServerDate(pkg.duplicate?.incoming_exported_at)
+  const incoming = pkg.duplicate?.incoming_counts
+  const packageSummary = incoming && COUNT_LABELS
+    .filter(([key]) => Number.isSafeInteger(incoming[key]) && incoming[key] > 0)
+    .map(([key, label]) => `${incoming[key]} ${label}`).join(' · ')
 
   return (
     <div
@@ -195,7 +206,7 @@ export default function PackageProgressDialog({
         <div className="sh-pkg-main">
           <b>{head}</b>
 
-          {phases && !pkg.error ? (
+          {phases && !pkg.error && !pkg.duplicate ? (
             <ol className="sh-pkg-phases" aria-label={pkg.kind === 'export' ? '收集阶段' : '导入阶段'}>
               {phases.map(([key, label], i) => (
                 <li key={key} className={i < phaseIndex || pkg.result ? 'done' : i === phaseIndex ? 'on' : ''}>
@@ -217,10 +228,14 @@ export default function PackageProgressDialog({
           ) : pkg.duplicate ? (
             <>
               <span className="msg wrap">
-                之前已导入为「{pkg.duplicate.title}」
+                本机已有「{pkg.duplicate.title}」
                 {(pkg.duplicate.count ?? 0) > 1 ? `（共 ${pkg.duplicate.count} 个同源项目）` : ''}。
-                可以直接打开它，或另存为一个新项目（媒体文件相同的部分不会重复占空间）。
+                打开已有项目会取消本次导入，另存为新项目会保留两份。
               </span>
+              {localTime && <span className="msg wrap">本机最后修改　<time dateTime={localTime.toISOString()}>{localTime.toLocaleString('zh-CN')}</time></span>}
+              {exportTime && <span className="msg wrap">项目包导出于　<time dateTime={exportTime.toISOString()}>{exportTime.toLocaleString('zh-CN')}</time></span>}
+              {packageSummary && <span className="sh-pkg-sub">包内　{packageSummary}</span>}
+              {pkg.hint && <span className="msg err" role="alert">{pkg.hint}</span>}
               <div className="acts">
                 <button className="sf-btn sm" onClick={() => onDecide('cancel')}>取消导入</button>
                 <button className="sf-btn sm" onClick={() => onDecide('open')} autoFocus>打开已有项目</button>
@@ -283,7 +298,8 @@ export default function PackageProgressDialog({
                 已用 {elapsed < 60 ? `${elapsed} 秒` : fmtSeconds(elapsed)}
                 {busy && etaText(pkg.percent, pkg.startedAt) ? ` · ${etaText(pkg.percent, pkg.startedAt)}` : ''}
               </span>
-              <span className={`bar${pkg.percent === null ? ' indeterminate' : ''}`}>
+              <span className={`bar${pkg.percent === null ? ' indeterminate' : ''}`}
+                role="progressbar" aria-label={pkg.title} aria-valuenow={pkg.percent ?? undefined}>
                 {/* transform 进度（和任务中心一致）：<i> 宽 100%，translateX(进度-100%)；样式见 q-canvas.css */}
                 <i
                   className={pkg.percent === null ? undefined : 'sf-m-fill'}

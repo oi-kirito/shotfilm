@@ -85,7 +85,8 @@ def test_offscreen_people_do_not_force_the_next_shots_cast_to_change():
 
 
 @pytest.mark.asyncio
-async def test_scene_reference_is_sampled_inside_the_previous_final_shot(monkeypatch, tmp_path):
+@pytest.mark.parametrize("lightweight", [False, True])
+async def test_scene_reference_is_sampled_inside_the_previous_final_shot(monkeypatch, tmp_path, lightweight):
     previous = SimpleNamespace(
         shots=[
             _shot("屋内", ["甲"], start_sec=0, end_sec=4),
@@ -94,6 +95,8 @@ async def test_scene_reference_is_sampled_inside_the_previous_final_shot(monkeyp
         video_url="/old.mp4",
     )
     current = SimpleNamespace(index=2, episode_id="e", shots=[_shot("庭院", ["甲"])])
+    if lightweight:
+        previous.shots = [{"scene_name": "屋内", "duration": 8}, {"scene_name": "庭院", "duration": 2}]
     source = tmp_path / "old.mp4"
     source.write_bytes(b"video")
     sampled = []
@@ -114,7 +117,7 @@ async def test_scene_reference_is_sampled_inside_the_previous_final_shot(monkeyp
         SimpleNamespace(task=SimpleNamespace(user_id="u")), current,
     )
     assert result == "/scene.jpg"
-    assert sampled == [{"at_sec": 7.0}]
+    assert sampled == ([{"fraction": 0.9}] if lightweight else [{"at_sec": 7.0}])
 
 
 def test_multi_shot_quality_spec_uses_timed_cast_and_camera_not_a_cast_union():

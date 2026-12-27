@@ -1,11 +1,14 @@
 import {
   createContext,
   forwardRef,
+  lazy,
   memo,
   startTransition,
+  Suspense,
   useCallback,
   useContext,
   useEffect,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
@@ -18,12 +21,13 @@ import {
   type ReactNode,
   type SetStateAction,
 } from 'react'
-import { createPortal } from 'react-dom'
+import { createPortal, flushSync } from 'react-dom'
 import { buildProductionNodes } from '../lib/productionWorkflow'
+import { batchVideoOrder, canvasReadingOrder, cutForCast, durationPresets, editedShotParams, shotVoiceActors, voiceOutsideShot } from '../lib/canvasShot'
 import {
-  ArrowRight, ArrowUp, AudioLines, Camera, Clapperboard, Crop, EyeOff, PenLine, FlipHorizontal, Grid3x3, Group, Hand, ImagePlus, Layers, LayoutGrid,
-  Maximize2, MoreHorizontal, MousePointer2, MoveDiagonal2, Rewind, RotateCw, Scissors, ScrollText, Search, SkipBack, SkipForward,
-  StepForward, VolumeX, Waypoints, UserRound as LcUserRound, Mountain as LcMountain, Package as LcPackage,
+  ArrowRight, ArrowUp, AudioLines, Camera, Clapperboard, Columns2, Crop, EyeOff, PenLine, FlipHorizontal, Grid3x3, Group, Hand, ImagePlus, Layers, LayoutGrid,
+  ListChecks, Maximize2, MoreHorizontal, MousePointer2, MoveDiagonal2, Rewind, RotateCw, Scissors, ScrollText, Search, SkipBack, SkipForward,
+  Flag, Star, StepForward, VolumeX, Waypoints, UserRound as LcUserRound, Mountain as LcMountain, Package as LcPackage,
  Copy as LcCopy, Magnet as LcMagnet, Eraser as LcEraser, Heading1 as LcH1, Heading2 as LcH2, Heading3 as LcH3, Pilcrow as LcPilcrow, Italic as LcItalic, List as LcList, ListOrdered as LcListOrdered, Minus as LcMinus, X as LcClose, Bold as LcBold, Square as LcStop,
 } from 'lucide-react'
 import {
@@ -38,7 +42,7 @@ import { ffmpegBlockReason, ffmpegMessageText, useCapabilities } from '../lib/ca
 import { nextStepLine, taskFailureOf, useTaskFailure } from '../lib/taskFailure'
 import { useTabTitleNotice } from './comic-workspace/useTabTitleNotice'
 import { IdeateLive, ideateStory } from './comic-workspace/ideateStream'
-import { openSettings } from '../lib/settingsEvents'
+import { openSettings, REFRESH_MODELS_EVENT } from '../lib/settingsEvents'
 import { TASK_CENTER_EVENT } from '../components/TaskBell'
 import { SIZE_BY_MODEL_HINT, SIZE_BY_MODEL_LABEL, tierPixels, useImageSizePixels, useSizeDecidedByModel } from '../lib/modelSizePolicy'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
@@ -69,29 +73,41 @@ import {
   thumbUrl,
   videoUrl,
 } from '../lib/api'
-import { useAsk, useToast, type AskOpts } from '../lib/store'
+import { useAsk, useAuth, useToast, type AskOpts } from '../lib/store'
 import { retryConfirmOf, taskRetryCost, type TaskCostInput } from '../lib/taskCost'
 import Lightbox from '../components/Lightbox'
-import ModelPicker from '../components/ModelPicker'
+import ModelPicker, { type ModelReadiness } from '../components/ModelPicker'
 import ChipSelect, { type ChipOption } from '../components/ChipSelect'
 import ProjectViewTabs from '../components/ProjectViewTabs'
 import CanvasZoomControls from '../components/CanvasZoomControls'
 import CanvasViewOptions from '../components/CanvasViewOptions'
 import CanvasNodeMenu from '../components/CanvasNodeMenu'
 import CanvasTextTools from '../components/CanvasTextTools'
-import Modal from '../components/Modal'
+import Modal, { useModalFocus } from '../components/Modal'
+import CanvasRecoveryDialog from '../components/CanvasRecoveryDialog'
+import CanvasNextShotDialog from '../components/CanvasNextShotDialog'
+import CanvasImageCompare, { type CompareImage } from '../components/CanvasImageCompare'
+import CanvasStoryboardDialog, { type StoryboardNode } from '../components/CanvasStoryboardDialog'
+import CanvasVideoDraft from '../components/CanvasVideoDraft'
+import { CANVAS_SAVE_EDGE_LIMIT, cutForSetting, storyboardMode } from '../lib/canvasStoryboard'
+import type { ReferenceSwap } from '../lib/shotReferenceChanges'
+import VoicePlayButton from '../components/VoicePlayButton'
+import CanvasShotReview from '../components/CanvasShotReview'
+import type { Preview as RehearsalShot } from '../components/CanvasShotPreview'
+import type { CanvasTake } from './comic-workspace/ClipCompareDialog'
 import '../styles/detail-canvas.css'
 import '../styles/q-canvas2.css'
 import CanvasAnnotateEditor from '../components/CanvasAnnotateEditor'
 import CanvasNodeToolbar, { CanvasImageViewer, ToolbarDropdown, setToolbarLocalJob, type ToolbarAction } from '../components/CanvasNodeToolbar'
 import CanvasAssetPicker, { type LibraryPick } from '../components/CanvasAssetPicker'
+import ResetAssetPrompt from '../components/ResetAssetPrompt'
 import CanvasMergeVideosDialog, { type MergeClip } from '../components/CanvasMergeVideosDialog'
 import { CanvasPresenceNotice, PRESENCE_TEXT, useCanvasPresence, type CanvasPresenceHandlers } from '../components/CanvasPresence'
 import { CanvasShortcutHelp, isShortcutHelpKey } from '../components/CanvasShortcutHelp'
 import { CANVAS_NODE_RENAME_EVENT, CANVAS_NODE_UPLOAD_EVENT, type CanvasLink } from '../components/BeefCanvas'
 import { mergeWorkspaceProjection } from '../lib/workspaceProjection'
 import { CAPTION_SAFE_GAP, layoutWorkshop } from '../lib/workshopLayout'
-import { clipMentionNames } from '../lib/clipMentions'
+import { clipMentionNames, inSpokenLine, matchMentionImages } from '../lib/clipMentions'
 import { saveWorkspacePrompts, type WorkspacePromptBaseline } from '../lib/workspaceCanvasEdit'
 import type {
   Asset,
@@ -117,6 +133,8 @@ import {
 } from '../lib/canvasRunState'
 import {
   canvasPersistenceSnapshot,
+  readCanvasDraft,
+  storeCanvasDraft,
   withoutCanvasRunState,
 } from '../lib/canvasPersistence'
 import { createId } from '../lib/id'
@@ -194,6 +212,7 @@ type FlowData = CanvasGraphNodeData & {
   last_failure?: NodeFailureInfo
   /** 素材图和当前设定对不上时的原因（lib/assetStale.ts，只用于显示，不存进画布） */
   asset_stale?: string
+  prompt_customized?: boolean
 }
 export type FlowNode = FlowGraphNode<FlowData, 'canvasNode'>
 /** 画布接口 asset_failures 的一项：项目素材 id → 最近一次失败且之后没成功的任务 */
@@ -207,6 +226,22 @@ type PromptCandidate = {
   mock: boolean
   workflowId?: string
 }
+type RunPreview = CanvasPreview & { revision: number; inputRevision: number }
+
+function referenceWarning(preview: CanvasPreview, onReview?: () => void) {
+  const warnings = preview.reference_warnings
+  if (!warnings?.length) return null
+  return (
+    <div className="sf-run-ref-warning">
+      <span>{warnings.length > 1 && '共 ' + warnings.length + ' 条提醒。'}可在「连戏检查」里核对后再生成。</span>
+      <div>{warnings.map((text, i) => <div key={i}>{text}</div>)}</div>
+      {onReview && <button type="button" className="sf-btn ghost sm" onClick={onReview}>先去核对</button>}
+    </div>
+  )
+}
+const ClipCompareDialog = lazy(() => import('./comic-workspace/ClipCompareDialog'))
+const ClipMarkersDialog = lazy(() => import('./comic-workspace/ClipMarkersDialog'))
+const STALE_PREVIEW = '画布内容已变更，本次未提交，请确认后重新生成'
 export type ComfyWorkflowOption = {
   id: string
   name: string
@@ -219,13 +254,15 @@ const COMFY_WORKFLOW_VALUE_PREFIX = '__comfy_workflow__:'
 
 // 存档里的 tail_frame 既可指上一段接戏，也可指本段的结束图。
 function canvasInputRole(role: unknown, source?: FlowData, target?: FlowData): string {
-  if (role !== 'tail_frame' || !(source?.nodeType === 'video_generation' || source?.asset_kind === 'video')) {
+  const legacy = !role && source?.nodeType === 'video_generation' && target?.nodeType === 'video_generation'
+  if ((!legacy && role !== 'tail_frame') || !(source?.nodeType === 'video_generation' || source?.asset_kind === 'video')) {
     return String(role || '')
   }
-  const scene = target?.params?.scene_key
-  const previous = source.params?.scene_key
-  if (target?.params?.scene_change || (scene && previous && scene !== previous)) return 'scene_change'
-  return target?.params?.continuity_reference ? 'reference' : 'continuity'
+  const before = source.params || {}
+  const after = target?.params || {}
+  if (cutForSetting(before, after)) return 'scene_change'
+  if (cutForCast(before.characters, after.characters, !!after.continuity_reference)) return 'cast_change'
+  return after.continuity_reference ? 'reference' : 'continuity'
 }
 
 function inputSlot(role: string) {
@@ -249,12 +286,12 @@ export function promptPolishContext(node: FlowNode, nodes: FlowNode[], edges: Ed
     scene: types.includes('audio_generation') ? 'music'
       : types.includes('video_generation') ? 'video' : 'image',
     ...(node.data.nodeType === 'prompt' && node.data.model_str ? { model_str: node.data.model_str } : {}),
-    target_model: useComfy || generation?.data.nodeType === 'prompt' ? null : generation?.data.model_str || null,
+    target_model: useComfy || !generation || generation.data.nodeType === 'prompt' ? null : generationPickerValue(generation.data) || null,
     workflow_id: useComfy
       ? generation.data.workflow_id || null : null,
     duration: generation?.data.nodeType === 'video_generation'
       ? Number(generation.data.params?.duration ?? generation.data.duration) || null : null,
-    input_mode: generation?.data.params?.continuity_reference === true || (useComfy && references) ? 'ref2va'
+    input_mode: useComfy && references ? 'ref2va'
       : first && last ? 'fl2va' : first ? 'i2va' : last ? 'l2va'
       : references ? 'ref2va' : 't2va',
   }
@@ -315,7 +352,7 @@ function generationPickerValue(data: CanvasGraphNodeData): string {
   if (data.execution_engine === 'comfyui' && data.workflow_id) {
     return `${COMFY_WORKFLOW_VALUE_PREFIX}${data.workflow_id}`
   }
-  return data.model_str || ''
+  return data.model_str || (typeof data.params?.model_str === 'string' ? data.params.model_str : '')
 }
 
 function generationPickerPatch(
@@ -374,6 +411,7 @@ type MentionMenuPosition = {
   top?: number
   bottom?: number
   width: number
+  maxHeight: number
 }
 type PendingPromptCaret = {
   offset: number
@@ -399,8 +437,8 @@ type NodeClipboard = {
 type CanvasRailFilter = 'all' | 'image' | 'video' | 'audio' | 'related'
 const railNameOrder = new Intl.Collator('zh-CN', { numeric: true })
 const railRoleLabels: Record<string, string> = {
-  first_frame: '首帧', tail_frame: '尾帧', reference: '参考素材', source_video: '源视频', singing: '音频',
-  continuity: '尾帧接续', scene_change: '转场',
+  first_frame: '首帧', tail_frame: '尾帧', reference: '参考素材', source_video: '源视频', singing: '音频', voice_reference: '角色音色',
+  continuity: '尾帧接续', scene_change: '转场', cast_change: '切换出镜角色',
 }
 
 /** 画布导演写剧本被停止 / 中途断了：message 就是给用户看的完整说明（含已写出的内容），不再加「执行未完成」前缀 */
@@ -447,12 +485,27 @@ function loadAgentDraft(projectId: string) {
 
 type ConnectedNode = {
   id: string
+  edgeId: string
   label: string
   type: CanvasGraphNodeType
+  assetKind?: string
   role?: string
+  voiceActor?: string
+  audioUrl?: string
+  fromPrevious?: boolean
+}
+
+function connectedNodeTitle(item: ConnectedNode) {
+  const role = railRoleLabels[item.role || '']
+  return role ? `查看 ${item.label} · ${role}` : `查看 ${item.label}`
 }
 
 type CanvasTextSource = { id: string; label: string; text: string }
+
+function isCapturedFrame(data: FlowData) {
+  return data.nodeType === 'image_generation' && !!data.asset_id &&
+    (data.params?.size === '原帧' || data.run_state?.stage === '视频截帧')
+}
 
 export function canvasTextSources(
   targetId: string,
@@ -461,11 +514,20 @@ export function canvasTextSources(
 ): CanvasTextSource[] {
   const target = nodes.get(targetId)?.data
   if (!target || target.workspace_id ||
-    (target.nodeType !== 'video_generation' && target.nodeType !== 'audio_generation')) return []
+    !['image_generation', 'video_generation', 'audio_generation'].includes(target.nodeType)) return []
 
   // 与 canvas_runtime._all_ancestor_prompts 的遍历顺序、提交时的正文去重保持一致。
   const parents = new Map<string, string[]>()
   for (const edge of edges) {
+    // 和 graph_for_execution 一致。截帧连线用于追溯来源，不再传递旧剧本。
+    const receiver = nodes.get(edge.target)?.data
+    if (receiver && isCapturedFrame(receiver)) continue
+    const source = nodes.get(edge.source)?.data
+    if (target.nodeType === 'video_generation' && source?.nodeType !== 'prompt' && (
+      source?.nodeType === 'video_generation' || source?.asset_kind === 'video' || source?.nodeType === 'audio_generation' ||
+      (source?.nodeType === 'project_asset' && source.asset_kind === 'audio') ||
+      ['reference', 'tail_frame', 'source_video'].includes(String(edge.data?.role || ''))
+    )) continue
     if (!parents.has(edge.target)) parents.set(edge.target, [])
     parents.get(edge.target)!.push(edge.source)
   }
@@ -820,13 +882,14 @@ export function canvasReferenceLinks(
   }
 
   for (const node of nodes) {
-    const assetIds = new Set<string>()
-    const fallbackAssets: Asset[] = []
+    const connected: Asset[] = []
     const nodeAssetIds = new Map<string, string>()
     const linkedEdges = new Map<string, string>()
     for (const edge of incoming.get(node.id) || []) {
       const source = nodeById.get(edge.source)
       if (!source) continue
+      const role = canvasInputRole(edge.data?.role, source.data, node.data)
+      if (role === 'scene_change' || role === 'cast_change') continue
       const sourceAssetIds = [
         ...(source.data.asset_id ? [source.data.asset_id] : []),
         ...(source.data.run_state?.asset_ids || []),
@@ -845,7 +908,8 @@ export function canvasReferenceLinks(
         continue
       }
       for (const assetId of sourceAssetIds) {
-        assetIds.add(assetId)
+        const asset = mediaAssetById.get(assetId)
+        if (asset) connected.push(asset)
         if (!linkedEdges.has(assetId)) linkedEdges.set(assetId, edge.id)
       }
       const sourceAssetId = sourceAssetIds.find((assetId) =>
@@ -855,7 +919,7 @@ export function canvasReferenceLinks(
       if (!sourceAssetId) {
         const fallbackAsset = canvasNodeReferenceAsset(source)
         if (fallbackAsset) {
-          fallbackAssets.push(fallbackAsset)
+          connected.push(fallbackAsset)
           linkedEdges.set(fallbackAsset.id, edge.id)
           nodeAssetIds.set(source.id, fallbackAsset.id)
         }
@@ -871,13 +935,7 @@ export function canvasReferenceLinks(
           fallbackAssetByCanvasId.get(assetId),
       )
       .filter((asset): asset is Asset => Boolean(asset))
-    const linkedAssets = [
-      ...[...assetIds]
-        .map((assetId) => mediaAssetById.get(assetId))
-        .filter((asset): asset is Asset => Boolean(asset)),
-      ...fallbackAssets,
-      ...inlineAssets,
-    ]
+    const linkedAssets = [...connected, ...inlineAssets]
     const seenReferenceKeys = new Set<string>()
     referenceAssetsByNode.set(
       node.id,
@@ -913,6 +971,7 @@ type CanvasEditorActions = {
   sourceVideoAssetsByNode: Map<string, Asset>
   sourceVideoEdgesByNode: Map<string, string>
   promptRevision: number
+  pendingPrompts: Set<() => void>
   optimizingId: string | null
   generationBusy: boolean
   candidate: PromptCandidate | null
@@ -923,8 +982,9 @@ type CanvasEditorActions = {
   relatedNodeIds: Set<string>
   updateNode: (id: string, patch: Partial<FlowData>) => void
   updateParam: (id: string, key: string, value: unknown) => void
+  setVoiceActor: (edgeId: string, actor: string) => void
   saveProjectAsset: (id: string, patch: ProjectAssetSavePatch) => void
-  flushProjectAsset: (id: string) => void
+  flushProjectAsset: (id: string) => Promise<boolean>
   uploadProjectAssetMedia: (id: string, file: File, kind: 'image' | 'audio') => Promise<void>
   importFrame: (id: string, files: FileList | null, role: 'first_frame' | 'tail_frame') => void
   uploadReferenceMedia: (
@@ -934,7 +994,8 @@ type CanvasEditorActions = {
   ) => Promise<void>
   optimizePrompt: (id: string) => void
   textPolishContext: (id: string) => ReturnType<typeof promptPolishContext>
-  addTextOutput: (id: string, type: 'video_generation' | 'audio_generation') => void
+  addTextOutput: (id: string, type: 'image_generation' | 'video_generation' | 'audio_generation') => void
+  openStoryboard: (id: string) => void
   setTextPending: (id: string, pending: boolean) => void
   restorePrompt: (id: string) => void
   updateCandidate: (value: string) => void
@@ -955,6 +1016,7 @@ type CanvasEditorActions = {
     timeSec: number,
   ) => Promise<void>
   startNextShot: (frameNodeId: string) => void
+  planNextShot: (nodeId: string, durations: number[]) => void
   clearSelection: () => void
   openWorkspace: () => void
 }
@@ -996,7 +1058,7 @@ const MENU_DESC: Partial<Record<CanvasGraphNodeType, string>> = {
 /** 节点卡片上浮动工具条发出的动作，由画布页统一处理（下载、存资产等需要页面级状态） */
 const NODE_ACTION_EVENT = 'shotfilm:canvas-node-action'
 type MediaTool =
-  | 'trim' | 'frame-first' | 'frame-last' | 'contact' | 'reverse' | 'extract_audio' | 'mute' | 'next-shot'
+  | 'trim' | 'marks' | 'frame-first' | 'frame-last' | 'contact' | 'reverse' | 'extract_audio' | 'mute' | 'next-shot'
   | 'grid' | 'crop' | 'rotate' | 'flip' | 'ref-image' | 'ref-video' | 'annotate'
 type NodeActionDetail = {
   id: string
@@ -1196,7 +1258,6 @@ const BATCH_RUN_LIMIT = 20
 const HISTORY_LIMIT = 40
 /** 后端一张画布最多存这么多（schemas.ProjectCanvasIn）；超了整张画布存不上，保存前先拦下并说清楚（打磨 12） */
 const CANVAS_SAVE_NODE_LIMIT = 1000
-const CANVAS_SAVE_EDGE_LIMIT = 2000
 const CANVAS_NODE_WARN_AT = 900
 const NODE_MENU_TYPES: CanvasGraphNodeType[] = [
   'prompt',
@@ -1307,6 +1368,17 @@ function canvasRailKind(data: FlowData): Exclude<CanvasRailFilter, 'all' | 'rela
   return 'text'
 }
 
+function reviewTarget(projectId: string, node: FlowNode) {
+  const linked = node.data.story_clip_id || (node.data.workspace_source === 'clip' && node.data.workspace_id)
+  return { projectId: String(node.data.story_project_id || projectId), clipId: String(linked || 'canvas:' + node.id) }
+}
+
+function compareImage(node?: FlowNode): CompareImage[] {
+  if (!node || canvasRailKind(node.data) !== 'image') return []
+  const url = mediaUrl(node.data.previewUrl || node.data.asset_url)
+  return url ? [{ id: node.id, label: displayNodeLabel(node.data.label) || '图片', url }] : []
+}
+
 const TERMINAL_TASK_STATUS = new Set(['succeeded', 'failed', 'canceled'])
 
 async function waitForTask(taskId: string, onProgress?: (task: Task) => void, signal?: AbortSignal) {
@@ -1362,6 +1434,23 @@ function nodeSummary(data: FlowData) {
   return '整理画布结构'
 }
 
+function isAudioInput(item: ConnectedNode) {
+  return item.type === 'audio_generation' || (item.type === 'project_asset' && item.assetKind === 'audio')
+}
+
+function videoAudioSource(data: FlowData, editor: CanvasEditorActions) {
+  if (data.nodeType !== 'video_generation') return ''
+  const audio = editor.upstream.filter(isAudioInput)
+  const names = audio.map(item => item.voiceActor).filter(Boolean)
+  if (names.length) return '角色音色 · ' + names.join('、')
+  if (audio.length) return '已连接上游音频'
+  if (data.execution_engine === 'comfyui' &&
+    !editor.comfyWorkflows.find(item => item.id === data.workflow_id)?.field_map?.generate_audio) {
+    return '声音由工作流控制'
+  }
+  return ''
+}
+
 function composerSettingsSummary(data: FlowData) {
   const params = data.params || {}
   if (data.nodeType === 'image_generation') {
@@ -1411,8 +1500,17 @@ function groupedRailNodes(nodes: FlowNode[], collapsed: Set<string>) {
   return { rows, groups, members }
 }
 
+function readRailStars(key?: string) {
+  try {
+    const ids = key && JSON.parse(localStorage.getItem(key) || '[]')
+    if (Array.isArray(ids)) return new Set(ids.filter((id): id is string => typeof id === 'string'))
+  } catch { /* 无法读取本机偏好时仍可使用节点栏 */ }
+  return new Set<string>()
+}
+
 export function CanvasNodeRail({
   nodes,
+  starKey,
   connections,
   selectedNodeIds,
   query,
@@ -1420,10 +1518,13 @@ export function CanvasNodeRail({
   onQuery,
   onFilter,
   onSelect,
+  onFrameRelated,
+  framing,
   onCollapse,
   onSelectionChange,
 }: {
   nodes: FlowNode[]
+  starKey?: string
   connections?: Pick<CanvasEditorActions, 'upstream' | 'downstream'>
   selectedNodeIds: string[]
   query: string
@@ -1431,6 +1532,8 @@ export function CanvasNodeRail({
   onQuery: (value: string) => void
   onFilter: (value: CanvasRailFilter) => void
   onSelect: (nodeId: string) => void
+  onFrameRelated?: (ids: string[]) => void
+  framing?: boolean
   onCollapse: () => void
   onSelectionChange?: (nodeIds: string[]) => void
 }) {
@@ -1439,6 +1542,33 @@ export function CanvasNodeRail({
   const firstResultRef = useRef<HTMLButtonElement>(null)
   const [selecting, setSelecting] = useState(false)
   const [collapsed, setCollapsed] = useState(() => new Set<string>())
+  const [stars, setStars] = useState(() => readRailStars(starKey))
+  const [starFilter, setStarFilter] = useState(false)
+  const [temporary, setTemporary] = useState(false)
+  const starCount = stars.size ? nodes.filter(node => stars.has(node.id)).length : 0
+  const onlyStars = starFilter && starCount > 0
+  useEffect(() => {
+    if (!starKey) return
+    const refresh = (e: StorageEvent) => {
+      if (e.key === starKey || e.key === null) setStars(readRailStars(starKey))
+    }
+    window.addEventListener('storage', refresh)
+    return () => window.removeEventListener('storage', refresh)
+  }, [starKey])
+
+  function toggleStar(nodeId: string) {
+    if (!starKey) return
+    const next = new Set(stars)
+    if (next.has(nodeId)) next.delete(nodeId)
+    else next.add(nodeId)
+    if (starCount <= 1 && stars.has(nodeId)) setStarFilter(false)
+    setStars(next)
+    try {
+      if (next.size) localStorage.setItem(starKey, JSON.stringify([...next]))
+      else localStorage.removeItem(starKey)
+      setTemporary(false)
+    } catch { setTemporary(true) }
+  }
   const multiSelect = selecting && Boolean(onSelectionChange)
   const selectedIds = new Set(selectedNodeIds)
   const { active, failed } = useMemo(() => {
@@ -1477,7 +1607,7 @@ export function CanvasNodeRail({
   }
 
   const searchTerms = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
-  const isFiltered = searchTerms.length > 0 || filter !== 'all'
+  const isFiltered = searchTerms.length > 0 || filter !== 'all' || onlyStars
   const grouped = useMemo(() => isFiltered ? null : groupedRailNodes(nodes, collapsed), [nodes, collapsed, isFiltered])
   const currentId = selectedNodeIds.length === 1 ? selectedNodeIds[0] : ''
   const related = useMemo(() => {
@@ -1496,6 +1626,7 @@ export function CanvasNodeRail({
     return { rows, labels, current: byId.get(currentId) }
   }, [filter, nodes, connections, currentId])
   const visibleNodes = grouped?.rows ?? (related?.rows ?? nodes).filter((node) => {
+    if (onlyStars && !stars.has(node.id)) return false
     if (!related && filter !== 'all' && canvasRailKind(node.data) !== filter) return false
     if (!searchTerms.length) return true
     const searchText = [
@@ -1519,13 +1650,18 @@ export function CanvasNodeRail({
     if (!list) return
     const active = list.querySelector<HTMLElement>('.sf-canvas-rail-item.on')
     if (active) active.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
-    else if (filter === 'related' || query) list.scrollTop = 0
-  }, [currentId, filter, query])
+    else if (filter === 'related' || query || onlyStars) list.scrollTop = 0
+  }, [currentId, filter, query, onlyStars])
 
   return (
     <aside className="sf-canvas-rail" aria-label="画布节点导航">
       <div className="sf-canvas-rail-head">
         <span><IconCanvas size={14} /> 项目节点</span>
+        {starCount > 0 && <button type="button" className="sf-rail-star-filter" data-ro-ok
+          title={onlyStars ? '取消星标筛选' : '只看星标 · 保存在本机'}
+          aria-label={'只看星标 ' + starCount} aria-pressed={onlyStars} onClick={() => setStarFilter(!onlyStars)}>
+          <Star size={14} fill={onlyStars ? 'currentColor' : 'none'} />{starCount}
+        </button>}
         {onSelectionChange ? (
           <button type="button" className="sf-canvas-rail-multi" onClick={multiSelect ? onCollapse : () => {
             if (filter === 'related') onFilter('all')
@@ -1575,6 +1711,7 @@ export function CanvasNodeRail({
           </button>
         ) : null}
       </div>
+      {temporary && <small role="status">本机存储不可用，星标仅本次有效</small>}
       <div className="sf-canvas-rail-filters" role="tablist" aria-label="节点类型">
         {([
           ['all', '全部'],
@@ -1597,12 +1734,23 @@ export function CanvasNodeRail({
         ))}
       </div>
       {related?.current && (
-        <button type="button" className="sf-canvas-rail-origin" onClick={() => onSelect(currentId)}
-          title="定位当前节点">
-          <Waypoints size={14} aria-hidden="true" />
-          <span>{displayNodeLabel(related.current.data.label) || TYPE_LABEL[related.current.data.nodeType]}</span>
-          <IconExpand size={13} />
-        </button>
+        <div className="sf-canvas-rail-context">
+          <button type="button" className="sf-canvas-rail-origin" onClick={() => onSelect(currentId)}
+            title="定位当前节点">
+            <Waypoints size={14} aria-hidden="true" />
+            <span>{displayNodeLabel(related.current.data.label) || TYPE_LABEL[related.current.data.nodeType]}</span>
+          </button>
+          {framing ? (
+            <button type="button" aria-label="返回当前节点" title="返回当前节点" onClick={() => onSelect(currentId)}>
+              <IconUndo size={13} />返回
+            </button>
+          ) : onFrameRelated && related.rows.length > 0 && (
+            <button type="button" title="同屏查看当前节点及它的上下游"
+              aria-label="同屏查看关联节点" onClick={() => onFrameRelated([currentId, ...related.labels.keys()])}>
+              <IconExpand size={13} />同屏
+            </button>
+          )}
+        </div>
       )}
       <div
         ref={listRef}
@@ -1664,11 +1812,19 @@ export function CanvasNodeRail({
               ) : isSelected ? <i aria-hidden="true" /> : null}
             </button>
           )
-          if (!count) return item
+          const star = starKey && !multiSelect && (
+            <button type="button" data-ro-ok className="sf-rail-star" aria-pressed={stars.has(node.id)}
+              title={stars.has(node.id) ? '取消「' + title + '」的星标' : '给「' + title + '」添加星标'}
+              aria-label={stars.has(node.id) ? '取消星标' : '添加星标'}
+              onClick={() => toggleStar(node.id)}>
+              <Star size={14} fill={stars.has(node.id) ? 'currentColor' : 'none'} />
+            </button>
+          )
+          if (!count) return star ? <div className="sf-rail-row" key={node.id}>{item}{star}</div> : item
           const expanded = !collapsed.has(node.id)
           const action = `${expanded ? '收起' : '展开'}分组 ${title}`
           return (
-            <div key={node.id} className="sf-canvas-rail-group">
+            <div key={node.id} className="sf-canvas-rail-group sf-rail-row">
               <button type="button" className="sf-canvas-rail-toggle" aria-expanded={expanded}
                 aria-label={action} title={action} onClick={() => setCollapsed((prev) => {
                   const next = new Set(prev)
@@ -1679,12 +1835,13 @@ export function CanvasNodeRail({
                 <IconChevron size={14} />
               </button>
               {item}
+              {star}
             </div>
           )
         })}
         {!visibleNodes.length ? (
           <div className="sf-canvas-rail-empty">{
-            !nodes.length ? '画布还没有节点' : related && !related.current ? '请在画布上选中一个节点'
+            !nodes.length ? '画布还没有节点' : onlyStars ? '没有匹配的星标节点' : related && !related.current ? '请在画布上选中一个节点'
               : related && !related.rows.length ? '当前节点还没有连线' : '没有匹配的节点'
           }</div>
         ) : null}
@@ -1922,10 +2079,12 @@ function referencePreview(element: HTMLElement, url: string, title: string) {
   const rect = element.getBoundingClientRect()
   const inset = Math.min(140, window.innerWidth * 0.21) + 8
   const below = rect.top < 290 && window.innerHeight - rect.bottom > rect.top
+  const available = below ? window.innerHeight - rect.bottom : rect.top
   return {
     src: thumbUrl(url, 640),
     title,
     style: {
+      '--sf-ref-height': `${Math.max(40, Math.floor(available) - 54)}px`,
       left: Math.max(inset, Math.min(rect.left + rect.width / 2, window.innerWidth - inset)),
       top: below ? rect.bottom + 8 : rect.top - 8,
       transform: below ? 'translateX(-50%)' : undefined,
@@ -1996,6 +2155,7 @@ function ReferenceTray({
             <div className="sf-node-reference-chip" key={asset.id}>
               <button
                 type="button"
+                data-ro-ok
                 className={`sf-node-reference-chip-open${isAudio ? ' is-audio' : ''}`}
                 aria-label={
                   isAudio
@@ -2223,6 +2383,102 @@ function SourceVideoSlot({
   )
 }
 
+function PromptSuggestion({ candidate, data, editor, expanded }: {
+  candidate: PromptCandidate; data: FlowData; editor: CanvasEditorActions; expanded?: boolean
+}) {
+  const toast = useToast()
+  const changed = candidate.source !== String(data.prompt || '').trim()
+  return (
+    <div className={expanded ? 'sf-node-expand-optimizer' : 'sf-node-composer-optimizer'} aria-label="提示词优化结果">
+      <div className="sf-node-optimizer-head">
+        <span>{changed ? '原文已修改' : '优化结果'}</span>
+        <span>{candidate.mock ? '本地规则' : 'AI'}</span>
+      </div>
+      <textarea
+        aria-label="优化后的提示词"
+        className={expanded ? undefined : 'sf-node-prompt-input nodrag nowheel'}
+        value={candidate.prompt}
+        onChange={(event) => editor.updateCandidate(event.target.value)}
+        onPointerDown={(event) => event.stopPropagation()}
+      />
+      <div className="sf-node-editor-actions">
+        <button type="button" onClick={editor.discardCandidate}>取消</button>
+        <button type="button" className="primary" disabled={!candidate.prompt.trim()}
+          title={changed ? '保留当前原文，复制这份优化结果' : '将原文替换为优化结果'}
+          onClick={() => {
+            if (!changed) return editor.adoptCandidate(candidate.nodeId)
+            void copyTextSafe(candidate.prompt).then(ok => ok ? toast.ok('已复制结果') : toast.err('请选中优化结果手动复制'))
+          }}>
+          {changed ? '复制结果' : '采用'}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function VideoShotSummary({ id, data, editor }: { id: string; data: FlowData; editor: CanvasEditorActions }) {
+  const params = data.params || {}
+  const place = [params.scene_name || params.scene || params.scene_key, params.scene_time].filter(Boolean).join(' · ').trim()
+  const cast = Array.isArray(params.characters) ? params.characters.filter(Boolean).join('、') : ''
+  const speaker = String(params.speaker || '').trim()
+  const mode = params.audio_mode
+  const cut = editor.upstream.find(item => item.role === 'scene_change' || item.role === 'cast_change')
+  const previous = !cut && editor.upstream.find(item => item.fromPrevious)
+  const manual = editor.upstream.some(item => item.role === 'first_frame')
+  const silent = mode === 'silent' || (!params.generate_audio && !videoAudioSource(data, editor))
+  const voice = !mode && !speaker && !params.dialogue ? ''
+    : silent ? '无人声' : mode === 'singing' ? '演唱'
+    : mode === 'voiceover' || voiceOutsideShot(speaker, params.characters) ? '画外音' : '对白'
+  const voiceLabel = voice && speaker && !silent ? `${voice} · ${speaker}` : voice
+  if (!place && !cast && !voice && !cut && !previous) return null
+  const reason = cut?.role === 'cast_change' ? '换人' : '换场'
+  const voiceHint = voice === '画外音' ? '画外发声，画中人闭口，不出字幕'
+    : voice === '对白' ? '只让当前说话人开口，其他人闭口倾听' : ''
+  return (
+    <div className="sf-shot-summary" role="group" aria-label="本镜连戏">
+      {place && <span title={`场景 · ${place}`}><LcMountain size={13} /><span>{place}</span></span>}
+      {cast && <span title={`出镜 · ${cast}`}><LcUserRound size={13} /><span>{cast}</span></span>}
+      {voice && <span className="sf-shot-voice" title={`${voiceLabel}　${voiceHint}`}>
+        {silent ? <VolumeX size={13} /> : <AudioLines size={13} />}<span>{voiceLabel}</span>
+      </span>}
+      {previous && (
+        <select className="sf-shot-link-mode" aria-label="接戏方式"
+          title={'上一镜「' + previous.label + '」' + (params.continuity_reference ? '只参考人物位置、服装和道具，可换机位' :
+            manual ? '使用指定首帧，不接上一镜画面' : '用上镜尾帧接本镜开头，适合连续动作')}
+          value={params.continuity_reference ? 'reference' : 'first'}
+          onChange={event => {
+            const next = { ...params }
+            if (event.target.value === 'reference') next.continuity_reference = true
+            else delete next.continuity_reference
+            editor.updateNode(id, { params: next })
+          }}>
+          <option value="first">{manual ? '指定首帧' : '尾帧接开头'}</option>
+          <option value="reference">只参考上镜</option>
+        </select>
+      )}
+      {cut && <button type="button" data-ro-ok onClick={() => editor.focusNode(cut.id)}
+        aria-label={`${reason}，不接尾帧，定位上镜「${cut.label}」`}
+        title={`${reason === '换场' ? '地点或时间改变' : '出镜角色不同'}，不沿用上镜尾帧和声音。点击查看「${cut.label}」`}>
+        <Waypoints size={12} />{reason} · 不接尾帧
+      </button>}
+    </div>
+  )
+}
+
+function videoInputs(id: string, data: FlowData, editor: CanvasEditorActions, assets: Asset[]) {
+  if (data.nodeType !== 'video_generation' || data.workspace_id || id !== editor.selectedNodeId ||
+      editor.comfyWorkflows.find(item => item.id === data.workflow_id)?.operation === 'character_swap') {
+    return { frameSlots: [], references: assets }
+  }
+  const frameSlots = (['first_frame', 'tail_frame'] as const).map(role => {
+    const source = editor.upstream.find(item => item.role === role) ||
+      (role === 'first_frame' ? editor.upstream.find(item => item.role === 'continuity') : undefined)
+    const assetId = source && editor.referenceNodeAssetIdsByNode.get(id)?.get(source.id)
+    return { role, source, asset: assets.find(item => item.id === assetId) }
+  })
+  return { frameSlots, references: assets.filter(asset => !frameSlots.some(slot => slot.asset === asset)) }
+}
+
 export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaProps>(
   function PromptTextarea(
     {
@@ -2246,6 +2502,8 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
   const externalValue = String(data.prompt || '')
   const [draft, setDraft] = useState(externalValue)
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null)
+  const mentionListId = useId()
+  const mentionList = useRef<HTMLDivElement>(null)
   const [mentionIndex, setMentionIndex] = useState(0)
   const [mentionMenuPosition, setMentionMenuPosition] =
     useState<MentionMenuPosition | null>(null)
@@ -2270,7 +2528,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
   const skipRichRender = useRef(false)
   const forceRichRender = useRef(false)
   const externalRevisionRef = useRef(editor.promptRevision)
-  const commitTimer = useRef<number | null>(null)
+  const commitTimer = useRef<{ timer: number; flush: () => void } | null>(null)
   const referenceClickTimer = useRef<number | null>(null)
   const pendingReferenceClick = useRef<{
     assetId: string
@@ -2298,16 +2556,20 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([nodeId, assetId]) => `${nodeId}:${assetId}`)
     .join('|')
-  const referenceSignature = useMemo(() => referenceAssets
+  // 参考图先编号，独立首尾帧排在其后。保留原始资产顺序用于读取旧稿里的位置引用。
+  const { frameSlots, references } = videoInputs(id, data, editor, referenceAssets)
+  const referenceTrayAssets = frameSlots.length
+    ? [...references, ...frameSlots.flatMap(slot => slot.asset ? [slot.asset] : [])]
+    : referenceAssets
+  const referenceSignature = useMemo(() => referenceTrayAssets
     .map((asset) => `${asset.id}:${asset.url || asset.thumbnail_url || ''}`)
-    .join('|') + (mentionImages.length ? JSON.stringify(mentionImages) : ''), [referenceAssets, mentionImages])
+    .join('|') + (mentionImages.length ? JSON.stringify(mentionImages) : ''), [referenceTrayAssets, mentionImages])
   const referenceLayoutSignature = JSON.stringify(referenceLayout)
   const referencePickerRefState = useRef(referencePicker)
   const referenceLayoutRefState = useRef(referenceLayout)
   const pendingStoredLayoutRef = useRef('')
   referencePickerRefState.current = referencePicker
   referenceLayoutRefState.current = referenceLayout
-  const referenceTrayAssets = referenceAssets
   const storedReferenceLayout = JSON.stringify(readPromptReferenceLayout(data))
   const mentionOpen = Boolean(mention)
   const imageAssets = useMemo(() => {
@@ -2370,14 +2632,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     window.addEventListener('resize', resizeInput)
     return () => window.removeEventListener('resize', resizeInput)
   }, [autoGrow])
-  const matches = mention
-    ? imageAssets
-        .filter((asset) =>
-          `${asset.title || ''} ${asset.source_prompt || ''}`
-            .toLowerCase()
-            .includes(mention.query.toLowerCase()),
-        )
-    : []
+  const matches = useMemo(() => matchMentionImages(imageAssets, mention?.query || ''), [imageAssets, mention?.query])
 
   useEffect(() => {
     setMentionIndex(0)
@@ -2390,6 +2645,45 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     }
     setMentionIndex((index) => Math.min(index, matches.length - 1))
   }, [matches.length])
+
+  const mentionAria = mentionOpen ? {
+    'aria-autocomplete': 'list' as const,
+    'aria-controls': mentionListId,
+    'aria-activedescendant': matches[mentionIndex] ? `${mentionListId}-${mentionIndex}` : undefined,
+  } : {}
+  useLayoutEffect(() => {
+    mentionList.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
+  }, [mentionIndex, mention?.query, matches.length, mentionMenuPosition?.maxHeight])
+
+  useLayoutEffect(() => {
+    const anchor = richRef.current ?? inputRef.current
+    if (!mentionOpen || !anchor) return
+    const canvas = anchor.closest('.beef-canvas')
+    let frame = 0
+    const reposition = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        const caret = anchor instanceof HTMLTextAreaElement ? anchor.selectionStart : 0
+        setMentionMenuPosition(measureMentionPosition(anchor, caret))
+      })
+    }
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(reposition)
+    observer?.observe(anchor)
+    canvas?.addEventListener('sf-canvas-viewport-change', reposition)
+    window.addEventListener('resize', reposition)
+    window.visualViewport?.addEventListener('resize', reposition)
+    window.visualViewport?.addEventListener('scroll', reposition)
+    anchor.addEventListener('scroll', reposition)
+    return () => {
+      observer?.disconnect()
+      canvas?.removeEventListener('sf-canvas-viewport-change', reposition)
+      window.removeEventListener('resize', reposition)
+      window.visualViewport?.removeEventListener('resize', reposition)
+      window.visualViewport?.removeEventListener('scroll', reposition)
+      anchor.removeEventListener('scroll', reposition)
+      cancelAnimationFrame(frame)
+    }
+  }, [mentionOpen])
 
   useEffect(() => {
     if (!referencePicker) return
@@ -2503,23 +2797,30 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     setDraft(externalValue)
   }, [editor.promptRevision, externalValue])
 
-  useEffect(
-    () => () => {
-      /* 卸载时（按 Esc 退出编辑后切成渲染预览、取消选中等）把还在 240ms 防抖里的字补存上，别丢最后几个字 */
-      if (commitTimer.current) {
-        window.clearTimeout(commitTimer.current)
-        commitTimer.current = null
-        commitPrompt(draftRef.current)
-      }
-    },
-    [],
-  )
+  function clearCommitTimer() {
+    const pending = commitTimer.current
+    if (!pending) return
+    window.clearTimeout(pending.timer)
+    editor.pendingPrompts.delete(pending.flush)
+    commitTimer.current = null
+  }
+
+  function deferCommit(commit: () => void) {
+    clearCommitTimer()
+    const flush = () => {
+      clearCommitTimer()
+      commit()
+    }
+    editor.pendingPrompts.add(flush)
+    commitTimer.current = { timer: window.setTimeout(flush, 240), flush }
+  }
+
+  useEffect(() => () => {
+    if (commitTimer.current) commitPrompt(draftRef.current)
+  }, [])
 
   function commitPrompt(value: string) {
-    if (commitTimer.current) {
-      window.clearTimeout(commitTimer.current)
-      commitTimer.current = null
-    }
+    clearCommitTimer()
     const current = latestRef.current
     if (value === String(current.data.prompt || '')) return
     const source =
@@ -2540,15 +2841,11 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     draftRef.current = value
     setDraft(value)
     if (composingRef.current) return
-    if (commitTimer.current) window.clearTimeout(commitTimer.current)
     if (immediate) {
       commitPrompt(value)
       return
     }
-    commitTimer.current = window.setTimeout(() => {
-      commitTimer.current = null
-      commitPrompt(draftRef.current)
-    }, 240)
+    deferCommit(() => commitPrompt(draftRef.current))
   }
 
   function commitRichInput() {
@@ -2683,34 +2980,24 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     }
 
     const caretAnchor = caretRect || anchorRect
-    const width = Math.min(320, Math.max(180, anchorRect.width - 18))
-    const left = Math.min(
-      Math.max(8, caretAnchor.left),
-      Math.max(8, window.innerWidth - width - 8),
-    )
+    const viewport = window.visualViewport
     const edge = 8
     const gap = 6
-    const menuHeight = Math.min(226, window.innerHeight - edge * 2)
-    const aboveTop = caretAnchor.top - gap - menuHeight
-    const belowTop = caretAnchor.bottom + gap
-    const belowSpace = window.innerHeight - edge - belowTop
-    if (belowSpace >= menuHeight) {
-      return { left, top: belowTop, width }
-    }
-    if (aboveTop >= edge) {
-      return { left, top: aboveTop, width }
-    }
-    const fallbackTop =
-      caretAnchor.top > window.innerHeight / 2
-        ? window.innerHeight - menuHeight - edge
-        : belowTop
+    const x = (viewport?.offsetLeft ?? 0) + edge
+    const y = (viewport?.offsetTop ?? 0) + edge
+    const right = x + (viewport?.width ?? window.innerWidth) - edge * 2
+    const lower = y + (viewport?.height ?? window.innerHeight) - edge * 2
+    const width = Math.min(320, right - x, Math.max(180, anchorRect.width - 18))
+    const left = Math.max(x, Math.min(caretAnchor.left, right - width))
+    // 优先避开整个输入框。软键盘或大编辑器挤满屏幕时才贴着光标行放。
+    const avoid = Math.max(anchorRect.top - y, lower - anchorRect.bottom) >= 100 ? anchorRect : caretAnchor
+    const above = Math.min(lower, avoid.top - gap)
+    const below = Math.max(y, avoid.bottom + gap)
+    const opensUp = above - y > lower - below
     return {
-      left,
-      top: Math.min(
-        Math.max(edge, fallbackTop),
-        Math.max(edge, window.innerHeight - menuHeight - edge),
-      ),
-      width,
+      left, width,
+      maxHeight: Math.min(226, Math.max(above - y, lower - below)),
+      ...(opensUp ? { bottom: window.innerHeight - above } : { top: below }),
     }
   }
 
@@ -2722,7 +3009,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     const before = value.slice(0, caret)
     const match = before.match(/@+([^@\s()（）]*)$/)
     // 光标在已插入的图片后继续写中文时，不再把整句当成搜索词。
-    if (!match || (!mention && match[1] &&
+    if (!match || inSpokenLine(before, match.index ?? 0) || (!mention && match[1] &&
       mentionImages.some(([name, url]) => url && match[1].startsWith(name)))) {
       setMention(null)
       setMentionMenuPosition(null)
@@ -2972,12 +3259,13 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
       : null
   }
 
-  function appendTextWithBreaks(parent: Node, text: string) {
-    const parts = text.split('\n')
+  function appendTextWithBreaks(parent: Node, text: string, offset: number, end = text.length) {
+    const parts = text.slice(offset, end).split('\n')
     parts.forEach((part, index) => {
       let start = 0
       if (mentionImages.length) {
         for (let at = part.indexOf('@'); at >= 0; at = part.indexOf('@', at + 1)) {
+          if (inSpokenLine(text, offset + at)) continue
           const match = mentionImages.find(([name]) => part.startsWith(name, at + 1))
           if (!match?.[1]) continue
           const [name, url] = match
@@ -3002,6 +3290,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
       }
       if (start < part.length) parent.appendChild(document.createTextNode(part.slice(start)))
       if (index < parts.length - 1) parent.appendChild(document.createElement('br'))
+      offset += part.length + 1
     })
   }
 
@@ -3029,7 +3318,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
 
   function referenceNode(asset: Asset, placementIndex: number) {
     const referenceNumber = referenceAssetNumber(
-      referenceAssets,
+      referenceTrayAssets,
       asset.id,
       placementIndex,
     )
@@ -3044,7 +3333,6 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     shell.dataset.promptReference = 'true'
     shell.dataset.assetId = asset.id
     shell.dataset.promptReferenceIndex = String(placementIndex)
-    shell.dataset.promptRefAction = 'remove'
     shell.title = name
 
     const open = document.createElement('span')
@@ -3101,7 +3389,15 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
       open.append(thumbnail, label)
     }
 
-    shell.appendChild(open)
+    const remove = document.createElement('button')
+    remove.type = 'button'
+    remove.className = 'sf-node-inline-reference-remove'
+    remove.dataset.promptRefAction = 'remove'
+    remove.dataset.assetId = asset.id
+    remove.dataset.promptReferenceIndex = String(placementIndex)
+    remove.setAttribute('aria-label', `删除引用 ${name}`)
+    remove.title = '只删除这里的引用，保留素材连线'
+    shell.append(open, remove)
     return shell
   }
 
@@ -3136,13 +3432,13 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     const fragment = document.createDocumentFragment()
     let cursor = 0
     for (const position of positions) {
-      appendTextWithBreaks(fragment, text.slice(cursor, position))
+      appendTextWithBreaks(fragment, text, cursor, position)
       for (const placement of grouped.get(position) || []) {
         fragment.appendChild(referenceNode(placement.asset, placement.index))
       }
       cursor = position
     }
-    appendTextWithBreaks(fragment, text.slice(cursor))
+    appendTextWithBreaks(fragment, text, cursor)
     appendPromptCaretAnchor(fragment)
     editorElement.replaceChildren(fragment)
     editorElement.dataset.empty = text || placements.length ? 'false' : 'true'
@@ -3269,6 +3565,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
   }
 
   function removeInlineReference(assetId: string, placementIndex: number) {
+    if (readOnly) return
     const currentLayout = referenceLayoutRefState.current
     const indexedPlacement = currentLayout[placementIndex]
     const resolvedIndex =
@@ -3306,11 +3603,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
       renderRichPrompt(element)
       setTextCaret(element, caret)
       updateMention(rich.text, caret, element)
-      if (commitTimer.current) window.clearTimeout(commitTimer.current)
-      commitTimer.current = window.setTimeout(() => {
-        commitTimer.current = null
-        commitRichInput()
-      }, 240)
+      deferCommit(commitRichInput)
       return
     }
     lastRichCaretRef.current = richCaretOffset(element) ?? rich.text.length
@@ -3322,11 +3615,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
       element,
     )
     if (composingRef.current) return
-    if (commitTimer.current) window.clearTimeout(commitTimer.current)
-    commitTimer.current = window.setTimeout(() => {
-      commitTimer.current = null
-      commitRichInput()
-    }, 240)
+    deferCommit(commitRichInput)
   }
 
   function handlePromptKeyDown(
@@ -3339,8 +3628,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     // 先交出防抖中的草稿，让冒泡到画布的保存快捷键拿到这次输入。
     if (commitTimer.current && !event.repeat && (event.ctrlKey || event.metaKey) &&
         !event.altKey && event.key.toLowerCase() === 's') {
-      if (richRef.current) commitRichInput()
-      else commitPrompt(draftRef.current)
+      commitTimer.current.flush()
       return
     }
     if (
@@ -3495,6 +3783,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
             ref={richRef}
             className="sf-node-prompt-rich nodrag nowheel"
             aria-label={ariaLabel}
+            {...mentionAria}
             aria-readonly={readOnly || undefined}
             contentEditable={!readOnly}
             suppressContentEditableWarning
@@ -3580,6 +3869,10 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
             onPointerOver={previewInlineReference}
             onPointerOut={hideInlineReferencePreview}
             onKeyDown={(event) => {
+              if (event.target instanceof HTMLButtonElement) {
+                event.stopPropagation()
+                return
+              }
               handlePromptKeyDown(event)
             }}
             onKeyUp={(event) => {
@@ -3602,11 +3895,9 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
               focusedRef.current = true
             }}
             onBlur={(event) => {
+              if (event.currentTarget.contains(event.relatedTarget)) return
               focusedRef.current = false
-              if (commitTimer.current) {
-                window.clearTimeout(commitTimer.current)
-                commitTimer.current = null
-              }
+              clearCommitTimer()
               commitRichInput()
               setMention(null)
               if (mentionImages.length && draftRef.current.includes('@')) renderRichPrompt(event.currentTarget)
@@ -3632,7 +3923,9 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
         <textarea
           ref={inputRef}
           className="sf-node-prompt-input nodrag nowheel"
+          maxLength={data.nodeType === 'project_asset' ? 16000 : undefined}
           aria-label={ariaLabel}
+          {...mentionAria}
           aria-readonly={readOnly || undefined}
           readOnly={readOnly}
           value={draft}
@@ -3689,6 +3982,8 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
         ? createPortal(
             <div
               className="sf-node-mention-menu is-portal"
+              ref={mentionList}
+              id={mentionListId}
               role="listbox"
               aria-label="插入项目图片"
               style={
@@ -3700,6 +3995,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
                       right: 'auto',
                       bottom: mentionMenuPosition.bottom ?? 'auto',
                       width: mentionMenuPosition.width,
+                      maxHeight: mentionMenuPosition.maxHeight,
                       zIndex: 1400,
                     }
                   : { visibility: 'hidden' }
@@ -3712,6 +4008,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
                     key={asset.id}
                     type="button"
                     className={index === mentionIndex ? 'is-active' : undefined}
+                    id={`${mentionListId}-${index}`}
                     role="option"
                     aria-selected={index === mentionIndex}
                     tabIndex={-1}
@@ -3722,7 +4019,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
                         : richCaretOffset(richRef.current) ??
                           draftRef.current.length
                     }}
-                    onPointerEnter={() => setMentionIndex(index)}
+                    onPointerMove={() => setMentionIndex(index)}
                     onClick={() => pickAsset(asset)}
                   >
                     <img
@@ -3873,6 +4170,7 @@ function ProjectAssetFields({
   const imageInput = useRef<HTMLInputElement | null>(null)
   const audioInput = useRef<HTMLInputElement | null>(null)
   const [uploading, setUploading] = useState<'image' | 'audio' | null>(null)
+  const hasVoice = data.asset_kind === 'character' || Boolean(data.audioUrl || data.audio_text)
 
   async function upload(file: File | undefined, kind: 'image' | 'audio') {
     if (!file) return
@@ -3928,16 +4226,16 @@ function ProjectAssetFields({
             disabled={uploading !== null}
           >
             {uploading === 'image' ? <span className="sf-spin" /> : <IconImage size={13} />}
-            替换图片
+            {data.previewUrl ? '替换图片' : '上传图片'}
           </button>
-          <button
+          {hasVoice && <button
             type="button"
             onClick={() => audioInput.current?.click()}
             disabled={uploading !== null}
           >
             {uploading === 'audio' ? <span className="sf-spin" /> : <IconPlay size={13} />}
             {data.audioUrl ? '替换配音' : '上传配音'}
-          </button>
+          </button>}
           <input
             ref={imageInput}
             type="file"
@@ -3962,6 +4260,7 @@ function ProjectAssetFields({
           <input
             className="nodrag nowheel"
             aria-label="素材名称"
+            maxLength={60}
             value={String(data.label || '')}
             onChange={(event) => editor.saveProjectAsset(id, { name: event.target.value })}
             onBlur={() => editor.flushProjectAsset(id)}
@@ -3977,6 +4276,7 @@ function ProjectAssetFields({
           <textarea
             className="nodrag nowheel"
             aria-label="素材描述"
+            maxLength={2000}
             value={String(data.description || '')}
             onChange={(event) =>
               editor.saveProjectAsset(id, { description: event.target.value })
@@ -3992,8 +4292,16 @@ function ProjectAssetFields({
         </label>
       </div>
       {expanded ? (
-        <label className="sf-project-asset-prompt">
-          <span>完整提示词</span>
+        <div className="sf-project-asset-prompt">
+          <div className="sf-project-asset-prompt-head">
+            <span>{data.prompt_customized ? '自定义提示词' : '完整提示词'}</span>
+            {data.prompt_customized && (
+              <ResetAssetPrompt disabled={editor.generationBusy} onReset={() => {
+                editor.saveProjectAsset(id, { prompt: '' })
+                void editor.flushProjectAsset(id)
+              }} />
+            )}
+          </div>
           <PromptTextarea
             id={id}
             data={data}
@@ -4002,14 +4310,15 @@ function ProjectAssetFields({
             placeholder="需要覆盖自动生成的提示词时再修改"
             onBlur={() => editor.flushProjectAsset(id)}
           />
-        </label>
+        </div>
       ) : null}
-      {expanded ? (
+      {expanded && hasVoice ? (
         <label className="sf-project-asset-audio-text">
           <span>配音文案</span>
           <textarea
             className="nodrag nowheel"
             aria-label="素材配音文案"
+            maxLength={600}
             value={String(data.audio_text || '')}
             onChange={(event) =>
               editor.saveProjectAsset(id, { audio_text: event.target.value })
@@ -4070,7 +4379,7 @@ function canvasNodeRetryConfirm(nodeType: string | null | undefined, label: stri
 }
 
 /** 「重试失败项」：把要重跑的失败 / 被卡住的节点按类型数一数，写明几个出图、几个出视频；全都不花钱返回 null（不弹） */
-function canvasRunRetryConfirm(types: Array<string | null | undefined>): AskOpts | null {
+function canvasRunRetryConfirm(types: Array<string | null | undefined>, sequence: string[] = []): AskOpts | null {
   let image = 0
   let video = 0
   let audio = 0
@@ -4094,6 +4403,12 @@ function canvasRunRetryConfirm(types: Array<string | null | undefined>): AskOpts
     other ? `${other} 个其他会调用模型或云机的节点` : '',
   ].filter(Boolean)
   const total = types.length
+  if (sequence.length) return {
+    title: `继续逐镜生成 ${sequence.length} 镜？`,
+    body: '按上次顺序从中断处继续，失败即停。' + parts.join('、') + '，可能产生费用。已完成的镜头不会重出。',
+    content: <div className="sf-resume-sequence">{sequence.join(' → ')}</div>,
+    okText: '继续生成', cancelText: '先不了', danger: true,
+  }
   return {
     title: `重试失败项（${total}）？`,
     body:
@@ -4170,9 +4485,6 @@ function CanvasNodeFailure({ error, failedAt, taskId, busy, onRetry }: {
   )
 }
 
-// 「放大提示词编辑」：在节点下方的提示词框原地放大，不再弹大窗口（detail 为节点 id）
-const COMPOSER_EXPAND_EVENT = 'sf-composer-text-expand'
-
 /* ---------- 11-24 照 SHUO：注释节点 ----------
  * 只放说明、备注、待办：没有连接口、不参与生成，「整理」时也不挪动。
  * 双击正文编辑（失焦保存）；选中时下方出现工具条：字号、文字颜色、背景色。
@@ -4195,6 +4507,9 @@ function CanvasNoteCard({ id, data, selected = false }: { id: string; data: Flow
   const color = String(data.note_color || '#ececf1')
   const background = String(data.note_bg || '')
   const width = Math.max(160, Number(data.width) || 260)
+  const maxHeight = Number(data.height) - 22
+  const [fullscreen, setFullscreen] = useState(false)
+  const body = useRef<HTMLDivElement>(null)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(text)
   useEffect(() => {
@@ -4234,12 +4549,15 @@ function CanvasNoteCard({ id, data, selected = false }: { id: string; data: Flow
         />
       ) : (
         <div
-          className="sf-note-text"
-          style={{ fontSize, color }}
+          className={maxHeight > 0 ? 'sf-note-text nowheel' : 'sf-note-text'}
+          ref={body}
+          style={{ fontSize, color, ...(maxHeight > 0 ? { maxHeight, overflowY: 'auto' } : {}) }}
           title="双击编辑"
           onDoubleClick={(event) => {
             event.stopPropagation()
-            setEditing(true)
+            const scale = Number(getComputedStyle(event.currentTarget).getPropertyValue('--canvas-inverse-scale')) || 1
+            if (fontSize / scale < 12 || event.currentTarget.scrollHeight > event.currentTarget.clientHeight) setFullscreen(true)
+            else setEditing(true)
           }}
         >
           {text || <span className="sf-note-empty">双击输入说明、备注或待办</span>}
@@ -4254,6 +4572,9 @@ function CanvasNoteCard({ id, data, selected = false }: { id: string; data: Flow
           onPointerDown={stop}
           onDoubleClick={stop}
         >
+          <button type="button" title="放大注释" aria-label="放大注释" onClick={() => setFullscreen(true)}>
+            <Maximize2 size={14} />
+          </button>
           <button
             type="button"
             title="减小字号"
@@ -4301,6 +4622,11 @@ function CanvasNoteCard({ id, data, selected = false }: { id: string; data: Flow
           ))}
         </div>
       ) : null}
+      {fullscreen && createPortal(
+        <TextNodeFullscreen plain title={data.label || '注释'} value={text} inline={body.current}
+          onSave={note_text => editor.updateNode(id, { note_text })} onClose={() => setFullscreen(false)} />,
+        document.body,
+      )}
     </div>
   )
 }
@@ -4380,8 +4706,9 @@ function textScrollProgress(element: HTMLElement) {
   return element.scrollTop / Math.max(1, element.scrollHeight - element.clientHeight)
 }
 
-function TextNodeFullscreen({ title, value, inline, onSave, onClose }: {
+function TextNodeFullscreen({ title, value, inline, onSave, onClose, plain = false }: {
   title: string
+  plain?: boolean
   value: string
   inline: HTMLElement | null
   onSave: (text: string) => void
@@ -4474,7 +4801,7 @@ function TextNodeFullscreen({ title, value, inline, onSave, onClose }: {
       <div className={`sf-text-full${previewing ? ' is-previewing' : ''}`} role="dialog" aria-label={`全屏编辑：${title}`}>
         <header className="sf-text-full-head">
           <b>{title}</b>
-          <div className="sf-text-full-tools" role="toolbar" aria-label="文本格式">
+          {!plain && <div className="sf-text-full-tools" role="toolbar" aria-label="文本格式">
             {buttons.map(([kind, label, icon]) => (
               <button key={kind} type="button" title={label} aria-label={label}
                 onMouseDown={(event) => event.preventDefault()}
@@ -4482,12 +4809,12 @@ function TextNodeFullscreen({ title, value, inline, onSave, onClose }: {
                 {icon}
               </button>
             ))}
-          </div>
+          </div>}
           <span className="sf-text-full-count">{draft.trim().length} 字</span>
-          <button type="button" className="sf-text-full-switch" onClick={() => {
+          {!plain && <button type="button" className="sf-text-full-switch" onClick={() => {
             setPreviewing(!previewing)
             if (previewing) window.requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }))
-          }}>{previewing ? '编辑' : '预览'}</button>
+          }}>{previewing ? '编辑' : '预览'}</button>}
           <button type="button" className="sf-text-full-close" title="完成（Esc）" aria-label="完成" onClick={finish}>
             <LcClose size={18} /><span>完成</span>
           </button>
@@ -4496,15 +4823,15 @@ function TextNodeFullscreen({ title, value, inline, onSave, onClose }: {
           <textarea
             ref={inputRef}
             className="sf-text-full-input"
-            aria-label="编辑正文"
+            aria-label={plain ? '编辑注释' : '编辑正文'}
             value={draft}
             spellCheck={false}
-            placeholder="输入文本，可用上方按钮设置标题、加粗、列表"
+            placeholder={plain ? '写下说明、备注或待办…' : '输入文本，可用上方按钮设置标题、加粗、列表'}
             onScroll={syncPreview}
             onChange={(event) => setDraft(event.target.value)}
           />
-          <div className="sf-text-full-preview" ref={previewRef} aria-label="正文预览"
-            dangerouslySetInnerHTML={{ __html: renderTextPreview(draft) || '<p class="is-empty">预览</p>' }} />
+          {!plain && <div className="sf-text-full-preview" ref={previewRef} aria-label="正文预览"
+            dangerouslySetInnerHTML={{ __html: renderTextPreview(draft) || '<p class="is-empty">预览</p>' }} />}
         </div>
       </div>
     </div>
@@ -4566,6 +4893,9 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   optimizing = false,
   candidate: candidateProp = null,
   referenceAssets: referenceAssetsProp = EMPTY_ASSETS,
+  modelRevision = 0,
+  workflows,
+  workflowStatus,
   promptRevision = 0,
 }: {
   id: string
@@ -4578,6 +4908,9 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   optimizing?: boolean
   candidate?: PromptCandidate | null
   referenceAssets?: Asset[]
+  modelRevision?: number
+  workflows?: ComfyWorkflowOption[]
+  workflowStatus?: 'loading' | 'ready' | 'error'
   promptRevision?: number
 }) {
   const editor = useCanvasEditor()
@@ -4588,6 +4921,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   const ffFrame = ffmpegBlockReason(caps, 'frame')
   const cardRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const videoPausedByUser = useRef(false)
   const hoveredRef = useRef(false)
   const [capturing, setCapturing] = useState(false)
   const [muted, setMuted] = useState(false)
@@ -4600,6 +4934,9 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   const [audioTime, setAudioTime] = useState(0)
   const [audioDuration, setAudioDuration] = useState(0)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [modelState, setModelState] = useState<ModelReadiness>('loading')
+  const [videoSpecs, setVideoSpecs] = useState<Record<string, string[] | number[]>>({})
+  const modelPickerRef = useRef<HTMLDivElement | null>(null)
   const [englishWorkflow, setEnglishWorkflow] = useState<string>()
   const [quickSettings, setQuickSettings] = useState<'format' | 'timing' | null>(null)
   const [referenceUploading, setReferenceUploading] = useState(false)
@@ -4701,6 +5038,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     isProjectAsset && !data.run_state && RUN_ACTIVE.has(storedStatus) ? 'idle' : storedStatus
   const dynamic = isCanvasNodeAnimating(status) ||
     ((isProjectAsset || isWorkspaceProjection) && status === 'queued' && Boolean(data.run_state?.task_id))
+  const waitingForRun = !isProjectAsset && !isWorkspaceProjection && Boolean(data.run_state?.run_id) &&
+    (status === 'pending' || status === 'queued')
   /* 生成刚结束：卡片外圈短暂亮一下（只动 opacity），告诉用户「这个好了」 */
   const wasDynamicRef = useRef(dynamic)
   const [justDone, setJustDone] = useState(false)
@@ -4720,13 +5059,15 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     return () => window.clearTimeout(timer)
   }, [justDone])
   const showEditor = selected && !dragging
+  const [dockTextOutputs, setDockTextOutputs] = useState(false)
   /* 卡片单击选中、双击编辑，空卡也可从快捷操作进入编辑。 */
-  const [textEditing, setTextEditing] = useState(false)
+  const [editStart, setEditStart] = useState<{ point?: { x: number; y: number }; sourceOffset?: number } | null>(null)
+  const textEditing = editStart !== null
   const promptEditorRef = useRef<HTMLDivElement | null>(null)
   const promptEmpty = !String(data.prompt || '').trim()
   const promptEditable = textEditing || !!data.workspace_script
   useEffect(() => {
-    if (!selected) setTextEditing(false)
+    if (!selected) setEditStart(null)
   }, [selected])
   const enterTextEdit = (point?: { x: number; y: number }) => {
     if (promptEditable) return
@@ -4751,29 +5092,32 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
       }
     }
     if (!selected) editor.selectNode(id)
-    setTextEditing(true)
-    window.requestAnimationFrame(() => {
-      const target = promptEditorRef.current?.querySelector<HTMLElement>('[contenteditable="true"], textarea:not([readonly])')
-      if (!target) return
-      const caret = point && document.caretPositionFromPoint?.(point.x, point.y)
-      if (target instanceof HTMLTextAreaElement) {
-        const offset = sourceOffset ?? (caret?.offsetNode === target ? caret.offset : target.value.length)
-        target.setSelectionRange(offset, offset)
-        target.focus()
-        return
-      }
-      target.focus({ preventScroll: true })
-      const selection = window.getSelection()
-      const chip = caret?.offsetNode.parentElement?.closest('[data-prompt-reference]')
-      if (chip?.parentNode === target) {
-        selection?.collapse(target, [...target.childNodes].indexOf(chip) + 1)
-      } else if (caret && target.contains(caret.offsetNode)) {
-        selection?.collapse(caret.offsetNode, caret.offset)
-      } else {
-        selection?.collapse(target, target.childNodes.length)
-      }
-    })
+    setEditStart({ point, sourceOffset })
   }
+  // 编辑器挂载时就定位光标，避免下一帧覆盖用户刚做的全选或点击。
+  useLayoutEffect(() => {
+    if (!editStart) return
+    const target = promptEditorRef.current?.querySelector<HTMLElement>('[contenteditable="true"], textarea:not([readonly])')
+    if (!target) return
+    const { point, sourceOffset } = editStart
+    const caret = point && document.caretPositionFromPoint?.(point.x, point.y)
+    if (target instanceof HTMLTextAreaElement) {
+      const offset = sourceOffset ?? (caret?.offsetNode === target ? caret.offset : target.value.length)
+      target.setSelectionRange(offset, offset)
+      target.focus()
+      return
+    }
+    target.focus({ preventScroll: true })
+    const selection = window.getSelection()
+    const chip = caret?.offsetNode.parentElement?.closest('[data-prompt-reference]')
+    if (chip?.parentNode === target) {
+      selection?.collapse(target, [...target.childNodes].indexOf(chip) + 1)
+    } else if (caret && target.contains(caret.offsetNode)) {
+      selection?.collapse(caret.offsetNode, caret.offset)
+    } else {
+      selection?.collapse(target, target.childNodes.length)
+    }
+  }, [editStart])
   const clipVideo = data.nodeType === 'video_generation' && isClipVideo(data)
   const [expandedOverride, setTextExpanded] = useState<boolean | null>(null)
   const textExpanded = expandedOverride ?? clipVideo
@@ -4783,13 +5127,6 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   useEffect(() => {
     if (!showEditor) setTextExpanded(null)
   }, [showEditor])
-  useEffect(() => {
-    const onExpand = (event: Event) => {
-      if ((event as CustomEvent<string>).detail === id) setTextExpanded(true)
-    }
-    window.addEventListener(COMPOSER_EXPAND_EVENT, onExpand)
-    return () => window.removeEventListener(COMPOSER_EXPAND_EVENT, onExpand)
-  }, [id])
   const referenceAssets = referenceAssetsProp
   const isV2V = nodeUsesV2VWorkflow(data, editor.comfyWorkflows)
   const isCharacterSwap = editor.comfyWorkflows.find((workflow) => workflow.id === data.workflow_id)?.operation === 'character_swap'
@@ -4799,6 +5136,12 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     const canvas = card?.closest<HTMLElement>('.beef-canvas')
     const composer = card?.querySelector<HTMLElement>('.sf-node-composer')
     if (!card || !canvas || !composer) return
+    // 横屏下编辑器本身可滚动，参数面板用顶层显示，避免被编辑器截断。
+    const panel = composer.querySelector<HTMLElement>('.sf-node-settings-popover')
+    if (panel?.showPopover) {
+      panel.popover = 'manual'
+      panel.showPopover()
+    }
     const tools = canvas.closest('.sf-graph-stage')?.querySelector<HTMLElement>('.sh-left-tools')
     // 优先放在节点下方。下方放不下且上方有空间时避开预览和节点工具栏。
     const placeComposer = () => {
@@ -4813,7 +5156,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
       const toolbar = own?.querySelector<HTMLElement>('.cv-tb:not(.cv-tb-measure), .sh-node-toolbar')?.getBoundingClientRect()
       const topEdge = Math.min(anchor.top, toolbar?.top ?? anchor.top)
       let right = bounds.right - 16
-      if (composer.classList.contains('sf-text-composer')) {
+      const textEditor = composer.classList.contains('sf-text-composer')
+      if (textEditor) {
         const room = Math.max(bounds.bottom - 70 - anchor.bottom, topEdge - bounds.top - 62) - 12
         composer.style.setProperty('--sf-text-room', Math.floor(room) + 'px')
         // 展开对照时，右侧已有相连的卡片就优先利用左边的空白。
@@ -4824,14 +5168,32 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
           }
         }
       }
-      composer.style.width = `${Math.max(160, Math.min(textExpanded ? 820 : 560, right - bounds.left - leftInset))}px`
+      const videoEditor = card.classList.contains('sf-node-video_generation') || Boolean(card.querySelector('.sh-video-toolbar'))
+      const side = bounds.height < 460 && bounds.width - leftInset >= (textEditor ? 448 : videoEditor ? 464 : 580)
+      if (side) composer.dataset.side = videoEditor && bounds.width <= 760 ? 'compact' : ''
+      else composer.removeAttribute('data-side')
+      const sideWidth = textEditor ? Math.max(272, bounds.width * 0.48) : Math.max(videoEditor ? 280 : 370, bounds.width * 0.54)
+      const preferredWidth = side ? Math.min(480, sideWidth) : textExpanded ? 820 : 560
+      composer.style.width = `${Math.max(160, Math.min(preferredWidth, right - bounds.left - leftInset))}px`
       const base = composer.getBoundingClientRect()
-      const centerX = anchor.left + (anchor.width - base.width) / 2
+      const centerX = side ? (videoEditor && inView ? right - base.width : anchor.right + 26)
+        : anchor.left + (anchor.width - base.width) / 2
       const left = inView ? Math.max(bounds.left + leftInset, Math.min(centerX, right - base.width)) : centerX
       const below = bounds.bottom - base.height - 70
       const above = topEdge - base.height - 12
+      // 在聚焦前就为输入框预留空间，避免展开到一半突然翻到节点另一侧。
+      const prompt = !side && !textExpanded && !composer.matches('.sf-text-composer, .has-custom-height')
+        ? composer.querySelector<HTMLElement>('.sf-node-prompt-shell :is(.sf-node-prompt-input, .sf-node-prompt-rich)') : null
+      const promptHeight = prompt?.getBoundingClientRect().height || 0
+      const lowerRoom = Math.floor(below - base.top + promptHeight)
+      const upperRoom = Math.floor(above - bounds.top - 62 + promptHeight)
+      const preferAbove = !!prompt && lowerRoom < 74 && upperRoom >= 74
+      const room = preferAbove ? upperRoom : lowerRoom
+      if (prompt && room >= 74 && room < 110) composer.style.setProperty('--sf-prompt-room', room + 'px')
+      else composer.style.removeProperty('--sf-prompt-room')
       const top = !inView ? base.top
-        : below < anchor.bottom && above >= bounds.top + 62 ? above
+        : side ? Math.max(bounds.top + 58, bounds.top + (bounds.height - base.height) / 2)
+        : (preferAbove || below < anchor.bottom) && above >= bounds.top + 62 ? above
         : Math.max(bounds.top + 62, Math.min(base.top, below))
 
       // 遮挡超过 8% 时让未聚焦的编辑器稍透明。达到阈值后不用再测量其余节点。
@@ -4852,12 +5214,29 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
       if (covered > limit) composer.dataset.crowded = '1'
       else delete composer.dataset.crowded
       composer.style.translate = `${(left - base.left) * inverseScale}px ${(top - base.top) * inverseScale}px`
+      if (panel?.popover) {
+        const foot = panel.parentElement!.getBoundingClientRect()
+        panel.style.maxHeight = Math.max(0, bounds.height - 24) + 'px'
+        panel.style.maxWidth = Math.max(0, bounds.width - 24) + 'px'
+        panel.style.left = Math.max(bounds.left + 12, Math.min(
+          bounds.right - panel.offsetWidth - 12, foot.left + (foot.width - panel.offsetWidth) / 2,
+        )) + 'px'
+        panel.style.top = Math.max(bounds.top + 8, Math.min(bounds.bottom, foot.top) - panel.offsetHeight - 8) + 'px'
+      }
     }
-    placeComposer()
-    const observer = new ResizeObserver(placeComposer)
+    const resize = () => {
+      if (composer.classList.contains('sf-text-composer')) {
+        // 触屏和小窗口中让拆镜、连接按钮跟随编辑器，避免随画布缩小到无法点按。
+        setDockTextOutputs(canvas.clientWidth <= 760 || canvas.clientHeight < 460 || window.matchMedia('(pointer: coarse)').matches)
+      }
+      placeComposer()
+    }
+    resize()
+    const observer = new ResizeObserver(resize)
     observer.observe(composer)
     observer.observe(canvas)
     observer.observe(card)
+    if (panel) observer.observe(panel)
     if (tools) observer.observe(tools)
     canvas.addEventListener('sf-canvas-viewport-change', placeComposer)
     return () => {
@@ -4865,9 +5244,58 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
       canvas.removeEventListener('sf-canvas-viewport-change', placeComposer)
       composer.style.translate = ''
       composer.style.width = ''
+      composer.style.removeProperty('--sf-prompt-room')
+      composer.removeAttribute('data-side')
       delete composer.dataset.crowded
     }
-  }, [selected, dragging, textExpanded, expandedTargets])
+  }, [selected, dragging, textExpanded, expandedTargets, quickSettings, settingsOpen])
+  useLayoutEffect(() => {
+    if ((!selected && !videoEngaged) || canvasInteracting || dragging) return
+    const preview = videoRef.current?.parentElement
+    const controls = preview?.querySelector<HTMLElement>('.sf-node-video-time')
+    const canvas = preview?.closest<HTMLElement>('.beef-canvas')
+    if (!preview || !controls || !canvas) return
+    const stage = canvas.closest('.sf-graph-stage')
+    const tools = stage?.querySelector<HTMLElement>('.sf-canvas-tools')
+    const createTools = stage?.querySelector<HTMLElement>('.sh-left-tools')
+    const ports = preview.closest('[data-canvas-node-id]')?.querySelectorAll<HTMLElement>('.beef-node-port-zone')
+    const composer = cardRef.current?.querySelector<HTMLElement>('.sf-node-composer')
+    // 将播放条留在画布内实际可见的视频区域，不移动节点、镜头或画布。
+    const placeControls = () => {
+      const area = canvas.getBoundingClientRect()
+      const rect = preview.getBoundingClientRect()
+      const scale = Number(getComputedStyle(preview).getPropertyValue('--canvas-inverse-scale')) || 1
+      const controlHeight = controls.offsetHeight + 8
+      let left = Math.max(area.left, rect.left)
+      let right = Math.min(area.right, rect.right)
+      let bottom = Math.min(area.bottom, rect.bottom)
+      for (const overlay of [tools, composer]) {
+        const box = overlay?.getBoundingClientRect()
+        if (box && box.left < right && box.right > left && box.bottom > bottom - controlHeight && box.top < bottom) {
+          if (overlay === composer && box.left - left >= 170) right = box.left
+          else bottom = box.top
+        }
+      }
+      for (const overlay of [createTools, ...ports || []]) {
+        const box = overlay?.getBoundingClientRect()
+        if (!box || box.top >= bottom || box.bottom <= bottom - controlHeight || box.left >= right || box.right <= left) continue
+        if (box.right <= left + (right - left) / 2) left = box.right
+        else if (box.left >= left + (right - left) / 2) right = box.left
+        else if (right - box.right >= 96) left = box.right
+      }
+      controls.style.left = (left - rect.left + 8) * scale + 'px'
+      controls.style.width = Math.max(0, right - left - 16) + 'px'
+      controls.style.bottom = Math.max(0, Math.min(rect.height - controlHeight, rect.bottom - bottom + 8)) * scale + 'px'
+    }
+    placeControls()
+    const observer = new ResizeObserver(placeControls)
+    for (const element of [canvas, preview, tools, createTools, composer]) if (element) observer.observe(element)
+    canvas.addEventListener('sf-canvas-viewport-change', placeControls)
+    return () => {
+      observer.disconnect()
+      canvas.removeEventListener('sf-canvas-viewport-change', placeControls)
+    }
+  }, [selected, videoEngaged, canvasInteracting, dragging, data.outputUrl, textExpanded])
   const sourceVideoAsset = editor.sourceVideoAssetsByNode.get(id)
   const sourceVideoEdgeId = editor.sourceVideoEdgesByNode.get(id)
   const progress = Math.max(0, Math.min(100, Number(data.run_state?.progress) || 0))
@@ -4884,6 +5312,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   /* 不编辑时，写了 Markdown（标题 / 列表 / 加粗）的文本节点显示渲染效果，双击进入编辑看源码。
      带 @ 素材、参考图的照旧显示原文（要保留能点的参考图胶囊） */
   const promptSource = String(data.prompt || '')
+  const splitMode = useMemo(() => isPrompt && showEditor && !data.workspace_script && storyboardMode(promptSource),
+    [isPrompt, showEditor, data.workspace_script, promptSource])
   const markdownPreview =
     isPrompt && !promptEditable && !data.workspace_script &&
     !promptSource.includes('@') && !readPromptReferenceLayout(data).length &&
@@ -4891,7 +5321,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     TEXT_MARKDOWN_HINT.test(promptSource)
       ? renderTextPreview(promptSource)
       : ''
-  const generationBlocked = generationBusy
+  const modelAction = isWorkspaceProjection || isLocalAsset || data.nodeType === 'comfyui' ? 'ready' : modelState
+  const generationBlocked = generationBusy || modelAction === 'loading'
   const generationKind =
     data.nodeType === 'video_generation'
       ? '视频'
@@ -4904,6 +5335,12 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     ['succeeded', 'reused'].includes(storedStatus) || (isProjectAsset && Boolean(data.previewUrl))
   const generationAction = isCharacterSwap ? (hasGeneratedResult ? '重新替换角色' : '替换角色')
     : `${hasGeneratedResult ? '重新生成' : '生成'}${generationKind}`
+  const sendLabel = isLocalAsset ? '完成编辑' : generationBusy ? '生成任务进行中'
+    : modelAction === 'loading' ? '正在加载模型'
+    : modelAction === 'configure' ? `配置${generationKind}模型`
+    : modelAction === 'retry' ? `重试加载${generationKind}模型`
+    : modelAction === 'choose' ? `选择${generationKind}模型`
+    : generationAction
   const isMediaComposer =
     data.nodeType === 'image_generation' ||
     data.nodeType === 'video_generation' ||
@@ -4963,9 +5400,9 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     data.nodeType === 'audio_generation' || data.asset_kind === 'audio'
   const composerWorkflows =
     data.nodeType === 'image_generation'
-      ? editor.comfyWorkflows.filter((workflow) => workflow.output_type === 'image')
+      ? workflows?.filter((workflow) => workflow.output_type === 'image') || []
       : data.nodeType === 'video_generation'
-        ? editor.comfyWorkflows.filter((workflow) => workflow.output_type === 'video')
+        ? workflows?.filter((workflow) => workflow.output_type === 'video') || []
         : []
   const mediaPrompt = String(
     data.mediaPrompt || data.run_state?.result_prompt || data.prompt || '',
@@ -4985,7 +5422,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   )
   /* grsai gpt-image 这类模型不按档位出图：档位换成「自动尺寸」 */
   const composerSizeByModel = useSizeDecidedByModel(
-    String(data.model_str || ''),
+    generationPickerValue(data),
     (isProjectAsset || data.nodeType === 'image_generation') && data.execution_engine !== 'comfyui',
   )
   const composerQualityLabel =
@@ -4995,6 +5432,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
         ? SIZE_BY_MODEL_LABEL
         : composerQuality
   const composerDuration = Number(data.params?.duration || 5)
+  const audioSource = selected ? videoAudioSource(data, editor) : ''
+  const audioLabel = audioSource || `生成音频已${data.params?.generate_audio ? '开启' : '关闭'}`
   const mediaRatio = nodeAspectRatio(data)
   const ratioParts = mediaRatio.split('/').map((part) => Number(part.trim()))
   const ratioValue =
@@ -5026,6 +5465,9 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
 
   useEffect(() => {
     setVideoEngaged(false)
+    videoPausedByUser.current = false
+    setMediaDuration(0)
+    setMediaTime(0)
     frozenFrameRef.current = ''
     setFrozenFrame('')
     setPosterFailed(false)
@@ -5087,6 +5529,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   async function togglePlayback() {
     const video = videoRef.current
     if (!video || canvasInteracting || dragging) return
+    videoPausedByUser.current = !video.paused
     if (video.paused) {
       if (video.ended) {
         video.currentTime = 0
@@ -5106,6 +5549,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     if (
       !video ||
       !data.outputUrl ||
+      videoPausedByUser.current ||
       canvasInteracting ||
       dragging ||
       videoPreviewLocked
@@ -5140,7 +5584,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
 
   function leaveVideoPreview() {
     hoveredRef.current = false
-    if (selected) return
+    if (selected || videoRef.current?.parentElement?.contains(document.activeElement)) return
+    videoPausedByUser.current = false
     const video = videoRef.current
     if (!video) return
     video.pause()
@@ -5155,6 +5600,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     if (!selected) {
       editor.selectNode(id)
       setVideoEngaged(true)
+      videoPausedByUser.current = false
       video.muted = muted
       if (video.paused) {
         window.dispatchEvent(
@@ -5225,7 +5671,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   }, [muted, videoPreviewLocked])
 
   useEffect(() => {
-    if (selected || hoveredRef.current || !data.outputUrl) return
+    if (selected || hoveredRef.current || !data.outputUrl || videoRef.current?.parentElement?.contains(document.activeElement)) return
+    videoPausedByUser.current = false
     const video = videoRef.current
     if (!video) return
     video.pause()
@@ -5235,7 +5682,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
 
   useEffect(() => {
     if (!selected && !hoveredRef.current) return
-    if (canvasInteracting || dragging) return
+    if (canvasInteracting || dragging || videoPausedByUser.current) return
     const video = videoRef.current
     if (!video) return
     video.muted = muted
@@ -5253,13 +5700,18 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     videoEngaged,
   ])
 
-  function seekMedia(event: ReactPointerEvent<HTMLDivElement>) {
+  function inspectVideoTime(seconds: number) {
     const video = videoRef.current
     if (!video || !Number.isFinite(video.duration) || video.duration <= 0) return
-    const rect = event.currentTarget.getBoundingClientRect()
-    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
-    video.currentTime = ratio * video.duration
+    videoPausedByUser.current = true
+    video.pause()
+    video.currentTime = Math.min(video.duration, Math.max(0, seconds))
     setMediaTime(video.currentTime)
+  }
+
+  function seekMedia(event: ReactPointerEvent<HTMLDivElement>) {
+    const rect = event.currentTarget.getBoundingClientRect()
+    if (rect.width) inspectVideoTime(((event.clientX - rect.left) / rect.width) * mediaDuration)
   }
 
   async function toggleAudioPlayback() {
@@ -5314,7 +5766,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   const visibleDownstream = editor.downstream.slice(0, 3)
   const overflowDownstream = editor.downstream.slice(3)
 
-  function removeComposerReference(asset: Asset) {
+  function removeComposerReference(asset: Asset, edgeId = editor.referenceEdgesByNode.get(id)?.get(asset.id)) {
     const nextLayout = readPromptReferenceLayout(data).filter(
       (item) => item.assetId !== asset.id,
     )
@@ -5322,9 +5774,19 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
       prompt_reference_layout_version: PROMPT_REFERENCE_LAYOUT_VERSION,
       prompt_reference_layout: nextLayout,
     })
-    const edgeId = editor.referenceEdgesByNode.get(id)?.get(asset.id) || ''
     if (edgeId) editor.removeReference(edgeId)
   }
+
+  function openReference(asset: Asset) {
+    if (asset.type === 'audio') return
+    editor.openMedia(
+      mediaUrl(asset.url || asset.thumbnail_url),
+      asset.title || (asset.type === 'video' ? '参考视频' : '参考图'),
+      asset.type === 'video' ? 'video' : 'image',
+    )
+  }
+
+  const { frameSlots, references } = videoInputs(id, data, editor, referenceAssets)
 
   if (data.workspace_script) {
     const counts = (data.script_counts || {}) as Record<string, number>
@@ -5416,6 +5878,43 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
       </div>
     )
   }
+
+  const textOutputs = isPrompt && showEditor && !data.workspace_script && !promptEmpty && (
+    <div className="sf-text-outputs nodrag nowheel" data-canvas-no-drag aria-label="节点连接关系"
+      onPointerDown={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()} onClick={e => e.stopPropagation()}
+      onKeyDown={e => {
+        const picker = e.currentTarget.querySelector<HTMLButtonElement>('[aria-expanded="true"]')
+        if (!picker) return
+        e.stopPropagation()
+        if (e.key === 'Escape') {
+          picker.click()
+          picker.focus({ preventScroll: true })
+        }
+      }}>
+      {editor.downstream.length > 1 ? (
+        <ChipSelect dark value="" title="查看下游节点" placeholder={`已连接 ${editor.downstream.length}`}
+          options={editor.downstream.map(item => ({
+            value: item.id, label: `${MENU_LABEL[item.type] || TYPE_LABEL[item.type]} · ${item.label}`,
+          }))}
+          menuWidth={260} menuMaxHeight={280} onChange={editor.focusNode} />
+      ) : editor.downstream.map(item => (
+        <button type="button" key={item.id} className="is-linked" title={`查看 ${item.label}`} onClick={() => editor.focusNode(item.id)}>
+          {nodeIcon(item.type, 14)}<span>{item.label}</span>
+        </button>
+      ))}
+      {splitMode && (
+        <button type="button" className="is-split" aria-label={splitMode === 'dialogue' ? '按台词拆镜' : '按镜头创建视频节点'}
+          title={splitMode === 'dialogue' ? '按台词拆镜，先核对说话人和时长' : '预览分镜，按镜头创建独立的视频节点'}
+          onClick={() => editor.openStoryboard(id)}>拆镜</button>
+      )}
+      {(['image_generation', 'video_generation', 'audio_generation'] as const).map(type => {
+        if (editor.downstream.some(item => item.type === type)) return null
+        const label = type === 'image_generation' ? '图片' : type === 'video_generation' ? '视频' : '音乐'
+        return <button type="button" key={type} aria-label={'连接' + label} title={'连接' + label + '节点，自动引用正文'}
+          onClick={() => editor.addTextOutput(id, type)}>{nodeIcon(type, 14)}{label}</button>
+      })}
+    </div>
+  )
 
   return (
     <div
@@ -5582,7 +6081,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
         )
         return (
           <div
-            className="sh-node-toolbar nodrag nowheel"
+            className="sh-node-toolbar sh-video-toolbar nodrag nowheel"
             role="toolbar"
             aria-label={isVideoNode ? '视频工具' : '图片工具'}
             data-canvas-no-drag
@@ -5593,15 +6092,15 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
           >
             {isVideoNode ? (
               <>
-                {/* 外面只留最常用的 3 项（剪辑、截取当前帧、用尾帧接下一镜），其余收进「更多」下拉 */}
+                <button type="button" title="在当前帧标记口型、角色或场景问题" aria-label="审片标记"
+                  onClick={() => emitNodeAction({ id, action: 'marks', time: videoRef.current?.currentTime || 0 })}>
+                  <Flag size={15} /><span className="lb">审片标记</span>
+                </button>
                 <button type="button" title={ffTrim || '剪辑'} aria-label="剪辑" disabled={!!ffTrim} onClick={() => emitNodeAction({ id, action: 'trim', time: videoRef.current?.currentTime || 0 })}>
                   <Scissors size={15} /><span className="lb">剪辑</span>
                 </button>
-                <button type="button" title={ffFrame || '截取当前帧'} aria-label="截取当前帧" disabled={!!ffFrame} onClick={() => {
-                  const src = String(data.outputUrl || '')
-                  if (src) void editor.captureVideoFrame(id, src, videoRef.current?.currentTime || 0)
-                }}>
-                  <Camera size={15} /><span className="lb">截取当前帧</span>
+                <button type="button" title={ffFrame || '截取当前帧'} aria-label="截取当前帧" disabled={capturing || !!ffFrame} onClick={() => void captureFrame()}>
+                  {capturing ? <span className="sf-spin" /> : <Camera size={15} />}<span className="lb">截取当前帧</span>
                 </button>
                 {tool('next-shot', '用尾帧接下一镜', <StepForward size={15} />)}
               </>
@@ -5715,7 +6214,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   key={item.id}
                   type="button"
                   onClick={() => editor.focusNode(item.id)}
-                  title={`查看 ${item.label}`}
+                  title={connectedNodeTitle(item)}
                 >
                   {nodeIcon(item.type, 11)}
                   {item.label}
@@ -5733,7 +6232,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                         key={item.id}
                         type="button"
                         onClick={() => editor.focusNode(item.id)}
-                        title={`查看 ${item.label}`}
+                        title={connectedNodeTitle(item)}
                       >
                         {nodeIcon(item.type, 11)}
                         {item.label}
@@ -5752,7 +6251,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   key={item.id}
                   type="button"
                   onClick={() => editor.focusNode(item.id)}
-                  title={`查看 ${item.label}`}
+                  title={connectedNodeTitle(item)}
                 >
                   {nodeIcon(item.type, 11)}
                   {item.label}
@@ -5770,7 +6269,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                         key={item.id}
                         type="button"
                         onClick={() => editor.focusNode(item.id)}
-                        title={`查看 ${item.label}`}
+                        title={connectedNodeTitle(item)}
                       >
                         {nodeIcon(item.type, 11)}
                         {item.label}
@@ -5797,7 +6296,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
           onKeyDown={textEditing ? (event) => {
             if (event.key === 'Escape' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
               event.stopPropagation()
-              setTextEditing(false)
+              setEditStart(null)
               ;(document.activeElement as HTMLElement | null)?.blur()
             }
           } : undefined}
@@ -5824,37 +6323,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
           {!data.workspace_script ? (
             <div className="sf-text-node-foot">
               <span aria-hidden="true">{promptSource.trim().length} 字</span>
-              {showEditor && !promptEmpty && (
-                <div className="sf-text-outputs nodrag nowheel" data-canvas-no-drag aria-label="节点连接关系"
-                  onPointerDown={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()} onClick={e => e.stopPropagation()}
-                  onKeyDown={e => {
-                    const picker = e.currentTarget.querySelector<HTMLButtonElement>('[aria-expanded="true"]')
-                    if (!picker) return
-                    e.stopPropagation()
-                    if (e.key === 'Escape') {
-                      picker.click()
-                      picker.focus({ preventScroll: true })
-                    }
-                  }}>
-                  {editor.downstream.length > 1 ? (
-                    <ChipSelect dark value="" title="查看下游节点" placeholder={`已连接 ${editor.downstream.length}`}
-                      options={editor.downstream.map(item => ({
-                        value: item.id, label: `${MENU_LABEL[item.type] || TYPE_LABEL[item.type]} · ${item.label}`,
-                      }))}
-                      menuWidth={260} menuMaxHeight={280} onChange={editor.focusNode} />
-                  ) : editor.downstream.map(item => (
-                    <button type="button" key={item.id} className="is-linked" title={`查看 ${item.label}`} onClick={() => editor.focusNode(item.id)}>
-                      {nodeIcon(item.type, 14)}<span>{item.label}</span>
-                    </button>
-                  ))}
-                  {(['video_generation', 'audio_generation'] as const).map(type => {
-                    if (editor.downstream.some(item => item.type === type)) return null
-                    const label = type === 'video_generation' ? '视频' : '音乐'
-                    return <button type="button" key={type} aria-label={'连接' + label} title={'连接' + label + '节点，自动引用正文'}
-                      onClick={() => editor.addTextOutput(id, type)}>{nodeIcon(type, 14)}{label}</button>
-                  })}
-                </div>
-              )}
+              {!dockTextOutputs && textOutputs}
             </div>
           ) : null}
         </div>
@@ -5862,6 +6331,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
       {isPrompt && (
         <CanvasTextTools
           nodeId={id} setPending={editor.setTextPending}
+          outputs={dockTextOutputs && textOutputs}
           expanded={textExpanded} setExpanded={setTextExpanded}
           projectId={editor.projectId} active={showEditor} empty={promptEmpty && !promptEditable}
           source={promptSource} model={data.model_str || ''}
@@ -5873,7 +6343,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
           }}
           onAdopt={text => {
             editor.updateNode(id, { prompt: text, source_prompt: promptSource || text, optimization_status: promptSource ? 'optimized' : 'original' })
-            setTextEditing(false)
+            setEditStart(null)
           }}
           onRestore={optimized ? () => editor.restorePrompt(id) : undefined}
           getPolishContext={() => editor.textPolishContext(id)}
@@ -5975,7 +6445,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
               需重新生成
             </button>
           ) : null}
-          {data.nodeType === 'image_generation' && data.run_state?.stage === '视频截帧' && (
+          {isCapturedFrame(data) && (
             <button
               type="button"
               className="sf-node-next-shot nodrag"
@@ -5996,6 +6466,9 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
           style={{ aspectRatio: mediaRatio }}
           onMouseEnter={enterVideoPreview}
           onMouseLeave={leaveVideoPreview}
+          onBlur={event => {
+            if (!hoveredRef.current && !event.currentTarget.contains(event.relatedTarget)) leaveVideoPreview()
+          }}
         >
           {selected || videoEngaged || posterFailed ? (
             <>
@@ -6037,9 +6510,27 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   className="sf-node-video-track"
                   role="slider"
                   aria-label="视频进度"
+                  data-frame-time={!mediaPlaying && mediaTime > 0 ? formatFrameTime(mediaTime) : undefined}
+                  title="拖动查看画面，方向键微调 0.1 秒，Shift + 方向键移动 1 秒"
+                  tabIndex={0}
                   aria-valuemin={0}
-                  aria-valuemax={Math.round(mediaDuration)}
-                  aria-valuenow={Math.round(mediaTime)}
+                  aria-valuemax={Number(mediaDuration.toFixed(1))}
+                  aria-valuenow={Number(mediaTime.toFixed(1))}
+                  aria-valuetext={mediaTime.toFixed(2) + ' 秒'}
+                  onKeyDown={event => {
+                    const step = event.shiftKey ? 1 : 0.1
+                    const time = videoRef.current?.currentTime ?? mediaTime
+                    switch (event.key) {
+                      case 'ArrowRight': case 'ArrowUp': inspectVideoTime(time + step); break
+                      case 'ArrowLeft': case 'ArrowDown': inspectVideoTime(time - step); break
+                      case 'Home': inspectVideoTime(0); break
+                      case 'End': inspectVideoTime(mediaDuration); break
+                      case ' ': void togglePlayback(); break
+                      default: return
+                    }
+                    event.stopPropagation()
+                    event.preventDefault()
+                  }}
                   onPointerDown={(event) => {
                     event.stopPropagation()
                     event.currentTarget.setPointerCapture(event.pointerId)
@@ -6120,6 +6611,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                       }
                     }}
                     onKeyDown={(event) => {
+                      if (event.key.startsWith('Arrow') || event.key === 'Home' || event.key === 'End') event.stopPropagation()
                       if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
                         event.preventDefault()
                         changeVolume((muted ? 0 : volume) - 0.05)
@@ -6280,7 +6772,10 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
           className={`sf-node-placeholder nowheel${status === 'running' ? ' running' : ''}`}
           style={{ aspectRatio: mediaRatio }}
         >
-          {!dynamic && (
+          {!dynamic && !waitingForRun && (data.nodeType === 'video_generation' && status === 'idle'
+            && !isWorkspaceProjection && !hasUpstreamText && promptSource.trim() && !promptSource.includes('<d>')
+            ? <CanvasVideoDraft data={data} />
+            : (
             <div className={`sf-node-placeholder-center${data.nodeType === 'project_asset' && data.project_asset_id ? ' cv-asset-empty' : ''}`}>
                 <span className="sf-node-placeholder-icon">{data.nodeType === 'project_asset' && data.project_asset_id
                   ? data.asset_kind === 'character' ? <LcUserRound size={22} /> : data.asset_kind === 'scene' ? <LcMountain size={22} /> : <LcPackage size={22} />
@@ -6289,7 +6784,9 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   status === 'pending' || status === 'queued' ? <em>{statusText(status)}</em>
                     : status === 'failed' ? null
                     : <em className="cv-empty-hint">{hasUpstreamText
-                      ? '已引用上游文本，可直接生成视频'
+                      ? data.nodeType === 'image_generation' ? '已引用上游文本，可直接生成图片' : '已引用上游文本，可直接生成视频'
+                      : data.nodeType === 'video_generation' && String(data.prompt || '').trim()
+                      ? `${composerDuration} 秒 · 视频待生成`
                       : selected
                       ? `在下方输入${data.nodeType === 'image_generation' ? '画面' : '视频'}描述，或把参考图拖到这里`
                       : data.nodeType === 'video_generation' ? '选中后设置镜头、时长和声音'
@@ -6343,7 +6840,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                 ) : null}
                 </>}
             </div>
-          )}
+          ))}
           {status === 'failed' && !dynamic ? (
             <CanvasNodeFailure
               error={String(data.run_state?.error || data.run_state?.blocking_reason || data.last_failure?.error || '')}
@@ -6372,18 +6869,18 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
           ) : null}
         </div>
       )}
-      {!isGroup && (hasMedia || mediaNode) && dynamic ? (
+      {!isGroup && (hasMedia || mediaNode) && (dynamic || waitingForRun) ? (
         <div className="sf-node-generation-overlay nodrag">
           <div className="sf-node-generation-status" role="status">
             <b>{stage || statusText(status)}</b>
-            {showProgress && progress > 0 && <small>{Math.round(progress)}%</small>}
-            <ElapsedClock startedAt={data.run_state?.started_at} />
+            {dynamic && showProgress && progress > 0 && <small>{Math.round(progress)}%</small>}
+            {dynamic && <ElapsedClock startedAt={data.run_state?.started_at} />}
           </div>
-          <div className="sf-node-generation-track" aria-hidden="true">
+          {dynamic && <div className="sf-node-generation-track" aria-hidden="true">
             {showProgress && progress > 0
               ? <span className="is-determinate" style={{ transform: `scaleX(${progress / 100})` }} />
               : <span className="indeterminate" />}
-          </div>
+          </div>}
           <button
             type="button"
             aria-label="停止生成"
@@ -6424,7 +6921,13 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   ? '项目素材编辑器'
                   : '图像生成编辑器'
             }
-            onPointerDown={(event) => event.stopPropagation()}
+            onPointerDown={(event) => {
+              event.stopPropagation()
+              // 收起时按钮拿到焦点会撑高输入框，松手已不在原按钮上。编辑中则保留正常失焦保存。
+              if ((event.target as Element).closest('button') && !event.currentTarget.matches(':focus-within')) {
+                event.preventDefault()
+              }
+            }}
             onClick={(event) => event.stopPropagation()}
           >
             <span className="sf-node-composer-grip" aria-hidden="true" />
@@ -6432,7 +6935,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
               <div className="sf-node-composer-aux">
                 <div className="sf-node-composer-media">
                   {/* 11-26：工作台同步来的片段（workspace_id）首尾帧连线不会保存、出片也不用，不显示这两个槽 */}
-                  {data.nodeType === 'video_generation' && !isProjectAsset && !isWorkspaceProjection && !isCharacterSwap ? (
+                  {frameSlots.length ? (
                     <div className="sf-node-frame-inputs" aria-label="首尾帧输入">
                       <input type="file" ref={frameInputRef} accept="image/png,image/jpeg,image/webp,image/gif" hidden
                         onChange={event => {
@@ -6441,18 +6944,28 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                           if (role === 'first_frame' || role === 'tail_frame') editor.importFrame(id, input.files, role)
                           input.value = ''
                         }} />
-                      {(['first_frame', 'tail_frame'] as const).map(role => {
+                      {frameSlots.map(({ role, source, asset }) => {
                         const label = railRoleLabels[role]
-                        const source = editor.upstream.find(item => item.role === role) ||
-                          (role === 'first_frame' && editor.upstream.find(item => item.role === 'continuity'))
                         const continuity = source && source.role === 'continuity'
                         const action = source ? `定位${continuity ? '接戏视频' : label} ${source.label}` : `上传${label}`
                         return source ? (
-                          <button type="button" key={role} className="sf-node-frame-slot is-linked" data-canvas-input-role={role}
-                            data-ro-ok title={action} aria-label={action}
-                            onClick={() => editor.focusNode(source.id)}>
-                            <IconCheck size={12} /><span>{continuity ? '接戏' : label}</span>
-                          </button>
+                          <div key={role} className="sf-node-frame-link" data-canvas-input-role={role}>
+                            {asset && <div className="sf-node-composer-refs">
+                              <ReferenceTray assets={[asset]} onOpen={openReference}
+                                onMention={asset.type === 'image' ? image => composerPromptRef.current?.insertConnectedReference(image) : undefined} />
+                            </div>}
+                            <button type="button" className="sf-node-frame-slot is-linked"
+                              data-ro-ok title={action} aria-label={action}
+                              onClick={() => editor.focusNode(source.id)}>
+                              <span>{continuity ? '接戏' : label}</span>
+                            </button>
+                            <button type="button" className="sf-node-frame-disconnect"
+                              aria-label={`断开${continuity ? '接戏视频' : label} ${source.label}`}
+                              title="断开连线，保留源节点" onPointerDown={event => event.preventDefault()}
+                              onClick={() => asset ? removeComposerReference(asset, source.edgeId) : editor.removeReference(source.edgeId)}>
+                              <IconClose size={11} />
+                            </button>
+                          </div>
                         ) : (
                           <button type="button" key={role} className="sf-node-frame-slot" data-canvas-input-role={role}
                             aria-label={action} title={`${label}：点击上传、拖入图片或连接图片节点`}
@@ -6481,16 +6994,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   {!isWorkspaceProjection && !isProjectAsset ? (
                     <div className="sf-node-composer-refs">
                     <ReferenceTray
-                      assets={referenceAssets}
-                      onOpen={(asset) => {
-                        if (asset.type === 'audio') return
-                        editor.openMedia(
-                          mediaUrl(asset.url || asset.thumbnail_url),
-                          asset.title ||
-                            (asset.type === 'video' ? '参考视频' : '参考图'),
-                          asset.type === 'video' ? 'video' : 'image',
-                        )
-                      }}
+                      assets={references}
+                      onOpen={openReference}
                       onRemove={removeComposerReference}
                       onMention={isCharacterSwap
                         ? undefined
@@ -6543,6 +7048,13 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   ) : null}
                 </div>
                 <div className="sf-node-composer-aux-actions">
+                  {frameSlots.length > 0 && !isV2V && (
+                    <button type="button" className="sf-plan-next-shot" aria-label="新建下一镜" aria-haspopup="dialog"
+                      title="新建下一镜 · 接动作、反打、换场或空镜" onClick={() =>
+                        editor.planNextShot(id, durationPresets(data.execution_engine === 'comfyui' ? undefined : videoSpecs.duration))}>
+                      <StepForward size={14} /><span>下一镜</span>
+                    </button>
+                  )}
                   {h3Video ? (
                     <div className="sf-node-prompt-language" role="group" aria-label="提示词语言">
                       <button type="button" aria-pressed={!showEnglish} onClick={() => setEnglishWorkflow(undefined)}>
@@ -6568,6 +7080,20 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                       )}
                     </button>
                   ) : null}
+                  {optimized && data.optimization_status === 'optimized' && !h3Video && !isWorkspaceProjection && (
+                    <button type="button" className="sf-node-composer-textsize" aria-label="恢复原文"
+                      title="恢复 AI 优化前的提示词" disabled={optimizing} onClick={() => editor.restorePrompt(id)}>
+                      <IconUndo size={14} />
+                    </button>
+                  )}
+                  {isProjectAsset || (textExpanded && !isWorkspaceProjection && !isCharacterSwap && data.nodeType !== 'comfyui') ? (
+                    <button type="button" className="sf-node-composer-textsize" aria-haspopup="dialog"
+                      aria-label={isProjectAsset ? '编辑素材详情' : '完整编辑'}
+                      title={isProjectAsset ? '编辑素材详情' : '完整编辑提示词与参数'}
+                      onClick={() => editor.expandNode(id)}>
+                      <Maximize2 size={14} />
+                    </button>
+                  ) : null}
                   {!isCharacterSwap ? <button
                     type="button"
                     className="sf-node-composer-textsize"
@@ -6581,6 +7107,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                 </div>
               </div>
             ) : null}
+            {frameSlots.length > 0 && <VideoShotSummary id={id} data={data} editor={editor} />}
             {hasUpstreamText ? (
               <div className="sf-composer-text-sources nowheel" role="group" aria-label="生成时引用的文本">
                 {editor.textSources.map(item => (
@@ -6643,7 +7170,9 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   hasUpstreamText
                     ? data.nodeType === 'audio_generation'
                       ? '补充曲风、配器或节奏（选填）'
-                      : '补充镜头运动、节奏或声音（选填）'
+                      : data.nodeType === 'image_generation'
+                        ? '补充构图、光线或画面风格（选填）'
+                        : '补充镜头运动、节奏或声音（选填）'
                     : data.nodeType === 'project_asset'
                       ? '描述这个项目素材的画面和用途'
                     : data.nodeType === 'audio_generation'
@@ -6696,32 +7225,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
               />
             </div> : null}
             {candidate && !h3Video ? (
-              <div className="sf-node-composer-optimizer" aria-label="提示词优化结果">
-                <div className="sf-node-optimizer-head">
-                  <span>优化结果</span>
-                  <span>{candidate.mock ? '本地规则' : 'AI'}</span>
-                </div>
-                <textarea
-                  className="sf-node-prompt-input nodrag nowheel"
-                  aria-label="优化后的提示词"
-                  value={candidate.prompt}
-                  onChange={(event) => editor.updateCandidate(event.target.value)}
-                  onPointerDown={(event) => event.stopPropagation()}
-                />
-                <div className="sf-node-editor-actions">
-                  <button type="button" onClick={editor.discardCandidate}>
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    className="primary"
-                    onClick={() => editor.adoptCandidate(id)}
-                    disabled={!candidate.prompt.trim()}
-                  >
-                    采用
-                  </button>
-                </div>
-              </div>
+              <PromptSuggestion candidate={candidate} data={data} editor={editor} />
             ) : null}
             {!isProjectAsset && !isWorkspaceProjection ? (
               <input
@@ -6744,8 +7248,13 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                     {!isLocalAsset && ['image_generation', 'video_generation', 'audio_generation', 'project_asset'].includes(
                       data.nodeType,
                     ) ? (
-                      <div className="sf-node-composer-model">
+                      <div className="sf-node-composer-model" ref={modelPickerRef}>
                         <ModelPicker
+                          key={modelRevision}
+                          preserveUnavailable
+                          extraWorkflowStatus={isWorkspaceProjection || data.nodeType === 'audio_generation' ? undefined : workflowStatus}
+                          onReadinessChange={isWorkspaceProjection ? undefined : setModelState}
+                          onSpecs={data.nodeType === 'video_generation' ? setVideoSpecs : undefined}
                           scene={isProjectAsset ? 'image_generation' : data.nodeType}
                           value={generationPickerValue(data)}
                           onChange={(modelStr) =>
@@ -6754,10 +7263,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                               generationPickerPatch(modelStr, composerWorkflows),
                             )
                           }
-                          autoDefault={
-                            !isWorkspaceProjection && data.nodeType !== 'audio_generation' &&
-                            data.execution_engine !== 'comfyui'
-                          }
+                          autoDefault={isWorkspaceProjection || data.nodeType === 'audio_generation' ? false : 'scene'}
                           modelFilter={
                             data.nodeType === 'audio_generation'
                               ? (model) =>
@@ -6808,7 +7314,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                           <button
                             type="button"
                             className={`sf-node-composer-param${quickSettings === 'timing' ? ' open' : ''}`}
-                            aria-label={`视频时长 ${composerDuration} 秒`}
+                            aria-label={`视频时长 ${composerDuration} 秒，${audioLabel}`}
+                            title={`视频时长与声音 · ${audioLabel}`}
                             aria-expanded={quickSettings === 'timing'}
                             onClick={() => {
                               setSettingsOpen(false)
@@ -6818,6 +7325,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                             }}
                           >
                             <span>{composerDuration}s</span>
+                            {audioSource ? <AudioLines size={12} /> : data.params?.generate_audio ? <IconVolume size={12} /> : <IconVolumeOff size={12} />}
                             <IconChevron size={10} />
                           </button>
                         ) : null}
@@ -6860,26 +7368,23 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   <button
                     type="button"
                     className="sf-node-composer-send"
+                    data-model-action={modelAction}
                     disabled={generationBlocked}
-                    aria-label={
-                      isLocalAsset ? '完成编辑' : generationBlocked
-                          ? '生成任务进行中'
-                          : generationAction
-                    }
-                    title={
-                      isLocalAsset ? '完成编辑' : generationBlocked
-                          ? '生成任务进行中'
-                          : generationAction
-                    }
+                    aria-label={sendLabel}
+                    title={sendLabel}
                     onClick={() => {
-                      if (isLocalAsset) {
-                        editor.clearSelection()
-                        return
-                      }
+                      if (isLocalAsset) return editor.clearSelection()
+                      if (modelAction === 'configure') return openSettings('models')
+                      if (modelAction === 'retry') return void window.dispatchEvent(new Event(REFRESH_MODELS_EVENT))
+                      if (modelAction === 'choose') return modelPickerRef.current?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')?.click()
                       editor.requestNodeGeneration(id, hasGeneratedResult)
                     }}
                   >
-                      {isLocalAsset ? <IconCheck size={16} /> : <IconArrowUp size={16} />}
+                    {isLocalAsset ? <IconCheck size={16} /> : generationBlocked ? <span className="sf-spin" />
+                      : modelAction === 'configure' ? <IconGear size={16} />
+                      : modelAction === 'retry' ? <IconRefresh size={16} />
+                      : modelAction === 'choose' ? <IconChevron size={16} />
+                      : <IconArrowUp size={16} />}
                   </button>
               </div>
               {quickSettings &&
@@ -6905,6 +7410,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                     id={id}
                     data={isProjectAsset ? { ...data, nodeType: 'image_generation' } : data}
                     editor={editor}
+                    videoSpecs={data.execution_engine !== 'comfyui' ? videoSpecs : undefined}
                     hideModel
                     sections={
                       quickSettings === 'format'
@@ -7043,6 +7549,51 @@ type InlineSettingSection =
   | 'duration'
   | 'audio'
 
+function VoiceInputSettings({ id, data, editor }: { id: string; data: FlowData; editor: CanvasEditorActions }) {
+  const inputs = editor.upstream.filter(isAudioInput)
+  if (!inputs.length) return null
+  const actors = shotVoiceActors(data, editor.textSources.map(item => item.text))
+  const assigned = inputs.filter(item => item.role === 'voice_reference')
+  const mode = data.params?.audio_mode
+  const muted = mode === 'silent' || mode === 'singing' || data.params?.generate_audio === false
+  const problem = assigned.some(item => !actors.includes(item.voiceActor || '')) ? '台词已变，请重新选择角色'
+    : assigned.length && assigned.length < inputs.length ? '角色音色与演唱不能混用，请分别指定角色'
+    : assigned.length && data.execution_engine !== 'comfyui' && actors.length > 1 ? '多人音色请拆镜或选用 H3 工作流'
+    : ''
+  return (
+    <div className="sf-voice-inputs">
+      {inputs.map(item => (
+        <div key={item.edgeId} className="sf-voice-input-row">
+          <div>
+            {item.audioUrl && <VoicePlayButton url={item.audioUrl} label={item.label} stopOnUnmount />}
+            <span title={item.label}>{item.label}</span>
+          </div>
+          <select aria-label={'音频用途 ' + item.label} value={item.voiceActor || ''}
+            onChange={event => editor.setVoiceActor(item.edgeId, event.target.value)}>
+            <option value="">演唱或伴奏</option>
+            {item.voiceActor && !actors.includes(item.voiceActor) && (
+              <option value={item.voiceActor}>{item.voiceActor} · 待核对</option>
+            )}
+            {actors.map(actor => (
+              <option key={actor} value={actor} disabled={assigned.some(other => other.edgeId !== item.edgeId && other.voiceActor === actor)}>
+                {actor} · 音色
+              </option>
+            ))}
+          </select>
+        </div>
+      ))}
+      <small className={problem ? 'warning' : ''}>
+        {problem || (assigned.length ? '只借音色，按本镜台词发声' : actors.length ? '选角色可只借音色，保留本镜台词' : '用「角色名：台词」指定音色归属')}
+      </small>
+      {assigned.length > 0 && muted && (
+        <button type="button" onClick={() => editor.updateNode(id, { params: {
+          ...data.params, generate_audio: true, audio_mode: mode === 'voiceover' ? 'voiceover' : 'dialogue',
+        } })}>开启台词声音</button>
+      )}
+    </div>
+  )
+}
+
 function NodeInlineSettings({
   id,
   data,
@@ -7050,6 +7601,7 @@ function NodeInlineSettings({
   compact = false,
   hideModel = false,
   sections,
+  videoSpecs,
 }: {
   id: string
   data: FlowData
@@ -7057,8 +7609,20 @@ function NodeInlineSettings({
   compact?: boolean
   hideModel?: boolean
   sections?: InlineSettingSection[]
+  videoSpecs?: Record<string, string[] | number[]>
 }) {
   const params = data.params || {}
+  const durations = durationPresets(videoSpecs?.duration)
+  function presetHint(field: 'ratio' | 'resolution', fallback: string) {
+    const choices = videoSpecs?.[field]
+    const value = String(params[field] || fallback).toLowerCase()
+    if (choices?.length && !choices.some(item => String(item).toLowerCase() === value)) {
+      return `模型预设 ${choices.join(' / ')}`
+    }
+  }
+  const audioSource = videoAudioSource(data, editor)
+  const autoVoice = audioSource === '声音由工作流控制' && params.audio_mode !== 'silent' &&
+    (Boolean(params.speaker) || editor.upstream.some(item => item.role === 'continuity'))
   const imageWorkflows = editor.comfyWorkflows.filter(
     (workflow) => workflow.output_type === 'image',
   )
@@ -7068,12 +7632,12 @@ function NodeInlineSettings({
   const shows = (section: InlineSettingSection) =>
     !sections || sections.includes(section)
   const sizeByModel = useSizeDecidedByModel(
-    String(data.model_str || ''),
+    generationPickerValue(data),
     data.nodeType === 'image_generation' && data.execution_engine !== 'comfyui' && shows('size'),
   )
   /* B1（打磨 4）：清晰度下面标实际像素，跟着画幅变 */
   const sizePx = useImageSizePixels(
-    String(data.model_str || ''),
+    generationPickerValue(data),
     data.nodeType === 'image_generation' && data.execution_engine !== 'comfyui' && shows('size'),
   )
   const sizePxText = tierPixels(sizePx, String(params.size || '2K'), String(params.ratio || '9:16'))
@@ -7119,8 +7683,10 @@ function NodeInlineSettings({
           ) : shows('model') && !hideModel ? (
             <ParamSection title="模型">
               <ModelPicker
+                preserveUnavailable
                 scene="image_generation"
-                value={data.model_str || ''}
+                autoDefault={data.workspace_id ? false : 'scene'}
+                value={generationPickerValue(data)}
                 onChange={(modelStr) => editor.updateNode(id, { model_str: modelStr })}
                 dark
               />
@@ -7202,15 +7768,17 @@ function NodeInlineSettings({
           ) : shows('model') && !hideModel ? (
             <ParamSection title="模型">
               <ModelPicker
+                preserveUnavailable
                 scene="video_generation"
-                value={data.model_str || ''}
+                autoDefault={data.workspace_id ? false : 'scene'}
+                value={generationPickerValue(data)}
                 onChange={(modelStr) => editor.updateNode(id, { model_str: modelStr })}
                 dark
               />
             </ParamSection>
           ) : null}
           {shows('ratio') ? (
-            <ParamSection title="选择比例">
+            <ParamSection title="选择比例" hint={presetHint('ratio', '9:16')}>
               <ParamChoiceGrid
                 value={String(params.ratio || '9:16')}
                 options={[
@@ -7226,7 +7794,7 @@ function NodeInlineSettings({
             </ParamSection>
           ) : null}
           {shows('resolution') ? (
-            <ParamSection title="选择清晰度">
+            <ParamSection title="选择清晰度" hint={presetHint('resolution', '720p')}>
               <ParamSegments
                 value={String(params.resolution || '720p')}
                 options={[
@@ -7239,10 +7807,24 @@ function NodeInlineSettings({
             </ParamSection>
           ) : null}
           {shows('duration') ? (
-            <ParamSection title="选择视频时长">
+            <ParamSection title="选择视频时长" hint={durations.length
+              ? durations.includes(Number(params.duration || 5)) ? '模型预设' : '当前时长不在模型预设内'
+              : undefined}>
+              {durations.length > 0 && (
+                <div className="sf-video-duration-presets">
+                  {durations.map(seconds => (
+                    <button key={seconds} type="button" aria-label={`时长预设 ${seconds} 秒`}
+                      aria-pressed={Number(params.duration || 5) === seconds}
+                      onClick={() => editor.updateParam(id, 'duration', seconds)}>
+                      {seconds}s
+                    </button>
+                  ))}
+                </div>
+              )}
               <div className="sf-param-range">
                 <input
                   type="range"
+                  aria-label="视频时长（秒）"
                   min={2}
                   max={30}
                   step={1}
@@ -7256,15 +7838,18 @@ function NodeInlineSettings({
             </ParamSection>
           ) : null}
           {shows('audio') ? (
-            <ParamSection title="生成音频">
-              <ParamSegments
-                value={params.generate_audio ? 'on' : 'off'}
-                options={[
-                  { value: 'on', label: '开启' },
-                  { value: 'off', label: '关闭' },
-                ]}
-                onChange={(value) => editor.updateParam(id, 'generate_audio', value === 'on')}
-              />
+            <ParamSection title={autoVoice ? '自动引用音色' : audioSource || '生成音频'} hint={autoVoice ? audioSource : undefined}>
+              <VoiceInputSettings id={id} data={data} editor={editor} />
+              {(!audioSource || autoVoice) && (
+                <ParamSegments
+                  value={(autoVoice ? params.generate_audio !== false : params.generate_audio) ? 'on' : 'off'}
+                  options={[
+                    { value: 'on', label: '开启' },
+                    { value: 'off', label: '关闭' },
+                  ]}
+                  onChange={(value) => editor.updateParam(id, 'generate_audio', value === 'on')}
+                />
+              )}
             </ParamSection>
           ) : null}
         </>
@@ -7275,6 +7860,7 @@ function NodeInlineSettings({
           {!hideModel && (
             <ParamSection title="模型">
               <ModelPicker
+                preserveUnavailable
                 scene="audio_generation"
                 value={data.model_str || 'acemusic:acemusic/acestep-v1.5-turbo'}
                 onChange={(modelStr) => editor.updateNode(id, { model_str: modelStr })}
@@ -7616,7 +8202,7 @@ function ExpandedQuickSettings({
       : params.resolution || '720p',
   )
   const sizeByModel = useSizeDecidedByModel(
-    String(data.model_str || ''),
+    generationPickerValue(data),
     data.nodeType === 'image_generation' && engine !== 'comfyui',
   )
   const qualityLabel =
@@ -7641,6 +8227,8 @@ function ExpandedQuickSettings({
           scene="text_generation"
           value={data.model_str || ''}
           onChange={(modelStr) => editor.updateNode(id, { model_str: modelStr })}
+          autoDefault={false}
+          preserveUnavailable
           dark
         />
       </div>
@@ -7653,6 +8241,7 @@ function ExpandedQuickSettings({
       <div className="sf-node-expand-quick">
         <div className="sf-node-expand-model-picker">
           <ModelPicker
+            preserveUnavailable
             scene={
               data.nodeType === 'image_generation'
                 ? 'image_generation'
@@ -7662,7 +8251,7 @@ function ExpandedQuickSettings({
             onChange={(modelStr) =>
               editor.updateNode(id, generationPickerPatch(modelStr, workflows))
             }
-            autoDefault={engine !== 'comfyui'}
+            autoDefault={data.workspace_id ? false : 'scene'}
             extraOptions={comfyWorkflowOptions(workflows, outputType)}
             dark
           />
@@ -7759,6 +8348,7 @@ function ExpandedQuickSettings({
     return (
       <div className="sf-node-expand-quick">
         <ModelPicker
+          preserveUnavailable
           scene="audio_generation"
           value={data.model_str || 'acemusic:acemusic/acestep-v1.5-turbo'}
           onChange={(modelStr) => editor.updateNode(id, { model_str: modelStr })}
@@ -7842,6 +8432,7 @@ function ExpandedNodeEditor({
   const [closing, setClosing] = useState(false)
   const closeTimerRef = useRef<number | null>(null)
   const expandedPromptRef = useRef<PromptTextareaHandle | null>(null)
+  const [savingAsset, setSavingAsset] = useState(false)
   const supportsPrompt = editor.comfyWorkflows.find((workflow) => workflow.id === data.workflow_id)?.operation !== 'character_swap' && [
     'prompt',
     'project_asset',
@@ -7900,17 +8491,22 @@ function ExpandedNodeEditor({
 
   const requestClose = useCallback(() => {
     if (closing) return
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return onClose()
     setClosing(true)
     closeTimerRef.current = window.setTimeout(onClose, 260)
   }, [closing, onClose])
 
-  useEffect(() => {
-    function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === 'Escape') requestClose()
+  useModalFocus(true, cardRef, requestClose)
+
+  async function finishEditing() {
+    if (data.project_asset_id) {
+      setSavingAsset(true)
+      const ok = await editor.flushProjectAsset(id)
+      setSavingAsset(false)
+      if (!ok || !cardRef.current) return
     }
-    window.addEventListener('keydown', closeOnEscape)
-    return () => window.removeEventListener('keydown', closeOnEscape)
-  }, [requestClose])
+    requestClose()
+  }
 
   useEffect(
     () => () => {
@@ -7934,6 +8530,7 @@ function ExpandedNodeEditor({
       <section
         ref={cardRef}
         className="sf-node-expand-card"
+        tabIndex={-1}
         style={motionStyle}
         role="dialog"
         aria-modal="true"
@@ -7946,6 +8543,12 @@ function ExpandedNodeEditor({
           </div>
           <div className="sf-node-expand-meta">
             {supportsPrompt && <span>{String(data.prompt || '').trim().length} 字</span>}
+            {supportsPrompt && data.optimization_status === 'optimized' && data.source_prompt && !isH3VideoNode(data, editor.comfyWorkflows) && (
+              <button type="button" className="sf-iconbtn" aria-label="恢复原文" title="恢复 AI 优化前的提示词"
+                disabled={editor.optimizingId === id} onClick={() => editor.restorePrompt(id)}>
+                <IconUndo size={14} />
+              </button>
+            )}
             {supportsPrompt && !isH3VideoNode(data, editor.comfyWorkflows) ? (
               <button
                 type="button"
@@ -8004,30 +8607,7 @@ function ExpandedNodeEditor({
           )}
 
           {candidate && !isH3VideoNode(data, editor.comfyWorkflows) && (
-            <div className="sf-node-expand-optimizer" aria-label="提示词优化结果">
-              <div className="sf-node-optimizer-head">
-                <span>优化结果</span>
-                <span>{candidate.mock ? '本地规则' : 'AI'}</span>
-              </div>
-              <textarea
-                aria-label="优化后的提示词"
-                value={candidate.prompt}
-                onChange={(event) => editor.updateCandidate(event.target.value)}
-              />
-              <div className="sf-node-editor-actions">
-                <button type="button" onClick={editor.discardCandidate}>
-                  取消
-                </button>
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={!candidate.prompt.trim()}
-                  onClick={() => editor.adoptCandidate(id)}
-                >
-                  采用
-                </button>
-              </div>
-            </div>
+            <PromptSuggestion candidate={candidate} data={data} editor={editor} expanded />
           )}
         </div>
 
@@ -8052,12 +8632,13 @@ function ExpandedNodeEditor({
           <div className="sf-node-expand-actions">
             <button
               type="button"
-              className="sf-node-composer-send"
+              className="sf-node-expand-done"
               aria-label="完成编辑"
               title="完成编辑"
-              onClick={requestClose}
+              disabled={savingAsset || closing}
+              onClick={finishEditing}
             >
-              <IconArrowUp size={18} />
+              {savingAsset ? '保存中…' : '完成'}
             </button>
           </div>
         </footer>
@@ -8279,6 +8860,7 @@ function toGraphNode(node: FlowNode): CanvasGraphNode {
     mediaDuration: _mediaDuration,
     last_failure: _lastFailure,
     asset_stale: _assetStale,
+    prompt_customized: _customized,
     ...data
   } = node.data
   return {
@@ -8429,11 +9011,7 @@ export function mergeProjectAssetNodes(
     const nodeId = `asset:${asset.id}`
     const existingIndex = indexes.get(nodeId) ?? projectAssetIndexes.get(asset.id)
     const existing = existingIndex === undefined ? null : next[existingIndex]
-    const mergedAssetUrl =
-      asset.image_url ||
-      (typeof existing?.data.asset_url === 'string' ? existing.data.asset_url : '') ||
-      (typeof existing?.data.previewUrl === 'string' ? existing.data.previewUrl : '') ||
-      undefined
+    const mergedAssetUrl = asset.image_url || undefined
     const node: FlowNode = {
       id: existing?.id || nodeId,
       type: 'canvasNode',
@@ -8454,7 +9032,7 @@ export function mergeProjectAssetNodes(
         source_prompt: asset.prompt || asset.description || '',
         description: asset.description || '',
         project_asset_id: asset.id,
-        asset_id: asset.asset_id || existing?.data.asset_id,
+        asset_id: asset.asset_id || undefined,
         asset_kind: asset.kind,
         asset_url: mergedAssetUrl,
         ref_urls: asset.ref_urls,
@@ -8465,6 +9043,7 @@ export function mergeProjectAssetNodes(
         audio_text: asset.audio_text || undefined,
         last_failure: failures ? failures[asset.id] : existing?.data.last_failure,
         asset_stale: assetImageStale(asset)?.text,
+        prompt_customized: asset.prompt_customized,
       },
       selected: existing?.selected,
       zIndex: 1,
@@ -8596,7 +9175,7 @@ function toFlowEdge(edge: CanvasGraphEdge): Edge {
     sourceHandle: edge.source_handle || 'out',
     targetHandle: edge.target_handle || 'in',
     type: 'default',
-    data: { role: edge.role || null },
+    data: { role: edge.role || null, ...(edge.role === 'voice_reference' && { voice_actor: edge.voice_actor }) },
     style: { stroke: '#596576', strokeWidth: 1.35 },
   }
 }
@@ -8608,11 +9187,13 @@ function toGraphEdge(edge: Edge): CanvasGraphEdge {
     target: edge.target,
     source_handle: edge.sourceHandle || null,
     target_handle: edge.targetHandle || null,
+    ...(edge.data?.role === 'voice_reference' && { voice_actor: String(edge.data.voice_actor || '') }),
     role:
       edge.data?.role === 'reference' ||
       edge.data?.role === 'first_frame' ||
       edge.data?.role === 'tail_frame' ||
       edge.data?.role === 'singing' ||
+      edge.data?.role === 'voice_reference' ||
       edge.data?.role === 'source_video'
         ? edge.data.role
         : null,
@@ -8651,6 +9232,11 @@ function initialNodeData(type: CanvasGraphNodeType): CanvasGraphNodeData {
 function formatClock(seconds: number) {
   const safe = Number.isFinite(seconds) ? Math.max(0, seconds) : 0
   return `${Math.floor(safe / 60)}:${String(Math.floor(safe % 60)).padStart(2, '0')}`
+}
+
+function formatFrameTime(seconds: number) {
+  const ticks = Math.round(seconds * 100)
+  return formatClock(ticks / 100) + '.' + String(ticks % 100).padStart(2, '0')
 }
 
 function formatRunEstimate(seconds: number) {
@@ -8844,6 +9430,12 @@ type ReplaceVideoNodeAction = Extract<
   { type: 'replace_video_node' }
 >
 
+function workflowAudioMode(shot: CanvasAgentWorkflowShot) {
+  if ((!shot.audio_mode || shot.audio_mode === 'dialogue') && !shot.dialogue?.includes('\n')
+      && voiceOutsideShot(shot.speaker || '', shot.characters)) return 'voiceover'
+  return String(shot.audio_mode || '').trim()
+}
+
 export function workflowVideoPrompt(shot: CanvasAgentWorkflowShot) {
   const videoPrompt = String(shot.video_prompt || '').trim()
   const lyrics = String(shot.lyrics || '').trim()
@@ -8854,23 +9446,36 @@ export function workflowVideoPrompt(shot: CanvasAgentWorkflowShot) {
   const speaker = String(shot.speaker || '').trim()
   const dialogue = String(shot.dialogue || '').trim()
   const continuityNotes = String(shot.continuity_notes || '').trim()
-  const audioMode = String(shot.audio_mode || '').trim()
+  const audioMode = workflowAudioMode(shot)
+  const voiceover = audioMode === 'voiceover'
+  // “收好车票”里的“好”不是已经写过的答话。
+  const inPrompt = !!dialogue && videoPrompt.includes(dialogue) && (dialogue.length > 2 ||
+    videoPrompt.split(/[：:“「『"‘\n]|<d>/).some(part => {
+      const line = part.trimStart()
+      return line.startsWith(dialogue) && /^\s*(?:[。！？!?…；;.，,”」』"’]|<\/d>|$)/.test(line.slice(dialogue.length))
+    }))
+  const speaking = !voiceover && audioMode !== 'silent' && audioMode !== 'singing'
   const context = [
     audioMode === 'singing'
       ? '音频模式：必须按旋律演唱，不是朗读、念白或普通说话。'
       : '',
     audioMode === 'dialogue' ? '音频模式：角色对白，不唱歌。' : '',
-    audioMode === 'voiceover' ? '音频模式：画外旁白，画面人物闭口。' : '',
+    voiceover ? '画外音仅保留声音，画面人物闭口，不对口型，不出字幕。' : '',
     audioMode === 'silent' ? '音频模式：无人声。' : '',
     scene || sceneKey
       ? `场景${sceneKey ? `（${sceneKey}）` : ''}：${scene || '按本镜画面重新建立'}`
       : '',
     shot.scene_change ? '本镜换场，不延续上一镜空间和构图。' : '',
+    shot.scene_time ? '场景时间：' + shot.scene_time : '',
     characters.length ? `在场角色：${characters.join('、')}。` : '',
-    speaker
+    speaking && speaker && !dialogue.includes('\n') && (!dialogue || inPrompt)
       ? `本镜唯一主说话人：${speaker}；其他在场角色闭口无声。`
       : '',
-    dialogue ? `台词（${speaker || '指定说话人'}）：${dialogue}` : '',
+    dialogue && audioMode !== 'silent' && !inPrompt
+      ? dialogue.includes('\n') || /^[^：:]{1,30}[：:]/.test(dialogue) ? dialogue
+        : voiceover ? `${speaker || '旁白'}（画外音）：${dialogue}`
+        : `台词（${speaker || '指定说话人'}）：${dialogue}`
+      : '',
     props.length ? `本镜道具：${props.join('、')}。` : '',
     continuityNotes ? `人物与道具变化：${continuityNotes}` : '',
   ].filter(Boolean)
@@ -8888,7 +9493,7 @@ export function workflowShotParams(shot: CanvasAgentWorkflowShot) {
   const speaker = String(shot.speaker || '').trim()
   const dialogue = String(shot.dialogue || '').trim()
   const continuityNotes = String(shot.continuity_notes || '').trim()
-  const audioMode = String(shot.audio_mode || '').trim()
+  const audioMode = workflowAudioMode(shot)
   const characters = (shot.characters || [])
     .map((value) => String(value || '').trim())
     .filter(Boolean)
@@ -8896,6 +9501,7 @@ export function workflowShotParams(shot: CanvasAgentWorkflowShot) {
     .map((value) => String(value || '').trim())
     .filter(Boolean)
   if (sceneKey) params.scene_key = sceneKey
+  if (shot.scene_time) params.scene_time = shot.scene_time
   if (audioMode) params.audio_mode = audioMode
   if (scene) params.scene = scene
   if (characters.length) params.characters = characters
@@ -8905,6 +9511,7 @@ export function workflowShotParams(shot: CanvasAgentWorkflowShot) {
   if (typeof shot.scene_change === 'boolean') {
     params.scene_change = shot.scene_change
   }
+  if (shot.continuity_reference) params.continuity_reference = true
   if (continuityNotes) params.continuity_notes = continuityNotes
   return params
 }
@@ -9182,6 +9789,10 @@ export function replaceVideoNodeWithShots(
   suffix: string,
 ): FlowNode[] {
   const duration = Number(action.params.duration) || 5
+  const { model_str, execution_engine, workflow_id, connection_pool, scope, v2v_source_required } = node.data
+  const shared = Object.fromEntries(Object.entries(node.data.params || {}).filter(([key]) =>
+    ['ratio', 'size', 'resolution', 'generate_audio', 'model_str', 'seed', 'fps', 'reference_scope'].includes(key),
+  ))
   return action.shots.map((shot, index) => {
     const prompt = workflowVideoPrompt(shot)
     const shotDuration = Number(shot.duration) || duration
@@ -9193,14 +9804,14 @@ export function replaceVideoNodeWithShots(
         y: node.position.y,
       },
       data: {
-        ...(index === 0 ? node.data : {}),
+        model_str, execution_engine, workflow_id, connection_pool, scope, v2v_source_required,
         nodeType: 'video_generation',
         label: `${action.name} · ${shot.label || `视频 ${index + 1}`}`,
         prompt,
         source_prompt: prompt,
         optimization_status: 'edited',
         params: {
-          ...(index === 0 ? node.data.params || {} : {}),
+          ...shared,
           ...action.params,
           duration: shotDuration,
           ...(action.params.generate_audio && shot.lyrics && action.params.music_style
@@ -9218,6 +9829,34 @@ export function replaceVideoNodeWithShots(
       selected: index === 0 && Boolean(node.selected),
       zIndex: 1,
     }
+  })
+}
+
+// 拆镜只移动整段的结束图和出边，上一段视频仍从第一镜接入。
+export function splitVideoEdges(edges: Edge[], nodes: FlowNode[], shots: FlowNode[]): Edge[] {
+  if (shots.length < 2) return edges
+  const first = shots[0].id
+  const last = shots[shots.length - 1].id
+  const byId = new Map(nodes.map(node => [node.id, node.data]))
+  return edges.flatMap(edge => {
+    if (edge.source === first) return [{ ...edge, source: last }]
+    if (edge.target !== first) return [edge]
+    const source = byId.get(edge.source)
+    if (!source || source.nodeType === 'video_generation' || source.nodeType === 'audio_generation' ||
+        source.asset_kind === 'video' || source.asset_kind === 'audio') return [edge]
+    if (edge.data?.role === 'tail_frame') return [{ ...edge, target: last }]
+    if (edge.data?.role !== 'reference') return [edge]
+    const kind = source.production_role || source.asset_kind
+    const name = String(source.label || '').replace(/^角色 · /, '')
+    const connected = [edge]
+    for (let i = 1; i < shots.length; i++) {
+      const shot = shots[i]
+      const role = canvasInputRole('tail_frame', shots[i - 1].data, shot.data)
+      if (role === 'scene_change' || (role === 'cast_change' && kind !== 'scene' && !(kind === 'character' && name))) break
+      if (kind === 'character' && voiceOutsideShot(name, shot.data.params?.characters)) continue
+      connected.push({ ...edge, id: 'e-' + createId().slice(0, 8), target: shot.id })
+    }
+    return connected
   })
 }
 
@@ -9376,6 +10015,12 @@ export default function ProjectCanvasRoute() {
 
 function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: NodeClipboard | null } }) {
   const { id = '' } = useParams<{ id: string }>()
+  const { user } = useAuth()
+  const draftKey = user?.id && id ? 'sf_canvas_unsaved:' + user.id + ':' + id : ''
+  const [localDraft, setLocalDraft] = useState(() => readCanvasDraft(draftKey))
+  const [draftOpen, setDraftOpen] = useState(true)
+  const backedUp = useRef<ReturnType<typeof readCanvasDraft>>(null)
+  const [backupNotice, setBackupNotice] = useState('')
   /* 本机能力自检（合并视频要 ffmpeg）；标签页标题的失败提醒（useTabTitleNotice 在 canvasRunActive 之后才能调用，这里先放个引用） */
   const caps = useCapabilities()
   const canvasTabFailedRef = useRef<() => void>(() => undefined)
@@ -9411,7 +10056,10 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     })
   }, [])
   const selectedId = selectedNodeIds.length === 1 ? selectedNodeIds[0] : null
+  const [framedNode, setFramedNode] = useState('')
+  const framingRelated = !!selectedId && selectedId === framedNode
   const setSelectedId = useCallback((value: SetStateAction<string | null>) => {
+    setFramedNode('')
     setSelectedNodeIds((current) => {
       const selected = current.length === 1 ? current[0] : null
       const next = typeof value === 'function' ? value(selected) : value
@@ -9419,6 +10067,19 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     })
   }, [])
   const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [nextShot, setNextShot] = useState<{ id: string; durations: number[] } | null>(null)
+  const [storyboardId, setStoryboardId] = useState<string | null>(null)
+  const [comparison, setComparison] = useState<
+    { project: string; images: CompareImage[] } | { project: string; videos: [CanvasTake, CanvasTake] } | null
+  >(null)
+  const [reviewOpen, setReviewOpen] = useState<false | 'all' | 'warnings'>(false)
+  const [reviewNotice, setReviewNotice] = useState('')
+  useEffect(() => {
+    if (!reviewNotice) return
+    if (!reviewOpen) { setReviewNotice(''); return }
+    const timer = window.setTimeout(() => setReviewNotice(''), 3200)
+    return () => window.clearTimeout(timer)
+  }, [reviewOpen, reviewNotice])
   useEffect(() => {
     const liveIds = new Set(nodes.map((node) => node.id))
     setSelectedNodeIds((current) => {
@@ -9456,7 +10117,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   const [previewing, setPreviewing] = useState(false)
   const [running, setRunning] = useState(false)
   const [run, setRun] = useState<CanvasRun | null>(null)
-  const [runPreview, setRunPreview] = useState<CanvasPreview | null>(null)
+  const [runPreview, setRunPreview] = useState<RunPreview | null>(null)
   const [previewAll, setPreviewAll] = useState(false)
   const [generationTargetId, setGenerationTargetId] = useState('')
   const [recoveringRunId, setRecoveringRunId] = useState('')
@@ -9466,7 +10127,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     kind: 'image' | 'video'
   } | null>(null)
   const [agentOpen, setAgentOpen] = useState(Boolean(u30Draft))
-  const [agentExpanded, setAgentExpanded] = useState(false)
+  const [agentExpanded, setAgentExpanded] = useState(true)
   /* 顶栏「AI 助手」是唯一入口：收到事件就开关面板，开关后把状态告诉顶栏 */
   useEffect(() => {
     const onToggle = (event: Event) => {
@@ -9478,7 +10139,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
           window.setTimeout(() => {
             document.querySelector<HTMLTextAreaElement>('#canvas-agent textarea')?.focus()
           }, 0)
-        } else setAgentExpanded(false)
+        }
         return next
       })
     }
@@ -9506,12 +10167,22 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   const [agentMessages, setAgentMessages] = useState<AgentMessage[]>(() =>
     loadAgentMessages(id),
   )
-  const [optimizingId, setOptimizingId] = useState<string | null>(null)
-  const [promptCandidate, setPromptCandidate] = useState<PromptCandidate | null>(null)
+  // 不同节点的请求可能倒序返回，切换选区时也要保留各自正在修改的建议稿。
+  const [suggestions, setSuggestions] = useState(() => new Map<string, PromptCandidate | 'pending'>())
+  const suggestion = selectedId ? suggestions.get(selectedId) : null
+  const optimizingId = suggestion === 'pending' ? selectedId : null
+  const promptCandidate = suggestion && suggestion !== 'pending' ? suggestion : null
   const [promptRevision, setPromptRevision] = useState(0)
+  const pendingPrompts = useRef(new Set<() => void>()).current
+  const flushPromptEdits = useCallback(() => {
+    // 退出页面时来不及等正常防抖，先让画布快照拿到最后一次输入和内联引用。
+    if (pendingPrompts.size) flushSync(() => pendingPrompts.forEach(commit => commit()))
+  }, [pendingPrompts])
+  const [modelRevision, setModelRevision] = useState(0)
   const [assets, setAssets] = useState<Asset[]>([])
   const [projectAssets, setProjectAssets] = useState<ProjectAsset[]>([])
   const [comfyWorkflows, setComfyWorkflows] = useState<ComfyWorkflowOption[]>([])
+  const [workflowStatus, setWorkflowStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const comfyWorkflowRequest = useRef<Promise<ComfyWorkflowOption[]> | null>(null)
   const [comfyInstances, setComfyInstances] = useState<ComfyInstanceOption[]>([])
   const mediaBatchRef = useRef<File[] | null>(null)
@@ -9528,6 +10199,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   /* 11-24 照 SHUO：网格点（.）、连接线（B）显隐，记在本机 */
   const [gridVisible, setGridVisible] = useState(() => localStorage.getItem('sf_canvas_grid') !== '0')
   const [edgesVisible, setEdgesVisible] = useState(() => localStorage.getItem('sf_canvas_edges') !== '0')
+  const [relatedEdgesOnly, setRelatedEdgesOnly] = useState(() => localStorage.getItem('sf_canvas_related_edges') === '1')
+  useEffect(() => { localStorage.setItem('sf_canvas_related_edges', relatedEdgesOnly ? '1' : '0') }, [relatedEdgesOnly])
   useEffect(() => { localStorage.setItem('sf_canvas_grid', gridVisible ? '1' : '0') }, [gridVisible])
   useEffect(() => { localStorage.setItem('sf_canvas_edges', edgesVisible ? '1' : '0') }, [edgesVisible])
   /* 网格吸附（默认关）、新手引导（看过一次就不再出现），记在本机 */
@@ -9537,6 +10210,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   const [generationDockHost, setGenerationDockHost] =
     useState<HTMLDivElement | null>(null)
   const [narrowCanvas, setNarrowCanvas] = useState(() => window.matchMedia('(max-width: 760px)').matches)
+  const [compactCanvas, setCompactCanvas] = useState(() => window.matchMedia('(max-width: 1199px)').matches)
   const [addPinned, setAddPinned] = useState(false)
   const [nodeRailOpen, setNodeRailOpen] = useState(
     () => !window.matchMedia('(max-width: 760px)').matches && localStorage.getItem('sf_canvas_node_rail_open') !== '0',
@@ -9567,8 +10241,10 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   const presenceHandlersRef = useRef<CanvasPresenceHandlers>({})
   const presence = useCanvasPresence(id, presenceHandlersRef)
   const canvasReadOnly = presence.readOnly
-  const showAddShelf = addPinned && !narrowCanvas && !immersiveCanvas && !canvasReadOnly
-  const showNodeRail = nodeRailOpen && !showAddShelf
+  // 窄桌面一次只停靠一侧。关闭助手后恢复原有节点栏，不覆盖用户的展开偏好。
+  const singleSidebar = compactCanvas && !narrowCanvas && agentOpen && agentExpanded
+  const showAddShelf = addPinned && !narrowCanvas && !immersiveCanvas && !canvasReadOnly && !singleSidebar
+  const showNodeRail = nodeRailOpen && !showAddShelf && !singleSidebar
   const canvasReadOnlyRef = useRef(canvasReadOnly)
   canvasReadOnlyRef.current = canvasReadOnly
   const presenceRef = useRef(presence)
@@ -9588,13 +10264,19 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
 
   useEffect(() => {
     const narrow = window.matchMedia('(max-width: 760px)')
+    const compact = window.matchMedia('(max-width: 1199px)')
+    const updateCompact = () => setCompactCanvas(compact.matches)
     const updateLayout = () => {
       setNarrowCanvas(narrow.matches)
       if (narrow.matches) setAddPinned(false)
       setNodeRailOpen(!narrow.matches && localStorage.getItem('sf_canvas_node_rail_open') !== '0')
     }
     narrow.addEventListener('change', updateLayout)
-    return () => narrow.removeEventListener('change', updateLayout)
+    compact.addEventListener('change', updateCompact)
+    return () => {
+      narrow.removeEventListener('change', updateLayout)
+      compact.removeEventListener('change', updateCompact)
+    }
   }, [])
 
   useEffect(() => {
@@ -9640,12 +10322,24 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   }, [id, selectedNodeIds])
 
   useEffect(() => {
+    const refresh = () => {
+      comfyOptionsCache = null
+      availableModelsCache.clear()
+      setModelRevision(value => value + 1)
+    }
+    window.addEventListener(REFRESH_MODELS_EVENT, refresh)
+    return () => window.removeEventListener(REFRESH_MODELS_EVENT, refresh)
+  }, [])
+
+  useEffect(() => {
     let active = true
+    setWorkflowStatus('loading')
     comfyWorkflowRequest.current = loadComfyOptions()
       .then(([workflowOut, instanceOut]) => {
         if (active) {
           setComfyWorkflows(workflowOut.items || [])
           setComfyInstances(instanceOut.items || [])
+          setWorkflowStatus('ready')
         }
         return workflowOut.items || []
       })
@@ -9653,13 +10347,14 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         if (active) {
           setComfyWorkflows([])
           setComfyInstances([])
+          setWorkflowStatus('error')
         }
         return []
       })
     return () => {
       active = false
     }
-  }, [id])
+  }, [id, modelRevision])
 
   useEffect(() => {
     if (!id || agentHistoryProjectRef.current !== id) return
@@ -9720,11 +10415,12 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   const selectedEdge = edges.find((edge) => edge.selected) || null
   const activeRun = Boolean(run && RUN_ACTIVE.has(run.status))
   const activeRunId = activeRun ? run?.id || '' : recoveringRunId
+  const interruptedSequence = Boolean(run?.summary?.sequential && run.status !== 'canceled')
   const canRetryRun = Boolean(
     run &&
       !RUN_ACTIVE.has(run.status) &&
       (run.nodes || []).some((node) =>
-        ['failed', 'blocked'].includes(node.status),
+        ['failed', 'blocked'].includes(node.status) || (interruptedSequence && node.status === 'canceled'),
       ),
   )
   const nodeById = useMemo(
@@ -9771,8 +10467,16 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       const node = nodeById.get(edge.source === selectedId ? edge.target : edge.source)
       return node ? [{
         id: node.id,
+        edgeId: edge.id,
         label: displayNodeLabel(node.data.label) || TYPE_LABEL[node.data.nodeType],
         type: node.data.nodeType,
+        assetKind: String(node.data.asset_kind || ''),
+        voiceActor: edge.data?.role === 'voice_reference' ? String(edge.data.voice_actor || '') : undefined,
+        audioUrl: node.data.audioUrl,
+        fromPrevious: edge.target === selectedId && (
+          (edge.data?.role === 'tail_frame' && (node.data.nodeType === 'video_generation' || node.data.asset_kind === 'video')) ||
+          (!edge.data?.role && node.data.nodeType === 'video_generation')
+        ),
         role: canvasInputRole(edge.data?.role, nodeById.get(edge.source)?.data, nodeById.get(edge.target)?.data),
       }] : []
     })
@@ -9863,6 +10567,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
               (hasCurrentMedia ? node.data.mediaPrompt : undefined),
             run_state: {
               ...node.data.run_state,
+              run_id: current.run_id,
               status: displayStatus,
               signature: current.input_signature,
               result_version: current.result_version,
@@ -9909,13 +10614,13 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         const targetData = nodeById.get(edge.target)?.data
         const sourceStatus = runNodeById.get(edge.source)?.status || sourceData?.run_state?.status || sourceData?.status
         const targetStatus = runNodeById.get(edge.target)?.status || targetData?.run_state?.status || targetData?.status
-        const tailLink = edge.data?.role === 'tail_frame'
         const role = canvasInputRole(edge.data?.role, sourceData, targetData)
-        const referenceLink = edge.data?.role === 'reference'
+        const tailLink = edge.data?.role === 'tail_frame' || role === 'continuity' || role === 'scene_change' || role === 'cast_change'
+        const singingLink = targetData?.nodeType === 'video_generation' && (
+          sourceData?.nodeType === 'audio_generation' || (sourceData?.nodeType === 'project_asset' && sourceData.asset_kind === 'audio')
+        )
+        const referenceLink = !singingLink && edge.data?.role === 'reference'
         const sourceVideoLink = edge.data?.role === 'source_video'
-        const singingLink =
-          nodeById.get(edge.source)?.data.nodeType === 'audio_generation' &&
-          nodeById.get(edge.target)?.data.nodeType === 'video_generation'
         const live = isCanvasNodeAnimating(sourceStatus) || isCanvasNodeAnimating(targetStatus)
         const waiting =
           Boolean(run) &&
@@ -9932,7 +10637,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         return {
           ...edge,
           label: tailLink
-            ? role === 'tail_frame' ? '尾帧定格' : railRoleLabels[role]
+            ? role === 'tail_frame' ? '尾帧定格' : role === 'reference' ? '上镜参考' : railRoleLabels[role]
             : edge.data?.role === 'first_frame'
               ? '首帧驱动'
             : sourceVideoLink
@@ -9940,7 +10645,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
               : referenceLink
                 ? '参考图'
                 : singingLink
-                  ? '演唱参考'
+                  ? role === 'voice_reference' ? String(edge.data?.voice_actor || '角色') + ' · 音色' : '演唱参考'
                   : edge.label,
           labelStyle: tailLink || referenceLink || sourceVideoLink || singingLink
             ? { fill: '#7d8aa0', fontSize: 10, fontWeight: 500 }
@@ -10027,7 +10732,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       runningCount === 1 &&
       terminal === total - 1
     const failedCount = items.filter((node) =>
-      ['failed', 'blocked'].includes(node.status),
+      ['failed', 'blocked', 'canceled'].includes(node.status),
     ).length
     const percent = total ? Math.round((terminal / total) * 100) : 0
     return {
@@ -10050,16 +10755,21 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
      不带它时是「生成结束后刷新」的老路子：普通节点保留本窗口内容，只换工作台同步来的片段 */
   const loadCanvas = useCallback(async (preserveView = false, replaceGraph = false, isCancelled?: () => boolean) => {
     if (!id) throw new Error('项目不存在')
-    const [canvasOut, projectOut, assetOut, projectAssetOut, workflows, scriptOut] = await Promise.all([
+    const [canvasOut, projectOut, assetOut, projectAssetOut, scriptOut] = await Promise.all([
       get<{ canvas: CanvasGraphDocument & { asset_failures?: AssetFailureMap } }>(`/projects/${id}/canvas`),
       get<{ project: Project }>(`/projects/${id}`),
       // 画布引用池只取当前项目素材，避免把其他项目的资产带进 @ 候选。
       get<ListOut<Asset>>('/assets', { project_id: id, limit: 200 }),
       get<ListOut<ProjectAsset>>(`/projects/${id}/assets`),
-      comfyWorkflowRequest.current,
       /* 剧本卡片的数据；读不到（新项目 / 纯画布项目）就当没有剧本 */
       get<ScriptLite>(`/projects/${id}/script`, { include_raw: false }).catch(() => null),
     ])
+    // 只有缺少连线用途的旧 ComfyUI 节点需要等工作流判断源视频、首帧或参考图。
+    const untypedTargets = new Set((canvasOut.canvas.edges || []).filter(edge => edge && !edge.role).map(edge => edge.target))
+    const needsWorkflows = (canvasOut.canvas.nodes || []).some(node =>
+      node?.data?.execution_engine === 'comfyui' && node.data.workflow_id &&
+      !node.data.v2v_source_required && untypedTargets.has(node.id))
+    const workflows = needsWorkflows ? await comfyWorkflowRequest.current : []
     // 同一项目的旧请求也可能晚到，不能覆盖刚整理的节点或刚定位的视角。
     if (canvasIdRef.current !== id || isCancelled?.()) return
     // 后台生成刷新的节点会与本页合并，不能借此把有冲突的旧稿标记成最新版本。
@@ -10163,12 +10873,16 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       })?.data.run_state?.run_id || ''
     setRecoveringRunId(activeRecoveryRunId)
     setRunning(Boolean(activeRecoveryRunId))
+    if (!preserveView && !activeRecoveryRunId) setRun(canvas.retry_run || null)
     if (!preserveView) {
       const savedIds = new Set(savedNodes.map((node) => node.id))
+      // 新建时用当前视口和素材真实比例排一次，保存过的布局不再动。
+      const newLibrary = canvas.revision === 0 && nextNodes.length > 0 && nextNodes.every(node => node.data.library_source)
+      if (newLibrary) layoutMediaNodes(nextNodes, { x: 0, y: 0 }, false, [])
       if (localStorage.getItem('sf_canvas_node_rail_open') === null) {
         setNodeRailOpen(nextNodes.length > 0 && !window.matchMedia('(max-width: 760px)').matches)
       }
-      fitOnLoad.current = !canvas.graph_saved || !canvas.viewport?.zoom || nextNodes.some(
+      fitOnLoad.current = newLibrary || !canvas.graph_saved || !canvas.viewport?.zoom || nextNodes.some(
         (node) => (node.data.nodeType === 'project_asset' || node.data.workspace_id) && !savedIds.has(node.id),
       )
       setSelectedId(nextNodes.some((node) => node.id === initialNodeId.current) ? initialNodeId.current : null)
@@ -10357,9 +11071,12 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   }, [])
 
   const saveConflict = !!conflictRef.current
+  const showDraft = !!localDraft && loaded && loadedRef.current && localDraft.snapshot !== savedCanvasSnapshot &&
+    ((presence.mode === 'owner' && localDraft.snapshot !== snapshot) ||
+      (presence.mode === 'readonly' && presence.reason !== PRESENCE_TEXT.takingOver))
   useEffect(() => {
     /* loadedRef 为 false 说明正在换画布：这时的 nodes 还是上一个画布的，不能排进保存 */
-    if (!loaded || !loadedRef.current || saveConflict) return
+    if (!loaded || !loadedRef.current || saveConflict || (showDraft && draftOpen)) return
     if (snapshot === savedSnapshot.current) {
       setSaveError('')
       return
@@ -10419,14 +11136,44 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
           .catch(() => undefined)
       }
     }
-  }, [id, loaded, persist, saveRetryTick, snapshot, savedCanvasSnapshot, saveConflict, presence.mode])
+  }, [id, loaded, persist, saveRetryTick, snapshot, savedCanvasSnapshot, saveConflict, presence.mode, showDraft, draftOpen])
 
   /* 切到别的标签页 / 关闭页面前，立刻存一次；浏览器里还有没存上的改动时，关页面先提醒 */
   const leaveStateRef = useRef({ snapshot, persist, flushAllProjectAssets })
   leaveStateRef.current = { snapshot, persist, flushAllProjectAssets }
+  // 正常编辑不反复写浏览器存储。只在保存失败、页面退出或切到后台时留一份未提交的快照。
+  const backupDraft = useCallback(() => {
+    if (!loadedRef.current || !presenceRef.current.canSave()) return
+    flushPromptEdits()
+    const current = leaveStateRef.current.snapshot
+    if (current === savedSnapshot.current) return
+    if (current === backedUp.current?.snapshot && revisionRef.current === backedUp.current.revision) return backedUp.current
+    const draft = { revision: revisionRef.current, savedAt: Date.now(), snapshot: current }
+    const ok = storeCanvasDraft(draftKey, draft)
+    if (ok) backedUp.current = draft
+    setBackupNotice(ok ? '本页已暂存，关闭前请重试' : '暂存不可用，请勿刷新')
+    return draft
+  }, [draftKey, flushPromptEdits])
+  useEffect(() => {
+    if (!loaded || !loadedRef.current) return
+    if (localDraft && localDraft.snapshot === savedCanvasSnapshot) {
+      setLocalDraft(null)
+      storeCanvasDraft(draftKey, null)
+    }
+    if (presence.mode !== 'owner') return
+    if (snapshot === savedCanvasSnapshot) {
+      if (backedUp.current) storeCanvasDraft(draftKey, null)
+      backedUp.current = null
+      setBackupNotice('')
+    } else if (saveError && !showDraft) {
+      const timer = window.setTimeout(backupDraft, 180)
+      return () => window.clearTimeout(timer)
+    }
+  }, [loaded, snapshot, savedCanvasSnapshot, localDraft, draftKey, presence.mode, saveError, showDraft, backupDraft])
   // 等正在写入的版本落定后再比较。用户可能在请求中途撤销，回到上一个已保存版本。
   const flushCanvas = useCallback(async () => {
     if (!loadedRef.current || presenceRef.current.readOnly) return true
+    flushPromptEdits()
     const slow = window.setTimeout(() => setSavingBeforeLeave(true), 350)
     try {
       if (!await leaveStateRef.current.flushAllProjectAssets()) return false
@@ -10449,7 +11196,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       window.clearTimeout(slow)
       setSavingBeforeLeave(false)
     }
-  }, [toast])
+  }, [toast, flushPromptEdits])
 
   async function resolveConflict(overwrite: boolean) {
     try {
@@ -10475,14 +11222,20 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
   }
   presenceHandlersRef.current = {
-    /* 被另一个窗口接管前：把这里还没存的改动先存掉 */
-    beforeRelease: async () => {
+    beforeRelease: async (flush) => {
+      const draft = backupDraft()
       const { snapshot: current, persist: save } = leaveStateRef.current
-      if (current !== savedSnapshot.current) await save().catch(() => undefined)
+      if (!draft) return
+      setLocalDraft(draft)
+      setDraftOpen(false)
+      if (!flush) return
+      await saveQueueRef.current
+      if (current !== savedSnapshot.current && presenceRef.current.canSave()) await save().catch(() => undefined)
     },
     /* 接管 / 自动恢复编辑前：按服务器最新内容重读一遍，撤销历史清空（重读进来的内容不算一步可撤销的改动） */
     beforeOwn: async () => {
       await loadCanvas(true, true).catch(() => undefined)
+      setDraftOpen(true)
       await new Promise<void>((resolve) => window.setTimeout(resolve, 450))
       if (historyTimer.current) window.clearTimeout(historyTimer.current)
       historyTimer.current = null
@@ -10513,7 +11266,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     const editScope = '.sf-graph-stage, .sf-canvas-agent'
     const onPointer = (event: Event) => {
       const target = event.target instanceof Element ? event.target : null
-      if (!target || target.closest('[data-ro-ok]') || !target.closest(blockSelector)) return
+      if (!target || target.closest('[data-ro-ok]') ||
+        !(target.closest(blockSelector) || (event.type === 'dblclick' && target.closest('.sf-note-text')))) return
       event.preventDefault()
       event.stopPropagation()
       if (event.type === 'pointerdown' || event.type === 'click') notifyReadOnlyRef.current()
@@ -10539,10 +11293,12 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   useEffect(() => {
     const flushNow = () => {
       if (document.visibilityState !== 'hidden' || !loadedRef.current) return
+      backupDraft()
       const { snapshot: current, persist: save } = leaveStateRef.current
       if (current !== savedSnapshot.current) void save().catch(() => undefined)
     }
     const warnUnsaved = (event: BeforeUnloadEvent) => {
+      backupDraft()
       if (window.shotfilmDesktop || !loadedRef.current) return
       if (!presenceRef.current.canSave()) return
       if (!saveQueueRef.current && leaveStateRef.current.snapshot === savedSnapshot.current) return
@@ -10554,14 +11310,16 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       if (saveFailRef.current.count > 0) setSaveRetryTick((tick) => tick + 1)
     }
     document.addEventListener('visibilitychange', flushNow)
+    window.addEventListener('pagehide', backupDraft)
     window.addEventListener('beforeunload', warnUnsaved)
     window.addEventListener('online', retryOnOnline)
     return () => {
       document.removeEventListener('visibilitychange', flushNow)
+      window.removeEventListener('pagehide', backupDraft)
       window.removeEventListener('beforeunload', warnUnsaved)
       window.removeEventListener('online', retryOnOnline)
     }
-  }, [])
+  }, [backupDraft])
 
   useEffect(() => {
     const cache = runtimeStateRef.current
@@ -10647,6 +11405,39 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     const frame = window.requestAnimationFrame(fitCanvas)
     return () => window.cancelAnimationFrame(frame)
   }, [loaded, requestedNodeId])
+
+  // 窗口变窄或侧栏展开时只照顾原本可见的选中节点，软键盘弹出时保持镜头。
+  useLayoutEffect(() => {
+    const stage = stageRef.current
+    if (!loaded || !selectedId || !stage) return
+    let width = stage.clientWidth
+    let height = stage.clientHeight
+    const scale = { preferred: 0, applied: 0 }
+    const observer = new ResizeObserver(() => {
+      // 跨过侧栏断点时舞台可能暂时没有高度，保留上次有效尺寸来判断节点是否原本可见。
+      if (!stage.clientWidth || !stage.clientHeight) return
+      const before = width
+      const beforeHeight = height
+      width = stage.clientWidth
+      height = stage.clientHeight
+      if (width === before && height === beforeHeight) return
+      if (width === before && width <= 760 &&
+        document.activeElement?.closest('input, textarea, [contenteditable="true"]')) return
+      const card = stage.querySelector('.beef-canvas-node.is-selected')
+      if (!card) return
+      const box = card.getBoundingClientRect()
+      const bounds = stage.getBoundingClientRect()
+      const x = box.left - bounds.left
+      const y = box.top - bounds.top
+      if (x >= before || x + box.width <= 0 || y + box.height <= 0 || y >= beforeHeight) return
+      if (x < 16 || x + box.width > width - 16 || y + box.height > height - 70 ||
+          before <= 760 || scale.applied < scale.preferred || (height < 460) !== (beforeHeight < 460)) {
+        positionCanvasNode(selectedId, scale)
+      }
+    })
+    observer.observe(stage)
+    return () => observer.disconnect()
+  }, [loaded, selectedId])
 
   useEffect(() => {
     if (!activeRunId || !id || switchingView) return
@@ -10736,8 +11527,9 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
               }
             }),
           )
+          const sequence = out.run.summary?.sequential
           const failedNodes = (out.run.nodes || []).filter(
-            (node) => node.status === 'failed',
+            (node) => node.status === 'failed' || (sequence && out.run.status !== 'canceled' && node.status === 'canceled'),
           )
           const failedNode = failedNodes[0]
           if (canceledRunIdsRef.current.has(out.run.id)) {
@@ -10745,7 +11537,10 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
           } else if (failedNode) {
             canvasTabFailedRef.current()
             const reason = failedNode.error || '生成失败，请检查节点设置后重试'
-            toast.err(failedNodes.length > 1 ? `${failedNodes.length} 个节点生成失败，可点「重试失败项」。第一个原因：${reason}` : reason)
+            if (sequence) {
+              const label = liveGraphRef.current.nodes.find(n => n.id === failedNode.node_id)?.data.label
+              toast.err(`逐镜生成在「${label || failedNode.node_id}」停止。修好后点「重试失败项」继续。${reason}`)
+            } else toast.err(failedNodes.length > 1 ? `${failedNodes.length} 个节点生成失败，可点「重试失败项」。第一个原因：${reason}` : reason)
           } else if (
             ['succeeded', 'reused'].includes(out.run.status)
           ) {
@@ -10811,14 +11606,21 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
 
   function updateNode(id: string, patch: Partial<FlowData>) {
     let nextPatch = patch
+    if ('model_str' in patch) {
+      const params = nodes.find(node => node.id === id)?.data.params
+      if (params?.model_str) {
+        const { model_str: _oldModel, ...rest } = params
+        nextPatch = { ...patch, params: { ...rest, ...patch.params } }
+      }
+    }
     if ('workflow_id' in patch || 'execution_engine' in patch) {
       const current = nodes.find((node) => node.id === id)
       if (current) {
         const nextData = { ...current.data, ...patch }
         const isV2V = nodeUsesV2VWorkflow(nextData, comfyWorkflows)
-        nextPatch = { ...patch, v2v_source_required: isV2V }
+        nextPatch = { ...nextPatch, v2v_source_required: isV2V }
         if (isV2V) {
-          setEdges((currentEdges) => currentEdges.map((edge) => edge.target === id
+          setEdges((currentEdges) => currentEdges.map((edge) => edge.target === id && edge.data?.role !== 'voice_reference'
             ? { ...edge, data: { ...edge.data, role: defaultEdgeRole(
                 nodes.find((node) => node.id === edge.source),
                 { ...current, data: nextData }, comfyWorkflows,
@@ -10841,6 +11643,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       current.map((node) =>
         node.id === id ? { ...node, data: {
           ...node.data,
+          params: editedShotParams(node.data, nextPatch.prompt),
           ...(node.data.workspace_id && 'prompt' in nextPatch && nextPatch.prompt !== node.data.prompt
             ? { workspace_video_status: 'stale' } : {}),
           ...nextPatch,
@@ -10858,11 +11661,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   }
 
   function mergeProjectAssetNodeData(node: FlowNode, asset: ProjectAsset): FlowNode {
-    const mergedAssetUrl =
-      asset.image_url ||
-      (typeof node.data.asset_url === 'string' ? node.data.asset_url : '') ||
-      (typeof node.data.previewUrl === 'string' ? node.data.previewUrl : '') ||
-      undefined
+    const mergedAssetUrl = asset.image_url || undefined
     return {
       ...node,
       data: {
@@ -10873,7 +11672,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         source_prompt: asset.prompt || asset.description || '',
         status: projectAssetRunStatus(asset.status, Boolean(mergedAssetUrl)),
         project_asset_id: asset.id,
-        asset_id: asset.asset_id || node.data.asset_id,
+        asset_id: asset.asset_id || undefined,
         asset_kind: asset.kind,
         asset_url: mergedAssetUrl,
         ref_urls: asset.ref_urls,
@@ -10883,6 +11682,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         voice_key: asset.voice_key || undefined,
         audio_text: asset.audio_text || undefined,
         asset_stale: assetImageStale(asset)?.text,
+        prompt_customized: asset.prompt_customized,
       },
     }
   }
@@ -10929,17 +11729,12 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
           `/projects/${String(node?.data.asset_project_id || id)}/assets/${assetId}`,
           body,
         )
-        setNodes((current) =>
-          current.map((item) =>
-            item.id === nodeId ? {
-              ...mergeProjectAssetNodeData(item, out.asset),
-              data: {
-                ...mergeProjectAssetNodeData(item, out.asset).data,
-                ...projectAssetPending.current.get(nodeId),
-              },
-            } : item,
-          ),
-        )
+        // 下一次提交会取走 pending。先合并再映射 name → label，避免上一条响应冲掉正在输入的名字。
+        const latest = { ...out.asset, ...projectAssetPending.current.get(nodeId) }
+        setNodes(current => current.map(item =>
+          item.id === nodeId && item.data.project_asset_id === assetId ? mergeProjectAssetNodeData(item, latest) : item,
+        ))
+        setProjectAssets(current => current.map(item => item.id === assetId ? latest : item))
         return true
       } catch (error) {
         toast.err((error as Error).message)
@@ -10967,9 +11762,10 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   function saveProjectAsset(nodeId: string, changes: ProjectAssetSavePatch) {
     const node = nodes.find((item) => item.id === nodeId)
     if (!node) return
+    const { name, ...fields } = changes
     updateNode(nodeId, {
-      ...changes,
-      ...(changes.name !== undefined ? { label: changes.name } : {}),
+      ...fields,
+      ...(name !== undefined ? { label: name } : {}),
     } as Partial<FlowData>)
     if (!node.data.project_asset_id) return
     const pending = {
@@ -11023,7 +11819,18 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
   }
 
+  function setSuggestion(id: string, value?: PromptCandidate | 'pending') {
+    setSuggestions(current => {
+      const next = new Map(current)
+      if (value) next.set(id, value)
+      else next.delete(id)
+      return next
+    })
+  }
+
   async function optimizePrompt(id: string) {
+    const previous = suggestions.get(id)
+    if (previous === 'pending') return
     const node = nodes.find((item) => item.id === id)
     if (
       !node ||
@@ -11048,7 +11855,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       )
       return
     }
-    setOptimizingId(id)
+    setSuggestion(id, 'pending')
+    const current = () => !unmountedRef.current && liveGraphRef.current.nodes.some(item => item.id === id)
     try {
       const out = await post<{
         prompt: string
@@ -11059,7 +11867,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         source_prompt: source,
         ...promptPolishContext(node, nodes, edges),
       })
-      setPromptCandidate({
+      if (!current()) return
+      setSuggestion(id, {
         nodeId: id,
         source: out.source_prompt?.trim() || source,
         prompt: out.prompt.trim() || source,
@@ -11068,14 +11877,14 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       })
       toast.ok(out.mock ? '本地优化已生成' : '优化结果已生成')
     } catch (error) {
+      if (!current()) return
+      setSuggestion(id, previous)
       toast.err(explainFailure(error).text)
-    } finally {
-      setOptimizingId(null)
     }
   }
 
   function updateCandidate(value: string) {
-    setPromptCandidate((current) => (current ? { ...current, prompt: value } : current))
+    if (promptCandidate) setSuggestion(promptCandidate.nodeId, { ...promptCandidate, prompt: value })
   }
 
   function restorePrompt(id: string) {
@@ -11095,7 +11904,11 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
 
   function adoptCandidate(id: string) {
     if (!promptCandidate || promptCandidate.nodeId !== id) return
-    const node = nodes.find((item) => item.id === id)
+    const node = liveGraphRef.current.nodes.find((item) => item.id === id)
+    if (!node || String(node.data.prompt || '').trim() !== promptCandidate.source) {
+      toast.warn('原文已修改，请复制需要的内容或重新优化')
+      return
+    }
     updateNode(id, {
       prompt: promptCandidate.prompt.trim(),
       source_prompt: promptCandidate.source,
@@ -11104,7 +11917,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     if (node?.data.nodeType === 'project_asset') {
       saveProjectAsset(id, { prompt: promptCandidate.prompt.trim() })
     }
-    setPromptCandidate(null)
+    setSuggestion(id)
     toast.ok('已采用优化结果')
   }
 
@@ -11191,32 +12004,34 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         .map(({ asset }) => asset)
         .filter((asset) => !current.some((item) => item.id === asset.id)),
     ])
-    return uploaded.map(({ asset, fileName }) => {
-      const url = asset.url || ''
-      const ratio =
-        asset.width && asset.height ? `${asset.width}:${asset.height}` : '16:9'
-      return {
-        id: `asset-${createId().slice(0, 8)}`,
-        type: 'canvasNode',
-        position: { x: 0, y: 0 },
-        data: {
-          ...initialNodeData('project_asset'),
-          nodeType: 'project_asset',
-          label: asset.title || fileName,
-          asset_id: asset.id,
-          asset_kind: asset.type,
-          video_url: asset.type === 'video' ? url : undefined,
-          asset_url: asset.type === 'image' ? url : undefined,
-          audio_url: asset.type === 'audio' ? url : undefined,
-          params: { ratio },
-          status: 'succeeded',
-          previewUrl: asset.type === 'image' ? url : undefined,
-          outputUrl: asset.type === 'video' ? url : undefined,
-          audioUrl: asset.type === 'audio' ? url : undefined,
-        },
-        zIndex: 1,
-      }
-    })
+    return uploaded.map(({ asset, fileName }) => mediaNodeForAsset(asset, fileName))
+  }
+
+  function mediaNodeForAsset(asset: Asset, fallbackLabel: string): FlowNode {
+    const url = asset.url || ''
+    const ratio =
+      asset.width && asset.height ? `${asset.width}:${asset.height}` : '16:9'
+    return {
+      id: `asset-${createId().slice(0, 8)}`,
+      type: 'canvasNode',
+      position: { x: 0, y: 0 },
+      data: {
+        ...initialNodeData('project_asset'),
+        nodeType: 'project_asset',
+        label: asset.title || fallbackLabel,
+        asset_id: asset.id,
+        asset_kind: asset.type,
+        video_url: asset.type === 'video' ? url : undefined,
+        asset_url: asset.type === 'image' ? url : undefined,
+        audio_url: asset.type === 'audio' ? url : undefined,
+        params: { ratio },
+        status: 'succeeded',
+        previewUrl: asset.type === 'image' ? url : undefined,
+        outputUrl: asset.type === 'video' ? url : undefined,
+        audioUrl: asset.type === 'audio' ? url : undefined,
+      },
+      zIndex: 1,
+    }
   }
 
   async function importLocalMedia(fileList: FileList | null, target?: FlowNode, role: MediaDropRole = 'reference') {
@@ -11582,9 +12397,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         (edge) => !removedNodeIds.has(edge.source) && !removedNodeIds.has(edge.target),
       ),
     )
-    if (promptCandidate && removedNodeIds.has(promptCandidate.nodeId)) {
-      setPromptCandidate(null)
-    }
+    setSuggestions(current => new Map([...current].filter(([id]) => !removedNodeIds.has(id))))
     if (expandedId && removedNodeIds.has(expandedId)) setExpandedId(null)
     setSelectedId(null)
   }
@@ -11595,7 +12408,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     duplicateNodesAt(ids.flatMap(id => {
       const source = nodeById.get(id)
       return source ? [{ id, position: source.position }] : []
-    }), true)
+    }), 'copy')
   }
 
   function copySelected(nodeId = selectedId, silent = false) {
@@ -11647,13 +12460,18 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   }
 
   /** 复制选区内部的连线，避免副本继续驱动原有节点。 */
-  function duplicateNodesAt(positions: Array<{ id: string; position: XYPosition }>, autoPlace = false) {
+  function duplicateNodesAt(positions: Array<{ id: string; position: XYPosition }>, mode: 'drag' | 'copy' | 'draft' = 'drag', checklist?: string) {
     const copyIds = new Map<string, string>()
     const copies: FlowNode[] = []
     for (const item of positions) {
       const source = nodeById.get(item.id)
       if (!source || !canCopyCanvasNode(source)) continue
       const copy = cloneCanvasNode(source, item.position)
+      if (mode === 'draft') {
+        copy.data.label = (source.data.label || TYPE_LABEL[source.data.nodeType]) + (checklist ? ' · 返修' : ' · 草稿')
+        for (const key of ['asset_id', 'asset_ids', 'asset_url', 'preview_url', 'video_url', 'output_url', 'audio_url',
+          'previewUrl', 'outputUrl', 'mediaDuration', 'mediaPrompt', 'asset_stale', 'last_run', 'error']) delete copy.data[key]
+      }
       copies.push(copy)
       copyIds.set(source.id, copy.id)
     }
@@ -11661,8 +12479,30 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       toast.warn('分组框、项目素材和剧本卡片不能创建副本，请选中普通节点')
       return
     }
+    const links = edges.flatMap(edge => {
+      const source = mode === 'draft' ? edge.source : copyIds.get(edge.source)
+      const target = copyIds.get(edge.target)
+      return source && target ? [{ ...edge, id: `e-${createId().slice(0, 8)}`, source, target, selected: false }] : []
+    })
+    const bounds = mode !== 'drag' && flowRef.current?.getNodesBounds([...copyIds.keys()])
+    // 清单只作注释，独立于提示词和输入连线，避免模型读出备注。
+    if (checklist) {
+      if (!bounds) return
+      const x = bounds.right + 64
+      const width = 350
+      const height = 260
+      copies.push({
+        id: 'note-' + createId().slice(0, 8), type: 'canvasNode', position: { x, y: bounds.top }, zIndex: 1,
+        data: { ...initialNodeData('note'), nodeType: 'note', label: '返修清单', note_text: checklist, width, height },
+      })
+      bounds.right = x + width
+      bounds.bottom = Math.max(bounds.bottom, bounds.top + height)
+    }
+    if (nodes.length + copies.length > CANVAS_SAVE_NODE_LIMIT || edges.length + links.length > CANVAS_SAVE_EDGE_LIMIT) {
+      toast.warn(`复制会超过画布上限（${CANVAS_SAVE_NODE_LIMIT} 个节点、${CANVAS_SAVE_EDGE_LIMIT} 条连线），请先精简画布`)
+      return
+    }
     // 整块平移，保留节点间距。Alt 拖动时尊重用户指定的落点。
-    const bounds = autoPlace && flowRef.current?.getNodesBounds([...copyIds.keys()])
     if (bounds) {
       const width = bounds.right - bounds.left
       const height = bounds.bottom - bounds.top
@@ -11670,9 +12510,9 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       for (const copy of copies) {
         copy.position = { x: spot.x + copy.position.x - bounds.left, y: spot.y + copy.position.y - bounds.top }
       }
-      if (!fitsInCanvas(spot, width, height)) {
-        const ids = [...copyIds.keys(), ...copyIds.values()]
-        window.requestAnimationFrame(() => flowRef.current?.fitView({ nodes: ids.map(id => ({ id })), padding: 0.12, maxZoom: viewportRef.current.zoom }))
+      if (checklist || !fitsInCanvas(spot, width, height)) {
+        const ids = checklist ? copies.map(n => n.id) : [...copyIds.keys(), ...copyIds.values()]
+        window.requestAnimationFrame(() => flowRef.current?.fitView({ nodes: ids.map(id => ({ id })), padding: 0.12, maxZoom: checklist ? 1 : viewportRef.current.zoom }))
       }
     }
     settleHistory()
@@ -11680,14 +12520,18 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       ...current.map((node) => (node.selected ? { ...node, selected: false } : node)),
       ...copies,
     ])
-    const links = edges.flatMap(edge => {
-      const source = copyIds.get(edge.source)
-      const target = copyIds.get(edge.target)
-      return source && target ? [{ ...edge, id: `e-${createId().slice(0, 8)}`, source, target, selected: false }] : []
-    })
     if (links.length) setEdges(current => [...current, ...links])
-    setPromptCandidate(null)
     selectCanvasNodes([...copyIds.values()])
+    if (checklist) {
+      setMediaDialog(null)
+      setReviewOpen(false)
+      toast.ok('已创建返修草稿和清单，原片保留 · Ctrl+Z 撤销')
+      return
+    }
+    if (mode === 'draft') {
+      toast.ok(`已复用 ${links.length} 路输入，新草稿可独立修改 · Ctrl+Z 撤销`)
+      return
+    }
     const skipped = positions.length - copies.length
     toast.ok(skipped ? `已复制 ${copies.length} 个节点，跳过 ${skipped} 个不可复制的节点` : copies.length > 1 ? `已复制 ${copies.length} 个节点` : '已复制节点')
   }
@@ -11714,7 +12558,6 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         ? current.map((edge) => ({ ...edge, selected: false }))
         : current,
     )
-    setPromptCandidate(null)
     setSelectedId(copy.id)
     setNodeMenu(null)
     if (reveal) window.requestAnimationFrame(() => focusCanvasNode(copy.id))
@@ -11735,6 +12578,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   }
 
   function selectCanvasNodes(ids: string[]) {
+    setFramedNode('')
     setSelectedNodeIds(ids)
     setEdges((current) => current.some((edge) => edge.selected)
       ? current.map((edge) => edge.selected ? { ...edge, selected: false } : edge)
@@ -11795,7 +12639,6 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         : current,
     )
     setSelectedId(nodeId)
-    setPromptCandidate((current) => (current?.nodeId === nodeId ? current : null))
     setAddMenu(null)
     setCanvasMenu(null)
     setNodeMenu(null)
@@ -12259,7 +13102,12 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     setEdgesVisible(open => !open)
   }
 
-  function addTextOutput(sourceId: string, type: 'video_generation' | 'audio_generation') {
+  function toggleRelatedEdges() {
+    setEdgesVisible(true)
+    setRelatedEdgesOnly(only => !edgesVisible || !only)
+  }
+
+  function addTextOutput(sourceId: string, type: 'image_generation' | 'video_generation' | 'audio_generation') {
     const source = nodeById.get(sourceId)
     if (!source || canvasReadOnlyRef.current) return
     const linked = edges.find(edge => edge.source === sourceId && nodeById.get(edge.target)?.data.nodeType === type)
@@ -12381,6 +13229,28 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     return 'image'
   }
 
+  function reuseShotReference(change: ReferenceSwap, targetId: string) {
+    const graph = liveGraphRef.current
+    const edge = graph.edges.find(e => e.id === change.edge && e.target === targetId)
+    const source = graph.nodes.find(n => n.id === change.from)
+    const target = graph.nodes.find(n => n.id === targetId)
+    const voice = change.kind === 'voice'
+    const matches = voice
+      ? edge?.data?.role === 'voice_reference' && edge.data.voice_actor === change.name && source?.data.asset_kind === 'audio'
+      : !edge?.data?.role || edge.data.role === 'reference'
+    if (!change.canReuse || !edge || edge.source !== change.to || !matches
+      || source?.data.nodeType !== 'project_asset' || target?.data.nodeType !== 'video_generation'
+      || target.data.workspace_id || (!voice && target.data.prompt_reference_layout?.length)
+      || graph.edges.some(e => e.target === change.from || (e.source === change.from && e.target === targetId))) {
+      toast.warn('连线已变化，请重新检查本镜')
+      return
+    }
+    settleHistory()
+    setEdges(graph.edges.map(e => e === edge ? { ...e, source: source.id } : e))
+    const status = change.switchLight ? '本镜已改用「' + change.name + '」' : '「' + change.name + '」已沿用' + (voice ? '上次音色' : '前图')
+    setReviewNotice(status + '，Ctrl+Z 可撤销')
+  }
+
   /**
    * 多选连线：框选 / Shift 多选后从其中任一节点的输出口拖到目标，所有选中的节点一起连过去。
    * 类型不匹配、自连、重复、成环、超过输入上限的跳过并说明原因；只 setEdges 一次 = 一步撤销。
@@ -12394,11 +13264,55 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       toast.warn('请在剧本工坊修改片段素材')
       return
     }
+    const nextEdges = [...graph.edges]
+    const { added, skipped, detail } = appendConnections(sourceIds, target, byId, nextEdges, 'selection')
+    if (added) {
+      settleHistory()
+      setEdges(nextEdges)
+    }
+    const name = String(target.data.label || TYPE_LABEL[target.data.nodeType] || '目标节点')
+    if (!added) toast.warn(skipped ? `没有连上「${name}」：跳过 ${skipped} 个（${detail}）` : '没有可连接的节点')
+    else if (skipped) toast.warn(`已连接 ${added} 个到「${name}」，跳过 ${skipped} 个（${detail}）`)
+    else toast.ok(`已连接 ${added} 个到「${name}」，Ctrl+Z 可一步撤回`)
+  }
+
+  function connectShotReferences(plan: { target: string; sources: string[] }[]) {
+    const graph = liveGraphRef.current
+    const byId = new Map(graph.nodes.map(node => [node.id, node]))
+    const nextEdges = [...graph.edges]
+    // 在副本中核对整份清单，有一处失效就不落盘，避免用户误以为全部补齐。
+    for (const item of plan) {
+      const target = byId.get(item.target)
+      if (!target || target.data.nodeType !== 'video_generation' || target.data.workspace_id ||
+        item.sources.some(id => byId.get(id)?.data.nodeType !== 'project_asset')) {
+        toast.warn('画布素材已变化，请重新核对参考图')
+        return false
+      }
+      const { added, detail } = appendConnections(item.sources, target, byId, nextEdges, 'shotReferences')
+      if (added !== item.sources.length) {
+        toast.warn('未补入参考图，请检查「' + (target.data.label || target.id) + '」' + detail)
+        return false
+      }
+    }
+    const added = nextEdges.length - graph.edges.length
+    if (!added || nextEdges.length > CANVAS_SAVE_EDGE_LIMIT) {
+      toast.warn('最多还能补入 ' + Math.max(0, CANVAS_SAVE_EDGE_LIMIT - graph.edges.length) + ' 张参考图，请减少勾选')
+      return false
+    }
+    settleHistory()
+    setEdges(nextEdges)
+    setReviewNotice('已为 ' + plan.length + ' 镜补入 ' + added + ' 张参考图，Ctrl+Z 可一步撤销')
+    return true
+  }
+
+  function appendConnections(sourceIds: string[], target: FlowNode, byId: Map<string, FlowNode>, nextEdges: Edge[],
+                             mode: 'selection' | 'shotReferences') {
+    const targetId = target.id
     const KIND_NAME = { image: '参考图', video: '视频', audio: '音频' } as const
     const caps = inputCapsOf(target)
     const counts: Record<string, number> = {}
     const occupied = new Set<string>()
-    for (const edge of graph.edges) {
+    for (const edge of nextEdges) {
       if (edge.target !== targetId) continue
       const from = byId.get(edge.source)
       if (from) counts[inputKindOf(from)] = (counts[inputKindOf(from)] || 0) + 1
@@ -12406,12 +13320,11 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
     const reasons = new Map<string, number>()
     const skip = (reason: string) => reasons.set(reason, (reasons.get(reason) || 0) + 1)
-    /* 分组框只是容器，不算参与连线；按画布从左到右排，超上限时保留靠左的 */
+    /* 框选从左到右连接；连戏检查按预览的场景、人物、道具顺序编号。 */
     const sources = [...new Set(sourceIds)]
       .map((sourceId) => byId.get(sourceId))
       .filter((node): node is FlowNode => Boolean(node && node.data.nodeType !== 'group'))
-      .sort((left, right) => left.position.x - right.position.x || left.position.y - right.position.y)
-    const nextEdges = [...graph.edges]
+    if (mode === 'selection') sources.sort((left, right) => left.position.x - right.position.x || left.position.y - right.position.y)
     const reaches = (from: string, to: string) => {
       const pending = [from]
       const seen = new Set<string>()
@@ -12429,13 +13342,13 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       if (source.id === targetId) { skip('不能连到自己'); continue }
       if (!COMPATIBLE_TARGETS[source.data.nodeType]?.has(target.data.nodeType)) { skip('类型不匹配'); continue }
       if (nextEdges.some((edge) => edge.source === source.id && edge.target === targetId)) { skip('已经连过'); continue }
-      if (reaches(targetId, source.id)) { skip('会形成循环'); continue }
+      if (nextEdges.some(edge => edge.target === source.id) && reaches(targetId, source.id)) { skip('会形成循环'); continue }
       const kind = inputKindOf(source)
       const cap = kind === 'text' ? undefined : caps[kind]
       if (cap !== undefined && (counts[kind] || 0) >= cap) { skip(`${KIND_NAME[kind as keyof typeof KIND_NAME]}超过上限 ${cap} 个`); continue }
       counts[kind] = (counts[kind] || 0) + 1
       /* 首帧 / 尾帧每个目标只能有一个，其余按参考处理 */
-      let role = defaultEdgeRole(source, target, comfyWorkflows)
+      let role = mode === 'shotReferences' ? 'reference' : defaultEdgeRole(source, target, comfyWorkflows)
       if (role === 'first_frame' || role === 'tail_frame') {
         const slot = inputSlot(canvasInputRole(role, source.data, target.data))
         if (occupied.has(slot)) role = 'reference'
@@ -12455,14 +13368,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
     const skipped = [...reasons.values()].reduce((sum, value) => sum + value, 0)
     const detail = [...reasons.entries()].map(([reason, count]) => `${reason} ${count} 个`).join('、')
-    if (added) {
-      settleHistory()
-      setEdges(nextEdges)
-    }
-    const name = String(target.data.label || TYPE_LABEL[target.data.nodeType] || '目标节点')
-    if (!added) toast.warn(skipped ? `没有连上「${name}」：跳过 ${skipped} 个（${detail}）` : '没有可连接的节点')
-    else if (skipped) toast.warn(`已连接 ${added} 个到「${name}」，跳过 ${skipped} 个（${detail}）`)
-    else toast.ok(`已连接 ${added} 个到「${name}」，Ctrl+Z 可一步撤回`)
+    return { added, skipped, detail }
   }
 
   function connectAsset(assetId: string, targetId: string) {
@@ -12532,7 +13438,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
     if (!asset) return
     const existing = findAssetNode(nodes, assetId)
-    const assetNodeId = existing?.id || `asset-${createId().slice(0, 8)}`
+    const assetNode = existing ?? mediaNodeForAsset(asset, '项目素材')
+    const assetNodeId = assetNode.id
     if (existing) {
       updateNode(existing.id, {
         label: asset.title || '项目素材',
@@ -12540,26 +13447,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         previewUrl: asset.url || undefined,
       })
     } else {
-      setNodes((current) => [
-        ...current,
-        {
-          id: assetNodeId,
-          type: 'canvasNode',
-          position: {
-            x: target.position.x,
-            y: Math.max(0, target.position.y - 220),
-          },
-          data: {
-            ...initialNodeData('project_asset'),
-            nodeType: 'project_asset',
-            label: asset.title || '项目素材',
-            asset_id: asset.id,
-            asset_url: asset.url || undefined,
-            previewUrl: asset.url || undefined,
-          },
-          zIndex: 1,
-        },
-      ])
+      layoutMediaNodes([assetNode], target.position, true)
+      setNodes((current) => [...current, assetNode])
     }
     setEdges((current) => {
       const existingEdge = current.find(
@@ -12667,6 +13556,11 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
   }
 
+  function previewIsCurrent(preview: RunPreview) {
+    return preview.revision === revisionRef.current && preview.inputRevision === canvasInputRevisionRef.current
+      && savedSnapshot.current === leaveStateRef.current.snapshot
+  }
+
   async function requestRunPreview(
     all = false,
     requestedTargetId = '',
@@ -12674,7 +13568,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     sourceEdges: Edge[] = edges,
     throwOnError = false,
     forceTarget = false,
-  ): Promise<CanvasPreview | null> {
+    targets?: string[],
+  ): Promise<RunPreview | null> {
     if (previewing || running || startingRunRef.current) return null
     if (!requestedTargetId) {
       toast.warn('请先选择一个可生成的节点')
@@ -12691,22 +13586,40 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       toast.err(sourceVideoError)
       return null
     }
+    const inputRevision = canvasInputRevisionRef.current
     setPreviewing(true)
     try {
       const revision = await persist(sourceNodes, sourceEdges)
+      if (unmountedRef.current) return null
       const out = await post<{ preview: CanvasPreview; revision: number }>(
         `/projects/${id}/canvas/preview`,
-        { target_node_id: requestedTargetId, all, force_target: forceTarget },
+        { target_node_id: requestedTargetId, target_node_ids: targets, all, force_target: forceTarget },
       )
-      revisionRef.current = out.revision || revision
-      return out.preview
+      if (unmountedRef.current) return null
+      // 预览是只读请求。慢响应既不能倒退本地版本，也不能替用户确认另一个版本的任务。
+      const prepared = { ...out.preview, revision, inputRevision }
+      if (out.revision !== revision || out.preview.target_node_id !== requestedTargetId || !previewIsCurrent(prepared)) {
+        throw new Error(STALE_PREVIEW)
+      }
+      return prepared
     } catch (error) {
+      if (unmountedRef.current) return null
       toast.err(explainFailure(error).text)
       if (throwOnError) throw error
       return null
     } finally {
       setPreviewing(false)
     }
+  }
+
+  function reviewWarnings() {
+    setRunPreview(null)
+    setReviewOpen('warnings')
+  }
+
+  function warningOptions(preview: CanvasPreview) {
+    const content = referenceWarning(preview)
+    return content && { content, danger: true, cancelText: '先去核对', onCancelClick: reviewWarnings }
   }
 
   async function preparePreview(
@@ -12716,6 +13629,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     sourceEdges: Edge[] = edges,
     throwOnError = false,
     forceTarget = false,
+    videoRetry?: AskOpts,
   ) {
     if (canvasReadOnlyRef.current) {
       notifyReadOnly()
@@ -12730,6 +13644,14 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       forceTarget,
     )
     if (!prepared) return false
+    const warning = warningOptions(prepared)
+    if (warning || videoRetry) {
+      const confirmed = await ask.confirm({
+        title: '出片前请核对分镜', okText: '仍按当前设置生成',
+        ...videoRetry, ...warning,
+      })
+      if (!confirmed) return false
+    }
     return launchRun(prepared, all, throwOnError, forceTarget)
   }
 
@@ -12844,10 +13766,10 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       startingRunRef.current = true
       try {
         const confirmed = await ask.confirm({
-          title: `重新生成${label}？`,
+          title: `重新生成「${label}」？`,
           /* 打磨 12：只出这一段。以前没带「连续生成」参数，后端按老规矩会接着把后面接这段尾帧的片段也一起出（多花云机时间、事先没说） */
-          body: '用当前的分镜提示词和生成设置重新出这一段，要用云机出片（按云机时长计费，一段大约 6–11 分钟），旧片会保留到新片出好。' +
-            '只出这一段：后面接这段尾帧的片段不会跟着出，会标成要重出，需要时到工作台时间轴上再点生成；上一段还没出好时，这一段单独起步、不接它的尾帧。',
+          body: '只重出这一段，旧片保留到新片完成。上一段还没出片时，本段会独立开场。' +
+            '后续使用本段尾帧的片段会标为需重出，需手动生成。费用按所选模型或云机用量计算。',
           okText: '重新生成',
           danger: true,
         })
@@ -12893,26 +13815,38 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       }
       return
     }
+    let videoRetry: AskOpts | undefined
     if (regenerate) {
       const label = node.data.label || TYPE_LABEL[node.data.nodeType]
-      const confirmed = await ask.confirm({
-        title: `重新生成${label}？`,
+      const confirm = {
+        title: label === TYPE_LABEL[node.data.nodeType] && MENU_LABEL[node.data.nodeType]
+          ? `重新生成${MENU_LABEL[node.data.nodeType]}？`
+          : `重新生成「${label}」？`,
         body: '只重新执行当前节点，未变化的上游素材继续复用。',
         okText: '重新生成',
-      })
-      if (!confirmed) return
+      }
+      // 重出视频等预检后把参考图提醒并入同一次确认。
+      if (node.data.nodeType === 'video_generation') videoRetry = confirm
+      else if (!await ask.confirm(confirm)) return
     }
-    await preparePreview(false, nodeId, nodes, edges, false, regenerate)
+    await preparePreview(false, nodeId, nodes, edges, false, regenerate, videoRetry)
   }
 
   async function launchRun(
-    prepared: CanvasPreview,
+    prepared: RunPreview,
     all: boolean,
     throwOnError = false,
     forceTarget = false,
     batchTargetIds: string[] = [],
+    sequential = false,
   ) {
-    if (!prepared || running || startingRunRef.current) return false
+    if (!prepared || running || startingRunRef.current || unmountedRef.current) return false
+    if (!previewIsCurrent(prepared)) {
+      setRunPreview(null)
+      toast.warn(STALE_PREVIEW)
+      if (throwOnError) throw new Error(STALE_PREVIEW)
+      return false
+    }
     if (canvasReadOnlyRef.current) {
       notifyReadOnly()
       return false
@@ -12925,7 +13859,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       const out = await post<{ run: CanvasRun; deduplicated?: boolean }>(`/projects/${id}/canvas/runs`, {
         target_node_id: prepared.target_node_id,
         ...(batch ? { target_node_ids: batchTargetIds } : {}),
-        revision: revisionRef.current,
+        ...(sequential ? { sequential: true } : {}),
+        revision: prepared.revision,
         confirmed: true,
         all,
         force_target: forceTarget,
@@ -12961,6 +13896,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       if (!active) setRunning(false)
       if (active) {
         if (batch && out.deduplicated) toast.warn('已有画布生成在运行，已接续它；这次批量生成没有启动')
+        else if (out.run.summary?.sequential) toast.push(`已开始逐镜生成，共 ${batchTargetIds.length} 镜，失败即停`)
         else toast.push(batch ? `已开始批量生成 ${batchTargetIds.length} 个节点` : '已开始生成')
       } else if (out.run.status === 'failed' || out.run.status === 'blocked') {
         const failedNode = (out.run.nodes || []).find((node) =>
@@ -12997,11 +13933,16 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
     /* G2（11-25）：花钱的失败项重试前先确认一次，写明其中几个出图、几个出视频；全是不花钱的就不弹。
        按最新画布数（已经删掉的节点后端会跳过，不算进去），类型以画布上现在的为准 */
-    const liveTypes = new Map(liveGraphRef.current.nodes.map((node) => [node.id, node.data.nodeType as string]))
-    const retryTypes = (run.nodes || [])
-      .filter((node) => ['failed', 'blocked'].includes(node.status) && liveTypes.has(node.node_id))
-      .map((node) => liveTypes.get(node.node_id) || node.node_type)
-    const retryConfirm = canvasRunRetryConfirm(retryTypes)
+    const live = new Map(liveGraphRef.current.nodes.map(node => [node.id, node.data]))
+    const failed = (run.nodes || []).filter(node =>
+      ['failed', 'blocked'].includes(node.status) || (interruptedSequence && node.status === 'canceled'))
+    const remaining = interruptedSequence ? (run.target_node_ids || []).filter(key => failed.some(node => node.node_id === key)) : []
+    if (interruptedSequence && (!remaining.length || remaining.some(key => live.get(key)?.nodeType !== 'video_generation'))) {
+      toast.warn('原来的逐镜生成目标已变化，请重新选择要生成的镜头')
+      return
+    }
+    const retryTypes = failed.filter(node => live.has(node.node_id)).map(node => live.get(node.node_id)?.nodeType || node.node_type)
+    const retryConfirm = canvasRunRetryConfirm(retryTypes, remaining.map(key => live.get(key)?.label || key))
     if (retryConfirm) {
       if (!(await ask.confirm(retryConfirm))) return
       if (running || startingRunRef.current || canvasReadOnlyRef.current) return
@@ -13033,7 +13974,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       else if (skipped.length) {
         const names = skipped.slice(0, 3).map((item) => `「${item.label || item.node_id}」${item.reason}`).join('；')
         toast.warn(`已按画布最新内容重试；${skipped.length} 个节点没重试：${names}${skipped.length > 3 ? ' 等' : ''}`)
-      } else toast.push('已按画布最新内容重试失败项（没变的结果直接复用）')
+      } else if (remaining.length) toast.push(`已从「${live.get(remaining[0])?.label || remaining[0]}」继续逐镜生成`)
+      else toast.push('已按画布最新内容重试失败项（没变的结果直接复用）')
     } catch (error) {
       setRunning(false)
       toast.err(`重试失败：${explainFailure(error).text}`)
@@ -13042,7 +13984,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
   }
 
-  /** 11-24 照 SHUO：多选「批量生成」。一次运行带上全部目标；后端同时最多跑 2 个，某个失败只挡它自己的下游 */
+  /** 批量生成默认并行，纯视频多选可在确认时改为逐镜生成。 */
   async function batchGenerateSelected() {
     /* 连点：第一次还在预览 / 等确认时，后面的点击直接忽略 */
     if (batchBusyRef.current) return
@@ -13074,50 +14016,54 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
     /* 某个节点还缺源视频等：只跳过它，其它照常生成（确认框里写明跳过了几个） */
     const invalidReasons: string[] = []
-    const targets = pickedTargets.filter((targetId) => {
+    const valid = pickedTargets.filter((targetId) => {
       const sourceVideoError = v2vSourceValidationError(nodes, edges, targetId, comfyWorkflows, false)
       if (sourceVideoError) invalidReasons.push(sourceVideoError)
       return !sourceVideoError
     })
-    if (!targets.length) {
+    if (!valid.length) {
       toast.err(invalidReasons[0] || '选中的节点都还不能生成')
       return
     }
-    setPreviewing(true)
-    let prepared: CanvasPreview | null = null
-    try {
-      const revision = await persist(nodes, edges)
-      const out = await post<{ preview: CanvasPreview; revision: number }>(
-        `/projects/${id}/canvas/preview`,
-        { target_node_id: targets[0], target_node_ids: targets, all: false, force_target: false },
-      )
-      revisionRef.current = out.revision || revision
-      prepared = out.preview
-    } catch (error) {
-      toast.err(explainFailure(error).text)
-      return
-    } finally {
-      setPreviewing(false)
-    }
+    const videos = valid.map(key => nodeById.get(key)!).filter(node => node.data.nodeType === 'video_generation')
+    const ordered = !invalidReasons.length && videos.length > 1 && videos.length === valid.length ? batchVideoOrder(videos) : []
+    const targets = ordered.length ? ordered.map(node => node.id) : valid
+    const prepared = await requestRunPreview(false, targets[0], nodes, edges, false, false, targets)
     if (!prepared) return
     /* 后端没重启时不认 target_node_ids，只会预览第一个：直接拦下，免得跑错 */
     if ((prepared.target_node_ids || []).length !== targets.length) {
       toast.err('后端还不支持批量生成，请先重启后端再试')
       return
     }
+    if (targets.some((target, index) => prepared.target_node_ids?.[index] !== target)) {
+      toast.warn(STALE_PREVIEW)
+      return
+    }
     const skipped = selectedNodeIds.length - pickedTargets.length
+    const warning = warningOptions(prepared)
+    const canSequence = ordered.length > 1 && prepared.sequential_supported
+    let sequential = false
     const confirmed = await ask.confirm({
       title: `批量生成 ${targets.length} 个节点？`,
+      ...warning,
       body:
-        `将生成选中的 ${targets.length} 个节点：要新提交 ${prepared.rerun_count} 个生成任务（含需要先跑的上游节点），` +
-        `${prepared.reuse_count} 个内容没变、直接复用。生成会调用模型、产生费用。` +
-        `同时最多跑 2 个，某个节点失败只影响它下游的节点，其它照常生成；中途可点「停止」。` +
+        `新提交 ${prepared.rerun_count} 个任务（含上游），复用 ${prepared.reuse_count} 个。生成会调用模型、产生费用。` +
+        '默认最多同时跑 2 个，失败只影响下游。中途可点「停止」。' +
         (skipped > 0 ? `另有 ${skipped} 个选中的节点（文本、素材、分组、工作台同步来的片段等）不参与批量生成。` : '') +
         (invalidReasons.length ? `${invalidReasons.length} 个节点还不能生成、先跳过（${invalidReasons[0]}）。` : ''),
+      content: canSequence || prepared.sequence_error ? <>
+        {canSequence ? <label className="sf-batch-sequence">
+          <input type="checkbox" onChange={e => { sequential = e.currentTarget.checked }} />
+          <strong>逐镜生成，失败即停</strong>
+          <span>{ordered.map(node => displayNodeLabel(node.data.label) || node.id).join(' → ')}</span>
+          <small>每次只跑一个任务，修好后可从失败处继续。</small>
+        </label> : <div className="sf-run-ref-warning">无法逐镜生成，{prepared.sequence_error}</div>}
+        {warning?.content}
+      </> : warning?.content,
       okText: `生成 ${targets.length} 个`,
     })
     if (!confirmed) return
-    await launchRun(prepared, false, false, false, targets)
+    await launchRun(prepared, false, false, false, targets, sequential)
   }
 
   /** 多选浮条「停止」：取消当前画布运行（已提交的任务一起取消，已生成的结果保留） */
@@ -13144,6 +14090,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   }
 
   async function cancelCanvasRun(runId: string) {
+    if (canceledRunIdsRef.current.has(runId)) return
     canceledRunIdsRef.current.add(runId)
     try {
       const out = await post<{ run: CanvasRun }>(`/projects/${id}/canvas/runs/${runId}/cancel`)
@@ -13192,7 +14139,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       return
     }
     const runId =
-      node?.data.run_state?.run_id || (RUN_ACTIVE.has(run?.status || '') ? run?.id : '')
+      runNodeById.get(nodeId)?.run_id || node?.data.run_state?.run_id
     if (!runId) {
       if (node && RUN_ACTIVE.has(node.data.status || node.data.run_state?.status || '')) {
         updateNode(nodeId, {
@@ -13225,27 +14172,14 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     sourceUrl: string,
     timeSec: number,
   ) {
-    const videoNode = nodes.find((node) => node.id === videoNodeId)
-    if (!videoNode) throw new Error('视频节点已不存在')
-    const out = await post<{ url: string }>(`/projects/${id}/canvas/frame`, {
-      url: sourceUrl,
-      time_sec: timeSec,
-    })
-    const response = await fetch(mediaUrl(out.url))
-    if (!response.ok) throw new Error(`读取截帧失败（${response.status}）`)
-    const blob = await response.blob()
-    const form = new FormData()
-    form.append(
-      'file',
-      new File([blob], `shotfilm-frame-${Date.now()}.jpg`, {
-        type: blob.type || 'image/jpeg',
-      }),
-    )
-    form.append('project_id', id)
-    const uploaded = await post<{ asset: Asset }>('/assets/upload', form)
-    const asset = uploaded.asset
+    const label = '截帧 ' + formatFrameTime(timeSec)
+    const asset = await frameAsset(sourceUrl, timeSec, label)
     if (asset.type !== 'image' || !asset.url) {
       throw new Error('截帧素材保存失败')
+    }
+    const videoNode = liveGraphRef.current.nodes.find((node) => node.id === videoNodeId)
+    if (!videoNode || canvasIdRef.current !== id || unmountedRef.current || canvasReadOnlyRef.current) {
+      throw new Error('画布或原视频已变更，截帧已保存在原项目')
     }
     const imageNodeId = `image-${createId().slice(0, 8)}`
     const ratio =
@@ -13255,14 +14189,11 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     const imageNode: FlowNode = {
       id: imageNodeId,
       type: 'canvasNode',
-      position: {
-        x: videoNode.position.x + 390,
-        y: videoNode.position.y,
-      },
+      position: videoNode.position,
       data: {
         ...initialNodeData('image_generation'),
         nodeType: 'image_generation',
-        label: `截帧 ${formatClock(timeSec)}`,
+        label,
         params: { ratio, size: '原帧' },
         status: 'succeeded',
         asset_id: asset.id,
@@ -13278,6 +14209,9 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       selected: true,
       zIndex: 1,
     }
+    const size = estimatedSize(imageNode)
+    imageNode.position = toolbarResultSpot(videoNode, size.width, size.height)
+    settleHistory()
     setAssets((current) =>
       current.some((item) => item.id === asset.id) ? current : [...current, asset],
     )
@@ -13299,6 +14233,74 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       },
     ])
     setSelectedId(imageNodeId)
+    positionCanvasNode(imageNodeId)
+  }
+
+  function createStoryboard(drafts: StoryboardNode[]) {
+    if (!selected || selected.id !== storyboardId || canvasReadOnlyRef.current || !drafts.length) return
+    const created: FlowNode[] = drafts.map(({ data }) => ({
+      id: 'video-' + createId().slice(0, 8), type: 'canvasNode', selected: true, zIndex: 1,
+      position: selected.position,
+      data: { ...data, nodeType: 'video_generation', status: 'idle' },
+    }))
+    // 连戏检查和顺序预演按列读。先填满一列，再向右换列。
+    const size = estimatedSize(created[0])
+    const rows = Math.max(1, Math.round(Math.sqrt(created.length * size.width / size.height / 1.6)))
+    const stepX = size.width + 80
+    const stepY = size.height + CAPTION_SAFE_GAP
+    const start = findFreeSpot(selected.position.x + estimatedSize(selected).width + 140, selected.position.y,
+      Math.ceil(created.length / rows) * stepX - 80, rows * stepY - CAPTION_SAFE_GAP, nodes)
+    created.forEach((node, i) => {
+      node.position = { x: start.x + Math.floor(i / rows) * stepX, y: start.y + i % rows * stepY }
+    })
+    const links = drafts.flatMap((draft, i) => draft.inputs.map(source => toFlowEdge({
+      id: 'e-' + createId().slice(0, 8), source, target: created[i].id, role: 'reference',
+    })))
+    settleHistory()
+    setNodes(current => [...current.map(n => n.selected ? { ...n, selected: false } : n), ...created])
+    if (links.length) setEdges(current => [...current, ...links])
+    setStoryboardId(null)
+    selectCanvasNodes(created.map(n => n.id))
+    if (created.length === 1) positionCanvasNode(created[0].id)
+    else window.requestAnimationFrame(() => flowRef.current?.fitView({ nodes: created, padding: 0.16, maxZoom: 1 }))
+    toast.ok('已创建 ' + created.length + ' 个视频节点，Ctrl+Z 可一次撤销')
+  }
+
+  function createNextShot(shot: CanvasAgentWorkflowShot, referenceIds: string[], linkTail: boolean, voiceId?: string) {
+    if (!selected || selected.id !== nextShot?.id || canvasReadOnlyRef.current) return
+    const { model_str, workflow_id, execution_engine, connection_pool, scope, params } = selected.data
+    const prompt = workflowVideoPrompt(shot)
+    const node: FlowNode = {
+      id: 'video-' + createId().slice(0, 8), type: 'canvasNode', selected: true, zIndex: 1,
+      position: selected.position,
+      data: {
+        nodeType: 'video_generation', status: 'idle', label: shot.label,
+        prompt, source_prompt: prompt, optimization_status: 'edited',
+        model_str, workflow_id, execution_engine, connection_pool, scope,
+        params: {
+          ratio: params?.ratio || '9:16', resolution: params?.resolution || '720p', duration: shot.duration,
+          generate_audio: shot.dialogue ? true : params?.generate_audio,
+          reference_scope: 'direct', ...workflowShotParams(shot),
+        },
+      },
+    }
+    const size = estimatedSize(node)
+    node.position = findFreeSpot(selected.position.x + estimatedSize(selected).width + 140,
+      selected.position.y, size.width, size.height, nodes)
+    const inputs = linkTail ? [...referenceIds, selected.id] : referenceIds
+    const links = inputs.map(source => toFlowEdge({
+      id: 'e-' + createId().slice(0, 8), source, target: node.id,
+      role: source === selected.id ? 'tail_frame' : 'reference',
+    }))
+    if (voiceId && shot.speaker) links.push(toFlowEdge({
+      id: 'e-' + createId().slice(0, 8), source: voiceId, target: node.id, role: 'voice_reference', voice_actor: shot.speaker,
+    }))
+    settleHistory()
+    setNodes(current => [...current.map(n => n.selected ? { ...n, selected: false } : n), node])
+    setEdges(current => [...current.map(e => e.selected ? { ...e, selected: false } : e), ...links])
+    setNextShot(null)
+    setSelectedId(node.id)
+    positionCanvasNode(node.id)
   }
 
   async function startNextShot(frameNodeId: string) {
@@ -13314,7 +14316,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     const [width, height] = String(frame.data.params?.ratio || '').split(':').map(Number)
     const ratio = closestCanvasAspectRatio(width, height)
     if (ratio) updateNode(nextShot.id, { params: { ...nextShot.data.params, ratio } })
-    connectNodes(frame, nextShot)
+    connectNodes(frame, nextShot, 'first_frame')
     window.requestAnimationFrame(() => focusCanvasNode(nextShot.id))
   }
 
@@ -13411,6 +14413,18 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     restoreSnapshot(previous)
   }
 
+  function restoreLocalDraft() {
+    if (!localDraft || !presenceRef.current.canSave() || localDraft.revision !== revisionRef.current ||
+      snapshot !== savedSnapshot.current || conflictRef.current) return
+    settleHistory()
+    const past = [...historyRef.current.past, snapshot].slice(-HISTORY_LIMIT)
+    historyRef.current = { past, future: [] }
+    setHistoryCounts({ undo: past.length, redo: 0 })
+    restoreSnapshot(localDraft.snapshot)
+    backedUp.current = localDraft
+    setLocalDraft(null)
+  }
+
   function redo() {
     settleHistory()
     const history = historyRef.current
@@ -13426,7 +14440,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
       /* 弹窗（素材库、合并视频、宫格裁剪等 Modal）开着时 Esc / 快捷键都归弹窗，画布不清选中 */
-      if (document.querySelector('.sf-workspace-prompt-mask, .sf-mask')) return
+      if (expandedId || document.querySelector('.sf-workspace-prompt-mask, .sf-mask')) return
       const target = event.target as HTMLElement | null
       const editing = !!target?.closest(
         'input, textarea, select, [contenteditable]:not([contenteditable="false"])',
@@ -13438,10 +14452,6 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         }
         if (immersiveCanvas) {
           setImmersiveCanvas(false)
-          return
-        }
-        if (expandedId) {
-          setExpandedId(null)
           return
         }
         if (editing) {
@@ -13465,6 +14475,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
           else stageRef.current?.querySelector<HTMLButtonElement>('.sh-add-btn')?.click()
           return
         }
+        if (singleSidebar) setAgentOpen(false)
         setAddPinned(false)
         setNodeRailOpen(true)
         setNodeRailFilter(current => current === 'related' ? 'all' : current)
@@ -13600,7 +14611,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       }
       if (key === 'b') {
         event.preventDefault()
-        toggleCanvasEdges()
+        if (event.shiftKey) toggleRelatedEdges()
+        else toggleCanvasEdges()
         return
       }
       if (event.key === 'Delete' || event.key === 'Backspace') {
@@ -13624,8 +14636,10 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     window.addEventListener('keydown', handleShortcut)
     return () => window.removeEventListener('keydown', handleShortcut)
   }, [
+    singleSidebar,
     selected,
     selectedEdge,
+    edgesVisible,
     selectedId,
     selectedNodeIds,
     nodeMenu,
@@ -13917,9 +14931,31 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
 
   /* ---------- 节点工具条：图片 / 视频处理 ---------- */
   const [mediaDialog, setMediaDialog] = useState<
-    { kind: 'grid' | 'crop' | 'trim' | 'annotate'; nodeId: string; src: string; time: number } | null
+    { kind: 'grid' | 'crop' | 'trim' | 'annotate'; nodeId: string; src: string; time: number }
+    | { kind: 'marks'; nodeId: string; src: string; time: number; projectId: string; clipId: string; label: string
+        guide?: RehearsalShot; trigger?: HTMLButtonElement }
+    | null
   >(null)
   const [mediaBusy, setMediaBusy] = useState(false)
+  const reviewed = mediaDialog?.kind === 'marks' ? nodeById.get(mediaDialog.nodeId) : undefined
+  const canRepair = reviewed && !canvasReadOnly && !running && reviewed.data.nodeType === 'video_generation' &&
+    reviewed.data.outputUrl === mediaDialog?.src && canCopyCanvasNode(reviewed) && !isClipVideo(reviewed.data) &&
+    !reviewed.data.asset_stale && ['idle', 'succeeded'].includes(reviewed.data.status || reviewed.data.run_state?.status || 'idle')
+
+  async function createRepairDraft(checklist: string) {
+    if (!reviewed || !canRepair || !await ask.confirm({
+      title: '创建返修草稿？',
+      body: '将复用原镜头的提示词、输入和生成设置。时间点和备注会作为独立注释保存在项目中。原片保留，不会启动生成。',
+      okText: '创建草稿',
+    })) return
+    const graph = liveGraphRef.current
+    if (unmountedRef.current || canvasIdRef.current !== id || canvasReadOnlyRef.current || startingRunRef.current ||
+      !graph.nodes.includes(reviewed) || graph.edges !== edges) {
+      toast.warn('画布已变化，请重新打开审片标记')
+      return
+    }
+    duplicateNodesAt([{ id: reviewed.id, position: reviewed.position }], 'draft', checklist)
+  }
   const mediaBusyRef = useRef(false)
   /** 「从素材库添加」弹窗；anchor 是右键 / 双击处的画布坐标，从工具栏打开时为空（放到视口中心） */
   const [libraryPicker, setLibraryPicker] = useState<{ anchor?: XYPosition } | null>(null)
@@ -13939,10 +14975,18 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     return out.asset
   }
 
-  async function uploadDerivedUrl(url: string, name: string): Promise<Asset> {
-    const response = await fetch(mediaUrl(url))
+  async function derivedMediaAsset(
+    endpoint: 'frame' | 'media', body: Record<string, unknown>, label: string,
+  ): Promise<Asset> {
+    const out = await post<{ url: string; asset?: Asset; kind?: string }>(`/projects/${id}/canvas/${endpoint}`, {
+      ...body, asset_title: label.slice(0, 150),
+    })
+    if (out.asset?.id && out.asset.url) return out.asset
+    // 旧后端只返回文件地址。
+    const response = await fetch(mediaUrl(out.url))
     if (!response.ok) throw new Error(`读取处理结果失败（${response.status}）`)
-    return uploadDerivedBlob(await response.blob(), name)
+    const ext = endpoint === 'frame' ? 'jpg' : out.kind === 'audio' ? 'm4a' : 'mp4'
+    return uploadDerivedBlob(await response.blob(), `${label}.${ext}`)
   }
 
   /** 处理结果统一落成「本地素材」节点：放在原节点右侧，可以再连到任何生成节点当参考 */
@@ -13968,6 +15012,11 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   }
 
   function placeDerivedAssets(source: FlowNode, items: Array<{ asset: Asset; label: string }>, cols = 1): FlowNode[] {
+    const latest = liveGraphRef.current.nodes.find(node => node.id === source.id)
+    if (!latest || canvasIdRef.current !== id || unmountedRef.current || canvasReadOnlyRef.current) {
+      throw new Error('画布或原节点已变更，处理结果已保存在原项目')
+    }
+    source = latest
     const size = estimatedSize(source as never)
     const drafts: FlowNode[] = items.map(({ asset, label }, index) => {
       const url = asset.url || ''
@@ -14017,14 +15066,14 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     ])
     setSelectedId(created.at(-1)?.id || null)
     window.setTimeout(() => {
+      if (canvasIdRef.current !== id || !liveGraphRef.current.nodes.some(node => node.selected && node.id === created.at(-1)?.id)) return
       void flowRef.current?.fitView({ nodes: [source, ...created].map((node) => ({ id: node.id })), padding: 0.2, maxZoom: 1, duration: 260 })
     }, 80)
     return created
   }
 
   async function frameAsset(url: string, timeSec: number, label: string): Promise<Asset> {
-    const out = await post<{ url: string }>(`/projects/${id}/canvas/frame`, { url, time_sec: timeSec })
-    return uploadDerivedUrl(out.url, `${label}-${Date.now()}.jpg`)
+    return derivedMediaAsset('frame', { url, time_sec: timeSec }, label)
   }
 
   async function withMediaBusy(label: string, job: () => Promise<void>) {
@@ -14058,6 +15107,12 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
     const name = String(source.data.label || TYPE_LABEL[source.data.nodeType] || '素材')
     const action = detail.action
+    if (action === 'marks') {
+      window.dispatchEvent(new CustomEvent(CANVAS_VIDEO_PLAY_EVENT))
+      setMediaDialog({ kind: action, nodeId: source.id, src: media.url, time: detail.time || 0,
+        label: displayNodeLabel(name), ...reviewTarget(id, source) })
+      return
+    }
     if (action === 'grid' || action === 'crop' || action === 'trim' || action === 'annotate') {
       setMediaDialog({ kind: action, nodeId: source.id, src: media.url, time: detail.time || 0 })
       return
@@ -14091,7 +15146,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         if (!next) return
         const ratio = String(source.data.params?.ratio || '')
         if (ratio) updateNode(next.id, { params: { ...next.data.params, ratio } })
-        connectNodes(frame, next)
+        connectNodes(frame, next, 'first_frame')
         window.requestAnimationFrame(() => focusCanvasNode(next.id))
       })
       return
@@ -14129,9 +15184,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     if (action === 'reverse' || action === 'extract_audio' || action === 'mute') {
       const text = action === 'reverse' ? '倒放' : action === 'extract_audio' ? '提取音频' : '去除声音'
       await withMediaBusy(text, async () => {
-        const out = await post<{ url: string; kind: 'audio' | 'video' }>(`/projects/${id}/canvas/media`, { url: media.url, op: action })
         const label = `${name} · ${text}`
-        const asset = await uploadDerivedUrl(out.url, `${label}.${out.kind === 'audio' ? 'm4a' : 'mp4'}`)
+        const asset = await derivedMediaAsset('media', { url: media.url, op: action }, label)
         placeDerivedAssets(source, [{ asset, label }])
       })
     }
@@ -14319,14 +15373,14 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   }
 
   /** 导入、粘贴和素材库共用排布。新素材围绕落点摆放，参考素材优先放在目标左边。 */
-  function layoutMediaNodes(created: FlowNode[], anchor: XYPosition, reference = false) {
+  function layoutMediaNodes(created: FlowNode[], anchor: XYPosition, reference = false, occupied = liveGraphRef.current.nodes) {
     const sizes = created.map((node) => estimatedSize(node as never))
     const count = created.length
     const cols = count <= 3 ? count : count === 4 ? 2 : count <= 9 ? 3 : 4
     const rows = Math.ceil(count / cols)
     /* 按真实宽高逐行排：每行左对齐、行与行之间按该行最高的节点留距，宽窄不一的图也不会空出大缝 */
     const gapX = 48
-    const gapY = 72
+    const gapY = CAPTION_SAFE_GAP
     const rowWidths: number[] = []
     const rowHeights: number[] = []
     for (let row = 0; row < rows; row += 1) {
@@ -14339,7 +15393,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     const start = reference
       ? { x: anchor.x - blockW - 120, y: anchor.y }
       : { x: Math.round(anchor.x - blockW / 2), y: Math.round(anchor.y - blockH / 2) }
-    const spot = findFreeSpot(start.x, start.y, blockW, blockH, liveGraphRef.current.nodes)
+    const spot = findFreeSpot(start.x, start.y, blockW, blockH, occupied)
     let rowTop = spot.y
     for (let row = 0; row < rows; row += 1) {
       let left = spot.x
@@ -14449,9 +15503,32 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     return String(video || (node.data.asset_kind === 'video' ? node.data.asset_id : '') || ids[0] || node.data.asset_id || '')
   }
 
+  const selectedImages = useMemo(() => {
+    if (selectedNodeIds.length !== 2) return []
+    return canvasReadingOrder(displayNodes.filter(node => selectedNodeIds.includes(node.id))).flatMap(compareImage)
+  }, [displayNodes, selectedNodeIds])
+  const linkedImages = useMemo(() => {
+    if (!nodeMenu) return []
+    const sources = new Set(edges.filter(edge => edge.target === nodeMenu.nodeId &&
+      (!edge.data?.role || edge.data.role === 'reference')).map(edge => edge.source))
+    if (!sources.size) return []
+    const shown = new Map(displayNodes.map(node => [node.id, node]))
+    const result = compareImage(shown.get(nodeMenu.nodeId))
+    return result.length ? [...sources].flatMap(key => compareImage(shown.get(key))).concat(result) : []
+  }, [displayNodes, edges, nodeMenu])
   const selectedVideoNodes = selectedNodeIds
     .map((nodeId) => nodeById.get(nodeId))
     .filter((node): node is FlowNode => Boolean(node && node.data.nodeType !== 'group' && node.data.outputUrl))
+  function compareVideos() {
+    const takes = canvasReadingOrder(selectedVideoNodes).map(node => ({
+      ...reviewTarget(id, node),
+      id: node.id, label: displayNodeLabel(node.data.label) || '视频', video_url: node.data.outputUrl!,
+      prompt: node.data.prompt, stale: node.data.status === 'stale',
+    }))
+    if (takes.length !== 2) return
+    window.dispatchEvent(new CustomEvent(CANVAS_VIDEO_PLAY_EVENT))
+    setComparison({ project: id, videos: [takes[0], takes[1]] })
+  }
   /** 多选里能「批量生成」的节点（项目素材走工作台出图、工作台成片节点不在画布里跑，都不算） */
   const batchTargetIds = selectedNodeIds.filter((nodeId) => {
     const node = nodeById.get(nodeId)
@@ -14461,18 +15538,6 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   /* 浏览器标签页标题提醒（和工作台同一套）：画布生成 / 合并视频在跑时「(N) 生成中」，页面在后台时跑完显示完成 / 失败 */
   canvasTabFailedRef.current = useTabTitleNotice(project?.title, (canvasRunActive ? 1 : 0) + activeMergeJobs.length)
   const ffMerge = ffmpegBlockReason(caps, 'merge')
-
-  /** 画布上的阅读顺序：从左到右；横向相差不到 120 的算同一列，列内从上到下 */
-  function canvasReadingOrder(list: FlowNode[]): FlowNode[] {
-    const sorted = [...list].sort((left, right) => left.position.x - right.position.x)
-    const columns: FlowNode[][] = []
-    for (const node of sorted) {
-      const column = columns.at(-1)
-      if (column && node.position.x - column[0].position.x < 120) column.push(node)
-      else columns.push([node])
-    }
-    return columns.flatMap((column) => column.sort((left, right) => left.position.y - right.position.y))
-  }
 
   function openMergeDialog() {
     const ordered = canvasReadingOrder(selectedVideoNodes)
@@ -14781,11 +15846,11 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     const source = dialog ? nodes.find((node) => node.id === dialog.nodeId) : null
     if (!dialog || !source) return
     await withMediaBusy('剪辑', async () => {
-      const out = await post<{ url: string }>(`/projects/${id}/canvas/media`, {
-        url: dialog.src, op: 'trim', start_sec: start, end_sec: end,
-      })
       const label = `${String(source.data.label || '视频')} · ${start.toFixed(1)}–${end.toFixed(1)}s`
-      placeDerivedAssets(source, [{ asset: await uploadDerivedUrl(out.url, `${label}.mp4`), label }])
+      const asset = await derivedMediaAsset('media', {
+        url: dialog.src, op: 'trim', start_sec: start, end_sec: end,
+      }, label)
+      placeDerivedAssets(source, [{ asset, label }])
       setMediaDialog(null)
     })
   }
@@ -15700,7 +16765,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       if (snapshot !== savedSnapshot.current) {
         await persist(liveGraphRef.current.nodes, liveGraphRef.current.edges)
       }
-      startTransition(() => nav(`/comic/${id}${query.size ? `?${query}` : ''}`))
+      query.set('from', 'canvas')
+      startTransition(() => nav(`/comic/${id}?${query}`))
     } catch {
       toast.err('素材或画布还没保存成功，请稍后重试')
       setSwitchingView(false)
@@ -15725,6 +16791,10 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   function focusCanvasNode(nodeId: string) {
     setExpandedId(null)
     selectNode(nodeId)
+    positionCanvasNode(nodeId)
+  }
+
+  function positionCanvasNode(nodeId: string, resize?: { preferred: number; applied: number }) {
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
         const stage = stageRef.current
@@ -15734,28 +16804,39 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         const node = stage.querySelector<HTMLElement>(
           `.beef-canvas-node[data-node-id="${CSS.escape(nodeId)}"]`,
         )
-        if (!node) return
+        if (!node || (resize && !node.classList.contains('is-selected'))) return
         const stageRect = stage.getBoundingClientRect()
         const nodeRect = node.getBoundingClientRect()
         const composer = node.querySelector<HTMLElement>('.sf-node-composer')
         const composerRect = composer?.getBoundingClientRect()
         const contentTop = nodeRect.top
-        // 定位时为节点工具条和手机顶部的创作工具各留一行。
+        // 没有悬浮工具条的节点也可能有上下游入口，不能压到手机顶部的创作工具下。
         const hasToolbar = node.querySelector('.cv-tb, .sh-node-toolbar')
-        const topPadding = hasToolbar ? (narrowCanvas ? 152 : 96) : 64
-        const bottomPadding = hasToolbar ? 72 : 96
         const tools = stage.querySelector<HTMLElement>('.sh-left-tools')
+        const mobileTools = tools && tools.offsetWidth > tools.offsetHeight
+        const linkHeight = mobileTools ? node.querySelector<HTMLElement>('.sf-node-connections')?.offsetHeight || 0 : 0
+        const side = composer?.hasAttribute('data-side')
+        const compactText = (side || (mobileTools && hasToolbar)) && composer?.classList.contains('sf-text-composer')
+        const compactVideo = composer?.dataset.side === 'compact' && mobileTools && hasToolbar
+        const topPadding = compactVideo ? 128
+          : compactText ? (mobileTools ? 108 : 62)
+          : hasToolbar ? (mobileTools ? 152 : 96)
+          : linkHeight ? 96 + linkHeight : 64
+        const bottomPadding = compactText || compactVideo ? 64 : hasToolbar || linkHeight ? 72 : 96
         const leftInset = tools && tools.offsetHeight > tools.offsetWidth ? tools.offsetLeft + tools.offsetWidth + 12 : 16
-        const availableWidth = Math.max(1, stageRect.width - leftInset - 16)
+        const availableWidth = Math.max(1, stageRect.width - leftInset - 16 - (side && composerRect ? composerRect.width + 26 : 0))
         const availableHeight = Math.max(1, stageRect.height - topPadding - bottomPadding)
-        const editorHeight = composerRect?.height || 0
-        const editorGap = composerRect ? Math.max(0, composerRect.top - nodeRect.bottom) : 0
+        const editorHeight = side ? 0 : composerRect?.height || 0
+        const editorGap = composerRect && !side ? Math.max(0, composerRect.top - nodeRect.bottom) : 0
         const scalableHeight = Math.max(1, nodeRect.height + editorGap)
+        // 只恢复因可用空间不足而缩小的比例，保留用户后续的手动缩放。
+        if (resize && current.zoom !== resize.applied) resize.preferred = current.zoom
         const zoom = Math.max(MIN_ZOOM, Math.min(
-          Math.max(0.85, current.zoom),
+          resize ? resize.preferred : Math.max(0.85, current.zoom),
           current.zoom * availableWidth / Math.max(1, nodeRect.width),
           current.zoom * Math.max(1, availableHeight - editorHeight) / scalableHeight,
         ))
+        if (resize) resize.applied = zoom
         const contentHeight = scalableHeight * zoom / current.zoom + editorHeight
         const anchor = flow.screenToFlowPosition({
           x: nodeRect.left + nodeRect.width / 2,
@@ -15771,6 +16852,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   }
 
   function toggleNodeRail(open = !showNodeRail) {
+    if (open && singleSidebar) setAgentOpen(false)
     setAddPinned(false)
     setNodeRailOpen(open)
     if (!narrowCanvas) localStorage.setItem('sf_canvas_node_rail_open', open ? '1' : '0')
@@ -16126,14 +17208,13 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
           )
           const target = nextNodes[targetIndex]
           if (!target || target.data.nodeType !== 'video_generation') continue
-          const outgoing = nextEdges.filter((edge) => edge.source === target.id)
           const replacement = replaceVideoNodeWithShots(
             action,
             target,
             createId().slice(0, 8),
           )
           if (!replacement.length) continue
-          nextEdges = nextEdges.filter((edge) => edge.source !== target.id)
+          nextEdges = splitVideoEdges(nextEdges, nextNodes, replacement)
           nextNodes = [
             ...nextNodes.slice(0, targetIndex),
             ...replacement,
@@ -16143,9 +17224,6 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
             appendConnection(replacement[index].id, replacement[index + 1].id)
           }
           const lastId = replacement.at(-1)?.id || target.id
-          for (const edge of outgoing) {
-            appendConnection(lastId, edge.target)
-          }
           replacement.forEach((node) => changedNodeIds.add(node.id))
           focusNodeId = lastId
           mutated = true
@@ -16159,10 +17237,9 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
             data: {
               ...node.data,
               ...patch,
-              params:
-                patch.params === undefined
-                  ? node.data.params
-                  : { ...(node.data.params || {}), ...patch.params },
+              params: patch.params === undefined
+                ? editedShotParams(node.data, patch.prompt)
+                : { ...editedShotParams(node.data, patch.prompt), ...patch.params },
               optimization_status:
                 patch.prompt === undefined
                   ? node.data.optimization_status
@@ -16214,6 +17291,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
               data: {
                 ...current.data,
                 prompt,
+                params: editedShotParams(current.data, prompt),
                 source_prompt: out.source_prompt?.trim() || source,
                 optimization_status: 'optimized',
               },
@@ -16394,6 +17472,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     sourceVideoAssetsByNode: referenceLinks.sourceVideoAssetsByNode,
     sourceVideoEdgesByNode: referenceLinks.sourceVideoEdgesByNode,
     promptRevision,
+    pendingPrompts,
     optimizingId,
     generationBusy: previewing || running,
     candidate: promptCandidate,
@@ -16404,8 +17483,14 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     relatedNodeIds: connections.relatedNodeIds,
     updateNode,
     updateParam: updateNodeParam,
+    setVoiceActor: (edgeId, actor) => {
+      settleHistory()
+      setEdges(current => current.map(edge => edge.id !== edgeId ? edge : {
+        ...edge, data: actor ? { role: 'voice_reference', voice_actor: actor } : { role: 'singing' },
+      }))
+    },
     saveProjectAsset,
-    flushProjectAsset: (nodeId) => void flushProjectAsset(nodeId),
+    flushProjectAsset,
     uploadProjectAssetMedia,
     importFrame: (nodeId, files, role) => {
       const target = nodeById.get(nodeId)
@@ -16415,25 +17500,31 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     optimizePrompt: (nodeId) => void optimizePrompt(nodeId),
     textPolishContext: nodeId => promptPolishContext(nodeById.get(nodeId)!, nodes, edges),
     addTextOutput,
+    openStoryboard: setStoryboardId,
     setTextPending,
     restorePrompt,
     updateCandidate,
     adoptCandidate,
-    discardCandidate: () => setPromptCandidate(null),
+    discardCandidate: () => { if (promptCandidate) setSuggestion(promptCandidate.nodeId) },
     selectNode,
     focusNode: focusCanvasNode,
     connectAsset,
     removeReference,
     removeNode: (nodeId) => void removeSelected(nodeId),
     expandNode: (nodeId) => {
+      if (canvasReadOnlyRef.current) return notifyReadOnly()
       selectNode(nodeId)
-      window.dispatchEvent(new CustomEvent(COMPOSER_EXPAND_EVENT, { detail: nodeId }))
+      setExpandedId(nodeId)
     },
     openMedia: (src, title, kind) => setLightboxMedia({ src, title, kind }),
     requestNodeGeneration,
     cancelNodeGeneration: (nodeId) => void cancelNodeGeneration(nodeId),
     captureVideoFrame,
     startNextShot: (frameNodeId) => void startNextShot(frameNodeId),
+    planNextShot: (nodeId, durations) => {
+      if (canvasReadOnlyRef.current) return notifyReadOnly()
+      setNextShot({ id: nodeId, durations })
+    },
     clearSelection,
     openWorkspace: () => void openComicWorkspace(),
   }
@@ -16506,6 +17597,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         onImport={menu.connection ? undefined : () => openMediaPicker(menu.fromToolbar ? undefined : menu.position)}
         pinned={pinned}
         onPin={!pinned && !showAddShelf && !narrowCanvas && menu.fromToolbar ? () => {
+          if (singleSidebar) setAgentOpen(false)
           setAddMenu(null)
           setAddPinned(true)
         } : undefined}
@@ -16609,6 +17701,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         ) : null}
         {showAddShelf ? renderAddMenu({ fromToolbar: true, x: 0, y: 0, position: { x: 0, y: 0 } }, true) : showNodeRail ? (
           <CanvasNodeRail
+            key={user?.id + ':' + id}
+            starKey={user?.id && id ? 'sf_canvas_stars:' + user.id + ':' + id : undefined}
             nodes={railNodes}
             connections={connections}
             selectedNodeIds={selectedNodeIds}
@@ -16616,6 +17710,13 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
             filter={nodeRailFilter}
             onQuery={setNodeRailQuery}
             onFilter={setNodeRailFilter}
+            framing={framingRelated}
+            onFrameRelated={(ids) => {
+              flushPromptEdits()
+              setFramedNode(ids[0])
+              if (narrowCanvas) toggleNodeRail(false)
+              flowRef.current?.fitView({ nodes: ids.map(id => ({ id })), padding: 0.12, maxZoom: 1 })
+            }}
             onSelect={(nodeId) => {
               if (narrowCanvas) toggleNodeRail(false)
               focusCanvasNode(nodeId)
@@ -16625,7 +17726,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
           />
         ) : null}
         <main
-          className={`sf-graph-stage${
+          className={`sf-graph-stage${framingRelated ? ' is-framing-related' : ''}${
             selected &&
             [
               'image_generation',
@@ -16676,7 +17777,21 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
               </> : <><IconUpload size={16} />{mediaDropHint}</>}
             </div>
           )}
-          <CanvasPresenceNotice mode={presence.mode} reason={presence.reason} onTakeOver={presence.takeOver} onViewOnly={presence.viewOnly} />
+          <CanvasPresenceNotice mode={presence.mode} reason={presence.reason} onTakeOver={presence.takeOver} onViewOnly={presence.viewOnly}
+            onReviewDraft={showDraft ? () => setDraftOpen(true) : undefined} />
+          {showDraft && localDraft && (draftOpen ? createPortal(
+            <CanvasRecoveryDialog draft={localDraft} current={savedCanvasSnapshot}
+              blocked={canvasReadOnly ? '此窗口为只读。可以复制文字，取回编辑权后再处理草稿。'
+                : localDraft.revision !== revisionRef.current || saveConflict ? '服务器已有新版。为保护新的改动，无法直接覆盖。'
+                : snapshot !== savedCanvasSnapshot ? '当前画布已有改动，无法直接覆盖。' : ''}
+              onClose={() => setDraftOpen(false)} onRestore={restoreLocalDraft}
+              onDiscard={() => { storeCanvasDraft(draftKey, null); setLocalDraft(null) }} />,
+            document.body
+          ) : !canvasReadOnly && !saveError && !savingBeforeLeave && (
+            <div className="sf-canvas-save-notice">
+              <button type="button" onClick={() => setDraftOpen(true)}>查看本地草稿</button>
+            </div>
+          ))}
           {loadedRef.current && !canvasReadOnly && (saveError || savingBeforeLeave) && (
             <div className="sf-canvas-save-notice" role={saveError ? 'alert' : 'status'}>
               {savingBeforeLeave ? <><span className="sf-spin" />正在保存画布…</> : saveConflict ? (
@@ -16687,7 +17802,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
                 </>
               ) : (
                 <>
-                  <span title={saveError}>未保存 · {saveError}</span>
+                  <span title={saveError}>未保存 · {saveError}{backupNotice && ' · ' + backupNotice}</span>
                   <button type="button" onClick={() => void flushCanvas()}>重试保存</button>
                 </>
               )}
@@ -16739,6 +17854,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
               showMiniMap={miniMapOpen}
               showGrid={gridVisible}
               showEdges={edgesVisible}
+              relatedEdgesOnly={relatedEdgesOnly}
               snapToGrid={snapGrid}
               onNodesDuplicate={(positions) => {
                 if (canvasReadOnlyRef.current) notifyReadOnly()
@@ -16746,18 +17862,18 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
               }}
               panMode={canvasTool === 'hand' || canvasReadOnly}
               overlayNodeId={
-                selectedId === activeGenerationTargetId
+                !framingRelated && selectedId === activeGenerationTargetId
                   ? activeGenerationTargetId
                   : ''
               }
               onOverlayHostChange={setGenerationDockHost}
               renderNode={(node, dragging, canvasInteracting) => (node.data as FlowData).nodeType === 'note' ? (
-                <CanvasNoteCard id={node.id} data={node.data as FlowData} selected={node.id === selectedId && !nodeMenu} />
+                <CanvasNoteCard id={node.id} data={node.data as FlowData} selected={node.id === selectedId && !nodeMenu && !framingRelated} />
               ) : (
                 <CanvasNodeCard
                   id={node.id}
                   data={node.data as FlowData}
-                  selected={node.id === selectedId && !nodeMenu}
+                  selected={node.id === selectedId && !nodeMenu && !framingRelated}
                   dragging={dragging}
                   canvasInteracting={canvasInteracting || switchingView}
                   videoPreviewLocked={
@@ -16767,6 +17883,9 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
                     node.id === selectedId ? editorActions.generationBusy : false
                   }
                   optimizing={node.id === optimizingId}
+                  modelRevision={node.id === selectedId ? modelRevision : 0}
+                  workflows={node.id === selectedId ? comfyWorkflows : undefined}
+                  workflowStatus={node.id === selectedId ? workflowStatus : undefined}
                   candidate={
                     editorActions.candidate?.nodeId === node.id
                       ? editorActions.candidate
@@ -16819,7 +17938,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
                 openCanvasMenu(position, event)
               }}
             />
-            {expandedNode && (
+            {expandedNode && !canvasReadOnly && (
               <ExpandedNodeEditor
                 node={expandedNode}
                 editor={editorActions}
@@ -16830,7 +17949,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
           {generationDockHost &&
           activeGenerationTarget &&
           activeGenerationTarget.data.nodeType === 'output' &&
-          selectedId === activeGenerationTargetId && !nodeMenu
+          selectedId === activeGenerationTargetId && !nodeMenu && !framingRelated
             ? createPortal(
                 <section
                   className={`sf-generation-dock${runPreview ? ' summary-open' : ''}${
@@ -16883,6 +18002,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
                       <span>本机/云端</span>
                     </div>
                   </div>
+                  {referenceWarning(runPreview, reviewWarnings)}
                   {runPreview.blocked_count > 0 ? (
                     <div className="sf-run-warning">
                       {runPreview.blocked_count} 个节点缺少输入或配置，执行时会标记为阻塞
@@ -16895,7 +18015,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
                   <div className="sf-run-active-top">
                     <span>
                       <span className="sf-spin" />
-                      正在生成
+                      {run?.summary?.sequential ? '逐镜生成中' : '正在生成'}
                     </span>
                     <span>
                       {runProgress.terminal}/{runProgress.total} 节点
@@ -16942,7 +18062,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
                       {run.summary?.rerun_count || 0} 个重跑
                     </span>
                   </div>
-                  {runProgress.failedCount ? (
+                  {canRetryRun ? (
                     <button
                       type="button"
                       className="sf-btn sm"
@@ -17099,6 +18219,17 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
           {selectedNodeIds.length > 1 ? (
             <div className="sf-canvas-selection-info" role="toolbar" aria-label="多选节点操作">
               <span>{selectedNodeIds.length} 个节点</span>
+              {selectedImages.length === 2 && (
+                <button type="button" onClick={() => setComparison({ project: id, images: selectedImages })}
+                  title="并排或滑动对照两张图，放大检查角色和场景">
+                  <Columns2 size={14} />图片对照
+                </button>
+              )}
+              {selectedNodeIds.length === 2 && selectedVideoNodes.length === 2 && (
+                <button type="button" onClick={compareVideos} title="同步对照两段视频，可切换声音和查看提示词">
+                  <Columns2 size={14} />视频对照
+                </button>
+              )}
               {canGroupSelection ? (
                 <button type="button" onClick={groupSelection} title="编组 (Ctrl+G)" aria-keyshortcuts="Control+G Meta+G"><Group size={14} />编组</button>
               ) : null}
@@ -17172,12 +18303,19 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
             >
               整理
             </button>
-            {!narrowCanvas && (
-              <button type="button" className={`sf-canvas-edge-toggle${edgesVisible ? '' : ' on'}`} aria-keyshortcuts="B"
+            {!narrowCanvas && !singleSidebar && (
+              <button type="button" className={`sf-canvas-edge-toggle${edgesVisible && !relatedEdgesOnly ? '' : ' on'}`} aria-keyshortcuts="B"
                 aria-label={edgesVisible ? '隐藏连接线' : '显示连接线'}
-                title={edgesVisible ? '隐藏连接线 (B)' : '显示连接线 (B)'}
+                title={!edgesVisible ? '显示连接线 (B)' : relatedEdgesOnly ? '隐藏连接线 (B) · Shift+B 查看全部连线' : '隐藏连接线 (B)'}
                 onClick={toggleCanvasEdges}>
-                {edgesVisible ? <Waypoints size={15} /> : <EyeOff size={15} />}连线
+                {edgesVisible ? <Waypoints size={15} /> : <EyeOff size={15} />}{edgesVisible && relatedEdgesOnly ? '关联线' : '连线'}
+              </button>
+            )}
+            {nodes.some(node => node.data.nodeType === 'video_generation' && !node.data.workspace_id) && (
+              <button type="button" className="sf-canvas-shot-review" data-ro-ok aria-haspopup="dialog"
+                aria-label="连戏检查" title="连戏检查 · 查看角色、台词时长和转场提醒"
+                onClick={() => setReviewOpen('all')}>
+                <ListChecks size={16} /><span>连戏检查</span>
               </button>
             )}
             <span className="sf-canvas-tool-sep" />
@@ -17228,13 +18366,25 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
               <button type="button" aria-pressed={gridVisible} onClick={() => setGridVisible(open => !open)}>
                 <Grid3x3 size={15} />网格点<kbd aria-hidden="true">.</kbd>
               </button>
-              {narrowCanvas && <button type="button" aria-pressed={edgesVisible} onClick={toggleCanvasEdges}>
+              {(narrowCanvas || singleSidebar) && <button type="button" aria-pressed={edgesVisible} onClick={toggleCanvasEdges}>
                 <Waypoints size={15} />连接线<kbd aria-hidden="true">B</kbd>
               </button>}
+              <button type="button" aria-pressed={edgesVisible && relatedEdgesOnly} onClick={toggleRelatedEdges}
+                aria-keyshortcuts="Shift+B" title="选择节点后只显示它们的上下游连线，取消选择恢复全图">
+                <Waypoints size={15} />只看关联线<kbd aria-hidden="true">⇧B</kbd>
+              </button>
               <button type="button" aria-pressed={snapGrid} onClick={() => setSnapGrid(on => !on)}
                 title="拖动时按住 Ctrl 可临时关闭吸附">
                 <LcMagnet size={15} />网格吸附
               </button>
+              {narrowCanvas && <button type="button" data-ro-ok onClick={() => setShortcutHelpOpen(true)}>
+                <IconHelp size={15} />快捷键帮助
+              </button>}
+              {canRetryRun && !canvasReadOnly && (
+                <button type="button" className="sf-canvas-compact-retry" disabled={running} onClick={() => void retryFailedRun()}>
+                  <IconRefresh size={15} />重试失败项
+                </button>
+              )}
             </CanvasViewOptions>
             <span className="sf-canvas-tool-sep" />
             <button
@@ -17246,7 +18396,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
             >
               <IconImmersive size={14} />
             </button>
-            <button
+            {!narrowCanvas && <button
               type="button"
               className="sf-canvas-shortcut-trigger"
               data-ro-ok
@@ -17255,7 +18405,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
               onClick={() => setShortcutHelpOpen(true)}
             >
               <IconHelp size={14} />
-            </button>
+            </button>}
             <div className="sh-canvas-info" aria-live="polite">
               <CanvasSelectionInfo selected={selected} selectedCount={selectedNodeIds.length} />
               {canRetryRun ? (
@@ -17379,6 +18529,15 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
                 <IconFolder size={14} />
                 <span className="sf-context-label">保存到素材库</span>
               </button>
+              {linkedImages.length >= 2 && (
+                <button type="button" role="menuitem" onClick={() => {
+                  setComparison({ project: id, images: linkedImages })
+                  setNodeMenu(null)
+                }}>
+                  <Columns2 size={14} />
+                  <span className="sf-context-label">与参考图对照</span>
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"
@@ -17432,6 +18591,16 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
                 <span className="sf-context-label">创建副本</span>
                 <span className="sf-context-meta">Ctrl+D</span>
               </button>
+              {selectedNodeIds.length <= 1 && canCopyCanvasNode(nodeMenuNode) &&
+                ['image_generation', 'video_generation'].includes(nodeMenuNode.data.nodeType) &&
+                !isClipVideo(nodeMenuNode.data) && !isCapturedFrame(nodeMenuNode.data) &&
+                edges.some(edge => edge.target === nodeMenuNode.id) && (
+                <button type="button" role="menuitem" title="沿用提示词、生成设置和所有输入连线，保留原结果"
+                  onClick={() => duplicateNodesAt([{ id: nodeMenuNode.id, position: nodeMenuNode.position }], 'draft')}>
+                  <Waypoints size={14} />
+                  <span className="sf-context-label">复用输入建草稿</span>
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"
@@ -17539,10 +18708,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
             onView={focusAgentChanges}
             onUndo={undoAgentMessage}
             onToggleExpanded={() => setAgentExpanded((value) => !value)}
-            onClose={() => {
-              setAgentOpen(false)
-              setAgentExpanded(false)
-            }}
+            onClose={() => setAgentOpen(false)}
           />
         ) : null}
       </div>
@@ -17588,6 +18754,97 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         </div>,
         document.body,
       ) : null}
+      {reviewOpen && id && (
+        <CanvasShotReview
+          projectId={id}
+          initialFilter={reviewOpen}
+          notice={reviewNotice}
+          onNotice={setReviewNotice}
+          snapshot={snapshot}
+          nodes={nodeById}
+          selectedIds={selectedNodeIds}
+          onMark={(shot, time, trigger) => {
+            const source = nodeById.get(shot.id)
+            const src = source?.data.outputUrl
+            if (!source || !src || videoUrl(src) !== shot.video) {
+              toast.warn('成片已变化，请返回检查后重新预演')
+              return
+            }
+            setMediaDialog({ kind: 'marks', nodeId: shot.id, src, time, label: shot.label, trigger,
+              guide: shot.stale || source.data.status === 'stale' ? undefined : shot, ...reviewTarget(id, source) })
+          }}
+          onConnect={canvasReadOnly || running ? undefined : connectShotReferences}
+          onDetach={canvasReadOnly || running ? undefined : (target, source, edgeId) => {
+            const graph = liveGraphRef.current
+            const link = graph.edges.find(e => e.id === edgeId)
+            const text = graph.nodes.find(n => n.id === source)?.data.nodeType === 'prompt'
+            if (!link || link.target !== target || link.source !== source || (!text && link.data?.role !== 'reference')) {
+              toast.warn('连线已变化，请重新检查本镜')
+              return
+            }
+            settleHistory()
+            removeReference(edgeId)
+            setReviewNotice(text ? '已断开本镜文本，原稿仍保留。Ctrl+Z 可撤销' : '已移除本镜引用，素材仍保留。Ctrl+Z 可撤销')
+          }}
+          onReuse={canvasReadOnly || running ? undefined : reuseShotReference}
+          workflows={comfyWorkflows}
+          onAssign={canvasReadOnly || running ? undefined : (id, original, prompt, nextVoice) => {
+            const node = liveGraphRef.current.nodes.find(n => n.id === id)
+            if (!node || node.data.nodeType !== 'video_generation' || node.data.workspace_id || node.data.prompt !== original) {
+              toast.warn('镜头已变化，请重新检查本镜')
+              return
+            }
+            settleHistory()
+            updateNode(id, { ...textNodePatch(node.data, prompt), params: editedShotParams(node.data, prompt, true) })
+            const change = nextVoice === 'inner' ? '已改为心声，闭口留声' : nextVoice === 'dialogue' ? '已改为对白，开口说话' : '已更新本镜说话人'
+            setReviewNotice(change + '，Ctrl+Z 可撤销')
+          }}
+          onRepair={canvasReadOnly || running ? undefined : changes => {
+            settleHistory()
+            const patches = new Map(changes.map(({ id, ...patch }) => [id, patch]))
+            setNodes(current => current.map(node => {
+              const patch = patches.get(node.id)
+              return patch ? { ...node, data: { ...node.data, params: { ...node.data.params, ...patch } } } : node
+            }))
+            const summary = changes.length > 1 ? '已延长 ' + changes.length + ' 镜'
+              : 'duration' in changes[0] ? '本镜已延长到 ' + changes[0].duration + ' 秒' : '已开启本镜声音'
+            setReviewNotice(summary + '，Ctrl+Z 可撤销')
+          }}
+          onClose={() => setReviewOpen(false)}
+          onLocate={nodeId => { setReviewOpen(false); focusCanvasNode(nodeId) }}
+        />
+      )}
+      {selected && selected.id === storyboardId && !canvasReadOnly && (
+        <CanvasStoryboardDialog
+          source={String(selected.data.prompt || '')}
+          assets={nodes.filter(n => n.data.nodeType === 'project_asset')}
+          nodeCount={nodes.length}
+          edgeCount={edges.length}
+          onCreate={createStoryboard}
+          onClose={() => setStoryboardId(null)}
+        />
+      )}
+      {comparison?.project === id && ('images' in comparison ? (
+        <CanvasImageCompare images={comparison.images} onClose={() => setComparison(null)} />
+      ) : (
+        <Suspense fallback={<Modal open width={680} title="视频对照" onClose={() => setComparison(null)}>正在打开对照…</Modal>}>
+          <ClipCompareDialog videos={comparison.videos} onClose={() => setComparison(null)}
+            onLocate={nodeId => { setComparison(null); focusCanvasNode(nodeId) }} />
+        </Suspense>
+      ))}
+      {selected && nextShot && selected.id === nextShot.id && !canvasReadOnly && (
+        <CanvasNextShotDialog
+          source={selected.data}
+          durations={nextShot.durations}
+          voices={connections.upstream.filter(item => isAudioInput(item) && item.voiceActor && item.audioUrl)}
+          references={connections.upstream.flatMap(item => {
+            const node = nodeById.get(item.id)
+            return node && inputKindOf(node) === 'image' && (!item.role || item.role === 'reference') ? [node] : []
+          })}
+          onCreate={createNextShot}
+          onClose={() => setNextShot(null)}
+        />
+      )}
       {workshopDialog ? (
         <Modal open title="剧本工坊" sub="一张画布可以挂多个剧本：每个工坊的素材和分镜都会连回它自己" width={520}
           onClose={() => setWorkshopDialog(null)}
@@ -17688,6 +18945,19 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         <CropDialog src={mediaDialog.src} busy={mediaBusy} onClose={() => setMediaDialog(null)}
           onConfirm={(rect) => void confirmCrop(rect)} />
       ) : null}
+      {mediaDialog?.kind === 'marks' && (
+        <Suspense fallback={<Modal open width={680} title="审片标记" onClose={() => setMediaDialog(null)}>正在打开审片…</Modal>}>
+          <ClipMarkersDialog projectId={mediaDialog.projectId} projectTitle={project?.title || ''}
+            clipId={mediaDialog.clipId} url={mediaDialog.src} label={mediaDialog.label} time={mediaDialog.time}
+            guide={mediaDialog.guide}
+            onDraft={canRepair ? createRepairDraft : undefined}
+            onClose={() => {
+              setMediaDialog(null)
+              // 首次加载会经过占位弹窗，不能把焦点还给已经卸载的占位层。
+              if (mediaDialog.trigger) requestAnimationFrame(() => mediaDialog.trigger?.focus({ preventScroll: true }))
+            }} />
+        </Suspense>
+      )}
       {mediaDialog?.kind === 'trim' ? (
         <TrimDialog src={mediaDialog.src} initialTime={mediaDialog.time} busy={mediaBusy} onClose={() => setMediaDialog(null)}
           onConfirm={(start, end) => void confirmTrim(start, end)} />

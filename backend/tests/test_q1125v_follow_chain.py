@@ -12,30 +12,26 @@ def _episode(prompts):
         SimpleNamespace(id=f"c{i}", index=i, prompt=p, video_status="idle")
         for i, p in enumerate(prompts, start=1)
     ]
-    fragments = [SimpleNamespace(id=f"f{i}", clip_id=f"c{i}", clip_index=i) for i in range(1, len(prompts) + 1)]
+    fragments = {c.id: [SimpleNamespace(id=f"f{c.index}", clip_id=c.id, clip_index=c.index)] for c in clips}
     return clips, fragments
 
 
-def _patch(monkeypatch, *, other=None, follows=True, writing=()):
+def _patch(monkeypatch, *, other=None, follows=True):
     async def other_scope(*_a, **_k):
         return set(other or ())
 
-    async def follows_tail(_session, clip, prev, members=None):
+    async def follows_tail(_session, clip, prev, members=None, *, loaded=None):
         return follows(clip) if callable(follows) else follows
-
-    async def being_written(_session, _ctx, _episode_id, clip_id):
-        return clip_id in writing
 
     monkeypatch.setattr(comic, "_other_render_scope", other_scope)
     monkeypatch.setattr(comic, "_follows_previous_tail", follows_tail)
-    monkeypatch.setattr(comic, "_prompt_being_written", being_written)
 
 
 @pytest.mark.asyncio
 async def test_prompt_written_later_is_picked_up(monkeypatch):
     clips, fragments = _episode(["a", "b", "", "d"])
-    _patch(monkeypatch, writing={"c3"})
-    ids, waiting = await comic._extend_follow_chain(None, None, "ep", clips, fragments, {"f1"})
+    _patch(monkeypatch)
+    ids, waiting = await comic._extend_follow_chain(None, None, "ep", clips, fragments, {"f1"}, writers={3: ("task", True)})
     assert ids == {"f1", "f2"}
     assert waiting == 3  # 片段 03 正在写提示词：先等，不结束
 
@@ -76,7 +72,7 @@ async def test_stale_clip_not_taking_tail_stops_and_says_why(monkeypatch):
     notes = []
     ids, _waiting = await comic._extend_follow_chain(None, None, "ep", clips, fragments, {"f1"}, notes)
     assert ids == {"f1", "f2"}
-    assert notes and "片段 03" in notes[0] and "过期" in notes[0]
+    assert notes and notes[0][0] == "c3" and "片段 03" in notes[0][1] and "过期" in notes[0][1]
 
 
 @pytest.mark.asyncio

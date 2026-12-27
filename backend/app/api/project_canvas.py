@@ -15,7 +15,9 @@ import httpx
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.orm import defer
 
+from app.api.assets import register_media
 from app.deps import CurrentUser, SessionDep
 from app.models import (
     CanvasNodeRun,
@@ -51,7 +53,10 @@ from app.services.canvas_graph import (
 from app.services.canvas_runtime import (
     cancel_run,
     create_run,
+    node_result_asset_ids,
     preview_run,
+    recent_node_runs as _recent_node_runs,
+    review_canvas_shots,
     run_target_ids,
     serialize_run,
 )
@@ -642,22 +647,6 @@ async def _canvas_row(
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
-async def _recent_node_runs(session, project_id: str) -> dict[str, CanvasNodeRun]:
-    rows = (
-        await session.execute(
-            select(CanvasNodeRun)
-            .join(CanvasRun, CanvasRun.id == CanvasNodeRun.run_id)
-            .where(CanvasRun.project_id == project_id)
-            .order_by(CanvasNodeRun.created_at.desc())
-            .limit(600)
-        )
-    ).scalars().all()
-    out: dict[str, CanvasNodeRun] = {}
-    for row in rows:
-        out.setdefault(row.node_id, row)
-    return out
-
-
 ASSET_TASK_TYPES = ("extract_assets",)
 FAILURE_ERROR_LIMIT = 600
 
@@ -863,6 +852,19 @@ async def _run_payload(session, run: CanvasRun) -> dict:
     return serialize_run(run, list(nodes))
 
 
+async def _interrupted_sequence(session, user_id: str, project_id: str) -> dict | None:
+    # 只恢复最后一次运行的手动重试入口，不能越过更新的任务或用户主动停止的整批。
+    latest = await session.scalar(
+        select(CanvasRun).options(defer(CanvasRun.graph_json))
+        .where(CanvasRun.user_id == user_id, CanvasRun.project_id == project_id)
+        .order_by(CanvasRun.created_at.desc(), CanvasRun.started_at.desc().nulls_last()).limit(1)
+    )
+    if (latest and latest.status in ("failed", "partial_failed")
+            and isinstance(latest.summary_json, dict) and latest.summary_json.get("sequential")):
+        return await _run_payload(session, latest)
+    return None
+
+
 async def _frame_source(url: str, workdir: Path) -> Path:
     parsed = urlparse(url)
     source_url = parsed.path if "/static/" in parsed.path else url
@@ -953,7 +955,7 @@ def _canvas_payload(
                 "signature": latest.input_signature,
                 "result_version": latest.result_version,
                 "task_id": latest.task_id,
-                "asset_ids": latest.asset_ids or [],
+                "asset_ids": node_result_asset_ids(latest),
                 "error": latest.error or (task_errors or {}).get(latest.task_id or ""),
                 "blocking_reason": latest.blocking_reason,
                 "progress": result.get("progress"),
@@ -1001,17 +1003,19 @@ async def read_project_canvas(
     project = await _own_project(session, user, project_id)
     row = await _canvas_row(session, project.id)
     assets, _episodes, clips, fragments = await _load_graph(session, project)
-    node_runs = await _recent_node_runs(session, project.id)
-    return {
-        "canvas": _canvas_payload(
-            project,
-            row,
-            node_runs,
-            (assets, clips, fragments),
-            task_errors=await _node_task_errors(session, node_runs),
-            asset_failures=await _asset_failures(session, project, assets),
-        )
-    }
+    node_ids = [node["id"] for node in _base_graph(row, bool(assets or clips or fragments))["nodes"]]
+    node_runs = await _recent_node_runs(session, user.id, project.id, node_ids)
+    canvas = _canvas_payload(
+        project,
+        row,
+        node_runs,
+        (assets, clips, fragments),
+        task_errors=await _node_task_errors(session, node_runs),
+        asset_failures=await _asset_failures(session, project, assets),
+    )
+    if any(node.status in ("failed", "blocked", "canceled") for node in node_runs.values()):
+        canvas["retry_run"] = await _interrupted_sequence(session, user.id, project.id)
+    return {"canvas": canvas}
 
 
 @router.get("/{project_id}/canvas/failures", summary="画布素材节点的失败原因")
@@ -1063,7 +1067,16 @@ async def capture_project_canvas_frame(
     except (httpx.HTTPError, ValueError) as exc:
         dest.unlink(missing_ok=True)
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-    return {"url": storage.public_url(dest)}
+    return await _media_result(session, user.id, project_id, dest, body.asset_title)
+
+
+async def _media_result(session, user_id: str, project_id: str, path: Path, title: str | None) -> dict:
+    url = storage.public_url(path)
+    # 抽帧宫格等临时预览只要 URL，不逐张加入项目。
+    if not title:
+        return {"url": url}
+    asset = await register_media(session, user_id, project_id, path, url, title, path.stat().st_size)
+    return {"url": url, "asset": asset}
 
 
 # 倒放要把整段解码进内存，过长的视频直接拒绝，免得把机器卡死
@@ -1171,7 +1184,8 @@ async def process_project_canvas_media(
     except (httpx.HTTPError, ValueError) as exc:
         dest.unlink(missing_ok=True)
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-    return {"url": storage.public_url(dest), "kind": kind}
+    result = await _media_result(session, user.id, project_id, dest, body.asset_title)
+    return {**result, "kind": kind}
 
 
 def lite_save_payload(row) -> dict:
@@ -1217,17 +1231,17 @@ async def save_project_canvas(
         {node.id: node.position.model_dump() for node in body.nodes},
         {node.id for node in body.nodes if node.id.startswith(WORKSPACE_NODE_PREFIX)},
     )
-    workspace_settings = {
-        node.id: {
+    workspace_settings = {}
+    for node in body.nodes:
+        if not node.id.startswith(WORKSPACE_NODE_PREFIX):
+            continue
+        params = node.data.get("params")
+        if params is not None and not isinstance(params, dict):
+            raise HTTPException(422, f"「{node.data.get('label') or node.id}」的节点设置格式不正确")
+        workspace_settings[node.id] = {
             "model_str": str(node.data.get("model_str") or "")[:128],
-            **{
-                key: str(value)[:32]
-                for key, value in (node.data.get("params") or {}).items()
-                if key in ("ratio", "resolution")
-            },
+            **{key: str(value)[:32] for key, value in (params or {}).items() if key in ("ratio", "resolution")},
         }
-        for node in body.nodes if node.id.startswith(WORKSPACE_NODE_PREFIX)
-    }
     workspace_positions["workspace_settings"] = workspace_settings
     try:
         validate_graph(graph)
@@ -1256,10 +1270,23 @@ async def save_project_canvas(
         "canvas": _canvas_payload(
             project,
             row,
-            await _recent_node_runs(session, project.id),
+            await _recent_node_runs(session, user.id, project.id, [node["id"] for node in graph["nodes"]]),
             (assets, clips, fragments),
         )
     }
+
+
+@router.post("/{project_id}/canvas/check-shots", summary="检查当前画布的台词、参考图与接戏方式")
+async def check_canvas_shots(
+    project_id: str, body: ProjectCanvasIn, user: CurrentUser, session: SessionDep,
+) -> dict:
+    await _own_project(session, user, project_id)
+    graph = strip_workspace_media(body.model_dump())
+    try:
+        validate_graph(graph)
+        return {"items": review_canvas_shots(graph)}
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
 
 @router.post("/{project_id}/canvas/preview", summary="预览项目画布增量生成")
@@ -1363,6 +1390,7 @@ async def start_project_canvas_run(
             all_nodes=body.all,
             force_target=body.force_target,
             target_node_ids=body.target_node_ids,
+            sequential=body.sequential,
         )
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
@@ -1412,12 +1440,15 @@ class CanvasRetryIn(BaseModel):
     revision: int | None = Field(default=None, ge=0)
 
 
-async def _run_failed_node_ids(session, run_id: str) -> list[str]:
+async def _run_failed_node_ids(session, run_id: str, *, include_canceled: bool = False) -> list[str]:
+    statuses = ["failed", "blocked"]
+    if include_canceled:
+        statuses.append("canceled")
     rows = (
         await session.execute(
             select(CanvasNodeRun.node_id).where(
                 CanvasNodeRun.run_id == run_id,
-                CanvasNodeRun.status.in_(["failed", "blocked"]),
+                CanvasNodeRun.status.in_(statuses),
             )
         )
     ).scalars().all()
@@ -1458,10 +1489,18 @@ async def retry_failed_project_canvas_nodes(
         validate_graph(graph)
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    sequential = isinstance(old.summary_json, dict) and bool(old.summary_json.get("sequential"))
+    failed = await _run_failed_node_ids(session, old.id, include_canceled=sequential)
+    requested = run_target_ids(old)
+    if sequential:
+        requested = [key for key in requested if key in failed]
+        videos = {node["id"] for node in graph["nodes"] if node["type"] == "video_generation"}
+        if not requested or not videos.issuperset(requested):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "原来的逐镜生成目标已变化，请重新选择要生成的镜头")
     plan = plan_retry_targets(
         graph,
-        run_target_ids(old),
-        failed_node_ids=await _run_failed_node_ids(session, old.id),
+        requested,
+        failed_node_ids=failed,
         old_graph=old_graph,
     )
     targets: list[str] = plan["target_node_ids"]
@@ -1480,8 +1519,9 @@ async def retry_failed_project_canvas_nodes(
             revision=revision,
             target_node_id=targets[0],
             all_nodes=False,
-            # 批量生成的运行重试时，全部目标一起重试（失败的重跑，成功的复用）
             target_node_ids=targets if len(targets) > 1 else None,
+            sequential=sequential,
+            retry_node_ids=set(failed) if sequential else None,
         )
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc

@@ -255,6 +255,12 @@ class ProjectFragment(Base, UUIDPk, Timestamped):
     ref_image_urls: Mapped[list | None] = mapped_column(JSON, default=None)
     ref_video_urls: Mapped[list | None] = mapped_column(JSON, default=None)
     ref_audio_urls: Mapped[list | None] = mapped_column(JSON, default=None)
+    # 12-24：跨镜头角色参考的显式选择（人物一致性）——用户为这一镜明确指定要用哪些角色资产的定妆图，
+    # 持久化后不随重新生成丢失，覆盖本镜的自动文字匹配（_clip_asset_images_named / _h3_reference_assets
+    # 里按本镜文字猜哪个角色该出现的那一套）；只管「人物」，场景/道具仍按旧逻辑自动判定。
+    # None=未设置，完全按旧逻辑走（向下兼容，老项目/老分镜不受影响）；[] 会被存储层规整为 None（同
+    # ref_image_urls 的惯例，见 api/projects.py 的 _apply_fragment_fields）。
+    character_asset_ids: Mapped[list | None] = mapped_column(JSON, default=None)
 
 
 class ProjectClipVersion(Base, UUIDPk, Timestamped):

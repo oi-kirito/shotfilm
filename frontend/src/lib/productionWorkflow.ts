@@ -44,6 +44,7 @@ export function buildProductionNodes(action: Action, suffix: string, start: { x:
       label: shot.label, prompt: shot.video_prompt, source_prompt: shot.video_prompt,
       production_inputs: [...inputs, ...(continuity ? [{ source: previousVideoId, role: 'tail_frame' as const }] : [])], ...videoModel,
       params: { ...shot, image_prompt: undefined, reference_keys: undefined, video_prompt: undefined,
+        ...(typeof action.params.generate_audio === 'boolean' ? { generate_audio: action.params.generate_audio } : {}),
         ratio, resolution: action.params.resolution || '720p', duration: shot.duration,
         reference_scope: 'direct', image_role: 'reference_image' },
     }))

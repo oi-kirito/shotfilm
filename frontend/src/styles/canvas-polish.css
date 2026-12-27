@@ -427,7 +427,8 @@ html.sf-canvas-route .beef-canvas-node.is-entering { animation-duration: var(--c
 /* P8 画布二轮：提示词框避让。实在避不开别的节点时（data-crowded），没在输入也没悬停就略透明，
    让被盖住的节点能看出来；一聚焦或鼠标移上去就恢复不透明。位置本身由 ProjectCanvas 的 placeComposer 用 translate 算。 */
 html.sf-canvas-route .sf-canvas-editor .sf-node-composer { transition: border-color var(--cvp-fast) var(--cvp-out), opacity var(--cvp-fast) var(--cvp-out); }
-html.sf-canvas-route .sf-canvas-editor .sf-node-composer[data-crowded="1"]:not(:focus-within):not(:hover) { opacity: 0.84; }
+html.sf-canvas-route .sf-canvas-editor .sf-node-composer[data-crowded="1"]:not([data-side="compact"], :focus-within, :hover) { opacity: 0.84; }
+html.sf-canvas-route .sf-canvas-editor .sf-node-composer[data-side="compact"] { --cv-panel: var(--cv-panel-solid); }
 /* 视频工具条「更多」按钮打开时的按下态 */
 html.sf-canvas-route .sh-node-toolbar > button.is-open { background: var(--cv-accent-soft) !important; color: #fff !important; }
 
@@ -534,6 +535,9 @@ html.sf-canvas-route .sf-canvas-editor .beef-canvas-node .sf-node-card.sf-node-p
 .sf-text-full-tools button:hover, .sf-text-full-close:hover { background: #262b34; color: #fff; }
 .sf-text-full-switch, .sf-text-full-close span { display: none; }
 .sf-text-full-count { font-size: 12px; color: #aab1bd; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sf-text-full-head > b + .sf-text-full-count { margin-left: auto; }
+.sf-text-full-input:only-child { grid-column: 1 / -1; }
+body:has(.sf-text-full-mask) .sf-toasts { top: auto; bottom: max(12px, env(safe-area-inset-bottom)); }
 .sf-text-full-body { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .sf-text-full-input {
   width: 100%; height: 100%; resize: none; border: 0; outline: none; padding: 20px 24px;
@@ -710,6 +714,11 @@ html.sf-canvas-route .sf-canvas-editor .beef-canvas-node .sf-node-card.sf-node-p
 }
 .sf-presence-banner > span:not(.sf-spin) { flex: 1; min-width: 0; }
 .sf-presence-banner > button { flex: none; white-space: nowrap; }
+@media (max-width: 600px) {
+  .sf-presence-banner:has(button + button) { flex-wrap: wrap; justify-content: flex-end; }
+  .sf-presence-banner:has(button + button) > span { flex-basis: calc(100% - 64px); }
+  .sf-presence-banner:has(button + button) > button { min-height: 36px; }
+}
 /* 只读时：会改画布的按钮看起来是停用的（点了会弹说明，不会真的执行） */
 .sf-workbench.is-canvas-readonly .sf-canvas-create-tools button:not([data-ro-ok]),
 .sf-workbench.is-canvas-readonly .sf-canvas-selection-info button,

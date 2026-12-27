@@ -26,12 +26,12 @@ test('adds multiple cloud machines using only ComfyUI addresses', async ({ page 
   })
   await page.goto('/settings')
   for (const host of ['cloud-a.example.com', 'cloud-b.example.com']) {
-    await page.getByRole('button', { name: '添加云机' }).click()
-    const form = page.locator('.sf-comfy-form')
+    await page.getByRole('button', { name: /^(添加 ComfyUI 机器|再添加一台)$/ }).click()
+    const form = page.locator('.sh-set-addrow')
     await expect(form.getByRole('textbox')).toHaveCount(1)
-    await form.getByLabel('API 地址').fill(`https://${host}/`)
-    await form.getByRole('button', { name: '连接 API' }).click()
-    await expect(page.locator('.sf-comfy-row').filter({ hasText: host })).toBeVisible()
+    await form.getByLabel('新机器地址').fill(`https://${host}/`)
+    await form.getByRole('button', { name: '连接', exact: true }).click()
+    await expect(page.locator('.sh-set-machine').filter({ hasText: host })).toBeVisible()
   }
   expect(instances.map(({ name, scope, base_url }) => ({ name, scope, base_url }))).toEqual([
     { name: 'cloud-a.example.com', scope: 'remote', base_url: 'https://cloud-a.example.com' },
@@ -39,21 +39,17 @@ test('adds multiple cloud machines using only ComfyUI addresses', async ({ page 
   ])
 })
 
-test('settings action icons render on light controls', async ({ page }) => {
+test('settings dialog exposes model services and shows the test action with a visible icon', async ({ page }) => {
   await enterDemoWorkspace(page)
 
-  await page.getByRole('link', { name: '设置', exact: true }).click()
-  await expect(page.getByRole('heading', { name: '账号设置' })).toBeVisible()
+  await page.getByRole('banner').getByRole('button', { name: /模型服务/ }).click()
+  await expect(page.getByRole('heading', { name: '模型服务', exact: true })).toBeVisible()
   await expect(page.getByText('开放 API Key')).toHaveCount(0)
   await expect(page.getByText('桌面更新')).toHaveCount(0)
 
-  const comfyCard = page.locator('.sf-card').filter({ hasText: 'ComfyUI' }).first()
-  const builtinCard = page.locator('.sf-card').filter({ hasText: '内置提示词' }).first()
-  await expect(comfyCard).toBeVisible()
-  await expect(builtinCard).toBeVisible()
-  const comfyBox = await comfyCard.boundingBox()
-  const builtinBox = await builtinCard.boundingBox()
-  expect((comfyBox?.y || 0) + (comfyBox?.height || 0)).toBeLessThan(builtinBox?.y || 0)
+  const providers = page.getByRole('navigation', { name: '模型服务' })
+  await expect(providers.getByRole('button', { name: /ComfyUI/ })).toBeVisible()
+  await expect(page.getByRole('tab', { name: '服务与模型' })).toHaveAttribute('aria-selected', 'true')
 
   const key = `e2e-${Date.now()}`
   const token = await page.evaluate(() => localStorage.getItem('sf_token') || '')
@@ -81,11 +77,9 @@ test('settings action icons render on light controls', async ({ page }) => {
   )
   expect(created).toBe(true)
   try {
-    await page.reload()
-    const providerRow = page.locator('tr').filter({ hasText: key }).first()
-    await expect(providerRow).toBeVisible()
-
-    const action = providerRow.getByTitle('检测连通性（真连一次上游）')
+    await page.goto('/settings')
+    await providers.getByRole('button', { name: /设置验收渠道/ }).click()
+    const action = page.locator('.sh-set-vdetail').getByRole('button', { name: '测试连接', exact: true })
     await expect(action).toBeVisible()
     const styles = await action.evaluate((element) => {
       const button = getComputedStyle(element)
@@ -98,13 +92,13 @@ test('settings action icons render on light controls', async ({ page }) => {
       }
     })
 
-    expect(styles.background).toBe('rgb(255, 255, 255)')
+    expect(styles.background).not.toBe(styles.color)
     expect(styles.border).not.toBe('rgb(0, 0, 0)')
     expect(styles.color).not.toBe('rgb(0, 0, 0)')
     expect(styles.iconWidth).toBeGreaterThan(8)
 
     await page.screenshot({
-      path: 'test-results/settings-light-actions-1536x1024.png',
+      path: 'test-results/settings-actions-1536x1024.png',
       fullPage: true,
     })
   } finally {

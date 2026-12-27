@@ -48,6 +48,13 @@ ${line(60)}`
   expect(h3SpeechWarnings(prompt, 15, [])).toEqual(['镜头 2 共 3 秒，对白 18 字，预计需要 4.8 秒。'])
 })
 
+it('budgets mixed language lines without counting the English directions or speaker labels', () => {
+  const body = header + '[Shot 1] @甲 (S1) is the ACTIVE SPEAKER: <d>[English]Please call me back at 13900009765.</d>'
+  expect(h3SpeechWarnings(body, 3, [])).toEqual(['镜头 1 共 3 秒，对白 11 字、5 词，预计需要 5.2 秒。'])
+  expect(h3SpeechWarnings(body.replace('[English]', '[Chinese]'), 3, [])).toHaveLength(1)
+  expect(h3SpeechWarnings(body.replace('Please call me back at 13900009765.', 'Wait!'), 3, [])).toEqual([])
+})
+
 it('uses matching storyboard timing when the prompt has no cut times', () => {
   const prompt = header + `[Shot 1] ${line(18)}\n[Shot 2] ${line(10)}`
   expect(h3SpeechWarnings(prompt, 6, [{ duration: 3 }, { duration: 3 }])).toHaveLength(1)

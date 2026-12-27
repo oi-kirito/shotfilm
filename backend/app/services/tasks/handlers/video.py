@@ -13,13 +13,20 @@ from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
-from app.models import Asset, Conversation
+from app.models import Asset, Conversation, ModelEntry
 from app.services import storage
 from app.services.ark import create_video_task, get_ark_client, poll_video_task
 from app.services.ark.mock import mock_video_bytes
+from app.services.ark.video import _openai_ref_limit
+from app.services.canvas_graph import missing_shot_setting
+from app.services.dialogue import (
+    SpeechLine, is_empty_cast, nonverbal_only, shot_speech_lines, silent_visual_prompt,
+    speech_direction, without_performance_notes,
+)
 from app.services.tasks.context import HandlerError, TaskContext, TaskOutcome
 from app.services.tasks.handlers._shared import (
     download_to_local,
+    check_canvas_model,
     fail_outcome,
     friendly_error,
     make_asset,
@@ -100,10 +107,10 @@ DIALOGUE_MODE_RULE = (
     "口型、表情和呼吸与说话同步。"
 )
 VOICEOVER_MODE_RULE = (
-    "【旁白模式】本镜使用画外旁白，画面中的角色闭口不说话；"
-    "旁白为自然中文叙述，不唱歌。"
+    "【画外音】保留原声和原词，音色归属不代表画面中的人物开口。"
+    "画面全员闭口，下颌静止，用眼神或动作反应，不对口型，不出字幕。"
 )
-SILENT_MODE_RULE = "【静音模式】本镜不产生人声、对白、旁白或演唱，只保留画面与环境音。"
+SILENT_MODE_RULE = "【静音模式】本镜不产生人声、对白、旁白或演唱，嘴唇自然闭合，不出字幕，只保留画面与环境音。"
 
 
 def with_voice_rule(prompt: str) -> str:
@@ -121,10 +128,10 @@ def _resolved_audio_mode(
     dialogue: object,
 ) -> str:
     explicit = str(mode or "").strip().lower()
-    if explicit in {"singing", "dialogue", "voiceover", "silent"}:
-        return explicit
     if not generate_audio:
         return "silent"
+    if explicit in {"singing", "dialogue", "voiceover", "silent"}:
+        return explicit
     if str(lyrics or "").strip() or str(music_style or "").strip():
         return "singing"
     if str(speaker or "").strip() or str(dialogue or "").strip():
@@ -177,6 +184,19 @@ def _video_inputs(
         else None
     )
     return first_frame, refs[1:] if first_frame else refs
+
+
+def _canvas_reference_rules(ctx: TaskContext, count: int, anchor: bool) -> str:
+    labels = ctx.param("canvas_reference_labels") or {}
+    ids = ctx.param("ref_asset_ids") or []
+    if labels and len(ids) != count:
+        raise HandlerError("画布参考图已删除或不可用，请检查角色和场景连线后再生成")
+    bindings = [f"图{i}对应「{labels[key]}」" for i, key in enumerate(ids, 1) if key in labels]
+    if anchor:
+        bindings.append(f"图{count + 1}是上一镜尾帧，仅承接衣着、道具状态和人物位置，允许改变机位与构图")
+    if not bindings:
+        return ""
+    return "\n\n【画布参考图顺序】" + "；".join(bindings) + "。每份角色定妆图只代表同一个人，不把多视角排版带入成片。"
 
 
 def _audio_inputs(
@@ -251,48 +271,78 @@ def _string_list(value: object) -> list[str]:
     ]
 
 
+def _contains_line(prompt: str, words: str) -> bool:
+    if words not in prompt:
+        return False
+    # “收好车票”里的“好”不能抵掉一句答话，紧接（开口）等标记的短句也不能重念。
+    words = words.rstrip("。！？!?…；;.，,") or words
+    return bool(re.search(
+        r'(?:^|[：:“「『"‘）)】\]]|<d>)\s*' + re.escape(words) + r'(?=\s*(?:[。！？!?…；;.，,”」』"’（(【\[]|</d>|$))',
+        prompt, re.M,
+    ))
+
+
 def shot_context_rules(
     *,
     scene_key: object = "",
     scene: object = "",
+    scene_time: object = "",
     characters: object = None,
     speaker: object = "",
     dialogue: object = "",
     props: object = None,
     scene_change: object = False,
+    cast_change: object = False,
     continuity_notes: object = "",
+    audio_mode: str = "",
+    cues: list[SpeechLine] | None = None,
+    prompt: str = "",
 ) -> str:
     """把镜头级连戏资料变成明确、可执行的视频模型约束。"""
-    scene_text = str(scene or "").strip()
     scene_id = str(scene_key or "").strip()
     speaker_text = str(speaker or "").strip()
     dialogue_text = str(dialogue or "").strip()
     notes = str(continuity_notes or "").strip()
-    character_names = _string_list(characters)
+    character_names = list(dict.fromkeys(name.removeprefix("@").strip() for name in _string_list(characters)))
     prop_names = _string_list(props)
-    lines: list[str] = []
-    if scene_text or scene_id:
-        label = f"（{scene_id}）" if scene_id else ""
-        lines.append(f"场景{label}：{scene_text or '沿用本镜提示词中的场景'}")
+    lines = missing_shot_setting(prompt, scene, scene_time, scene_id)
     if scene_change:
         lines.append(
             "换场：本镜是新场景或新时间点，不延续上一镜的空间、人物站位和尾帧，"
             "按本镜场景重新建立画面。"
         )
+    elif cast_change:
+        lines.append("同场切镜：保持空间和光向，按本镜出镜名单重新构图。上镜人物不在本镜名单中就不再入画。")
     elif scene_id:
         lines.append(
             "同场：保持本镜场景与上一镜的空间、光线和人物站位连续，"
             "不要无理由换地点或重新构图。"
         )
-    if character_names:
-        lines.append("在场角色：" + "、".join(character_names) + "。")
-    if speaker_text:
-        lines.append(
-            f"本镜唯一主说话人：{speaker_text}。只有{speaker_text}开口并有清晰口型、"
-            "眼神和发声动作；其他在场角色闭口、无声，不做对口型表演。"
-        )
-    if dialogue_text:
-        lines.append(f"本镜台词（只由{speaker_text or '指定说话人'}说）：{dialogue_text}")
+    if is_empty_cast(character_names):
+        lines.append("空镜：只拍环境和道具，画面中不出现人物。所有人声仅来自画外。")
+    elif character_names:
+        lines.append("在场角色：" + "、".join(character_names) + "。每人只出现一次，脸型、发型、服装和手中道具分别跟随本人。")
+    if cues is None:
+        cues = shot_speech_lines(speaker_text, dialogue_text, audio_mode, characters=characters)
+    audible = without_performance_notes(prompt) if cues else prompt
+    if cues and audible != prompt.strip():
+        lines.append("括号里的动作和语气只用于表演，不朗读。")
+    if cues and (len(cues) > 1 or cues[0].kind != "dialogue"):
+        lines.append("按原顺序逐句发声，不抢话、不复述，不出字幕。")
+        for index, cue in enumerate(cues, 1):
+            rule = speech_direction(cue, speaker_text, characters=character_names)
+            words = "" if _contains_line(audible, cue.text) else f"：{cue.text}"
+            lines.append(f"第{index}句，{rule}{words}")
+    elif audio_mode not in {"silent", "voiceover", "singing"}:
+        speaker_text = (cues[0].speaker if cues else "") or speaker_text
+        if speaker_text:
+            lines.append(
+                f"本镜唯一主说话人：{speaker_text}。只有{speaker_text}开口并有清晰口型、"
+                "眼神和发声动作，说完收口；其他在场角色闭口、无声，只用眼神或动作回应，不出字幕。"
+            )
+        words = cues[0].text if cues else dialogue_text
+        if words and not _contains_line(audible, words):
+            lines.append(f"本镜台词（只由{speaker_text or '指定说话人'}说）：{words}")
     if prop_names:
         lines.append(
             "本镜可见道具：" + "、".join(prop_names) + "。"
@@ -301,6 +351,35 @@ def shot_context_rules(
     if notes:
         lines.append(f"人物与道具变化：{notes}")
     return "\n".join(lines)
+
+
+def task_shot_rules(ctx: TaskContext, prompt: str, audio_mode: str) -> tuple[str, str]:
+    """API 和普通画布工作流共用逐句声源与接戏规则。"""
+    speaker = str(ctx.param("speaker") or "").strip()
+    dialogue = str(ctx.param("dialogue") or "").strip()
+    cues = shot_speech_lines(speaker, dialogue, audio_mode, source=prompt, characters=ctx.param("characters"))
+    if not cues and audio_mode not in {"silent", "singing"} and (dialogue or nonverbal_only(prompt)):
+        # 旧镜头的台词字段可能回填了场记，过滤后不能再按旧说话人补一条开口指令。
+        audio_mode = "silent"
+    elif any(line.kind != "dialogue" for line in cues):
+        # 混合镜头已逐句指定声源，全局对白或画外音规则会覆盖另一种表演。
+        audio_mode = "mixed" if any(line.kind == "dialogue" for line in cues) else "voiceover"
+    rules = shot_context_rules(
+        scene_key=ctx.param("scene_key"),
+        scene=ctx.param("scene_name") or ctx.param("scene"),
+        scene_time=ctx.param("scene_time"),
+        characters=ctx.param("characters"),
+        speaker=speaker,
+        dialogue=dialogue,
+        props=ctx.param("props"),
+        scene_change=ctx.param("scene_change", False),
+        cast_change=ctx.param("cast_change", False),
+        continuity_notes=ctx.param("continuity_notes"),
+        audio_mode=audio_mode,
+        cues=cues,
+        prompt=prompt,
+    )
+    return (f"\n\n【本镜角色与连戏】\n{rules}" if rules else ""), audio_mode
 
 
 def _video_protocol_of(entry) -> str | None:
@@ -338,27 +417,17 @@ class VideoGenerate:
         prompt = (ctx.param("prompt") or "").strip()
         if not prompt:
             raise HandlerError("提示词不能为空")
-        prompt = with_voice_rule(prompt)
-        context_rules = shot_context_rules(
-            scene_key=ctx.param("scene_key"),
-            scene=ctx.param("scene"),
-            characters=ctx.param("characters"),
-            speaker=ctx.param("speaker"),
-            dialogue=ctx.param("dialogue"),
-            props=ctx.param("props"),
-            scene_change=ctx.param("scene_change", False),
-            continuity_notes=ctx.param("continuity_notes"),
-        )
-        if context_rules:
-            prompt += f"\n\n【本镜角色与连戏】\n{context_rules}"
-
         entry = await pick_model(ctx, "video_generation")
+        client = get_ark_client(entry.provider_key)
+        check_canvas_model(ctx, entry, client)
         video_protocol = _video_protocol_of(entry)
         video_version = _video_version_of(entry)
         duration = int(ctx.param("duration", 5) or 5)
         resolution = ctx.param("resolution", "720p") or "720p"
         image_role = ctx.param("image_role", "first_frame") or "first_frame"
-        refs = await ref_urls(ctx)
+        transition_frame = ctx.param("first_frame_url")
+        # 严格接首帧只提交上一镜尾帧，无需再读取不会上传的整组大图。
+        refs = [] if transition_frame else await ref_urls(ctx)
         lyrics = ctx.param("lyrics")
         music_style = ctx.param("music_style")
         audio_mode = _resolved_audio_mode(
@@ -369,44 +438,60 @@ class VideoGenerate:
             speaker=ctx.param("speaker"),
             dialogue=ctx.param("dialogue"),
         )
+        context_rules, audio_mode = task_shot_rules(ctx, prompt, audio_mode)
+        if audio_mode == "silent":
+            prompt = silent_visual_prompt(prompt, str(ctx.param("speaker") or ""), ctx.param("characters"))
+        elif audio_mode not in {"voiceover", "mixed"}:
+            prompt = with_voice_rule(prompt)
+        prompt += context_rules
 
-        transition_frame = ctx.param("first_frame_url")
         if transition_frame:
             prompt += f"\n\n{FRAME_CONTINUITY_RULE}"
-        audio_refs = _audio_inputs(
-            ctx.param("ref_audio_urls"),
+        audio_refs = await run_in_threadpool(
+            _audio_inputs,
+            ctx.param("ref_audio_urls") if audio_mode != "silent" else [],
             seconds=float(ctx.param("ref_audio_seconds", 2) or 2),
             start_seconds=ctx.param("ref_audio_start_seconds"),
         )
-        if audio_refs:
-            if audio_mode == "singing":
-                prompt += "\n\n" + SINGING_REFERENCE_RULE
-                prompt += "\n" + audio_mode_rules(
-                    "singing",
-                    lyrics=lyrics,
-                    music_style=music_style,
-                )
-            elif audio_mode:
-                prompt += "\n\n" + audio_mode_rules(audio_mode)
-            else:
-                prompt += f"\n\n{VOICE_CONTINUITY_RULE}"
-        else:
-            mode_rule = audio_mode_rules(
-                audio_mode,
-                lyrics=lyrics,
-                music_style=music_style,
-            )
-            if mode_rule:
-                prompt += f"\n\n{mode_rule}"
+        if audio_refs and audio_mode == "singing":
+            prompt += "\n\n" + SINGING_REFERENCE_RULE
+        elif audio_refs and ctx.param("canvas_voice_actors"):
+            if (video_protocol or "").lower() == "media":
+                raise HandlerError("当前视频渠道不支持角色音色，请移除音色连线或选择支持参考音频的模型")
+            actor = ctx.param("canvas_voice_actors")[0]
+            prompt += f"\n\n参考音频只用于「{actor}」的音色。按本镜原台词发声，不复述样本内容，不唱歌，不加入样本背景音。"
+        elif audio_refs and not audio_mode:
+            prompt += f"\n\n{VOICE_CONTINUITY_RULE}"
+        mode_rule = audio_mode_rules(audio_mode, lyrics=lyrics, music_style=music_style)
+        if mode_rule:
+            prompt += f"\n\n{mode_rule}"
         if audio_mode == "singing":
             prompt += f"\n\n{SINGING_SEGMENT_RULE}"
         if transition_frame and audio_mode == "singing":
             prompt += f"\n\n{SINGING_CONTINUITY_RULE}"
-        first_frame, extra_refs = _video_inputs(
-            refs, image_role, transition_frame
+        first_frame, extra_refs = await run_in_threadpool(
+            _video_inputs, refs, image_role, transition_frame
         )
 
-        client = get_ark_client(entry.provider_key)
+        if ctx.param("canvas_node_id") and not transition_frame:
+            anchor = ctx.param("continuity_reference") is True
+            prompt += _canvas_reference_rules(ctx, len(refs), anchor)
+            if anchor:
+                frames = ctx.param("reference_image_urls") or []
+                if len(frames) != 1 or not frames[0]:
+                    raise HandlerError("没有可用的上一镜尾帧，请先检查接戏连线")
+                previous = await run_in_threadpool(storage.inline_image, storage.absolute_url(frames[0]))
+                extra_refs = [*extra_refs, previous]
+            if (video_protocol or "").lower() == "media":
+                if first_frame and extra_refs:
+                    raise HandlerError("当前视频渠道使用首帧时不能同时上传参考图，请选择其中一种")
+                limit = 9
+            elif getattr(client, "protocol", "") == "openai" and video_protocol != "muse2api":
+                limit = _openai_ref_limit(entry.upstream_model)
+            else:
+                limit = None
+            if limit and len(extra_refs) + bool(first_frame) > limit:
+                raise HandlerError(f"当前视频模型最多接收 {limit} 张图片（含接戏图），请移除多余连线再生成")
         if getattr(client, "mock", False):
             path, url = await run_in_threadpool(
                 self._mock_video,
@@ -479,6 +564,7 @@ class VideoGenerate:
         ctx.task.result = {
             "upstream_task_id": upstream_id,
             "model": entry.upstream_model,
+            "model_label": model_label(entry),
             # 轮询要回到建任务那条渠道去问
             "provider_key": entry.provider_key,
             "video_protocol": video_protocol,
@@ -524,12 +610,18 @@ class VideoGenerate:
                 stage="上游排队超时",
             )
 
-        client = get_ark_client((ctx.task.result or {}).get("provider_key"))
+        submitted = ctx.task.result or {}
+        provider = submitted.get("provider_key")
+        client = get_ark_client(provider)
+        if ctx.param("canvas_node_id") and provider and (not client.enabled or client.provider_key != provider):
+            return TaskOutcome.progress_only(
+                progress=ctx.task.progress, stage="等待原渠道恢复，请检查模型服务，无需重新提交"
+            )
         status = await poll_video_task(
             client,
             upstream_id,
-            model=(ctx.task.result or {}).get("model"),
-            protocol=(ctx.task.result or {}).get("video_protocol"),
+            model=submitted.get("model"),
+            protocol=submitted.get("video_protocol"),
         )
 
         if not status.finished:
@@ -548,7 +640,11 @@ class VideoGenerate:
         if status.status != "succeeded":
             return TaskOutcome.fail(status.error or "上游出片失败")
 
-        entry = await pick_model(ctx, "video_generation")
+        if submitted.get("model"):
+            # 仅作素材来源，避免轮询期间修改默认模型后把成片记到新模型名下。
+            entry = ModelEntry(provider_key=provider, upstream_model=submitted["model"], display_name=submitted.get("model_label"))
+        else:
+            entry = await pick_model(ctx, "video_generation")
         prompt = ctx.param("prompt") or ""
         seconds = int(ctx.param("duration", 5) or 5)
 
@@ -618,6 +714,7 @@ class VideoGenerate:
                 "prompt": prompt,
                 "model": entry.upstream_model,
                 "model_label": model_label(entry),
+                "provider_key": entry.provider_key,
                 "duration": seconds,
                 "assets": [{"id": asset.id, "url": asset.cdn_url, "type": "video"}],
                 "conversation_id": conversation_id,

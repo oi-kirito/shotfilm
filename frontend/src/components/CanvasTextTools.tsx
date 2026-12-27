@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { AlignLeft, ArrowUp, BookOpenText, Check, ChevronDown, ChevronRight, History, Image as ImageIcon, Languages, Maximize2, Minimize2, Music, PenLine, Square, Video, WandSparkles, X } from 'lucide-react'
 import { api, thumbUrl } from '../lib/api'
 import { friendlyError } from '../lib/friendlyError'
@@ -9,7 +9,7 @@ import '../styles/canvas-text.css'
 
 const presets = [
   ['故事梗概', '根据以下设定写一段有冲突和转折的短剧梗概，结尾留下悬念。'],
-  ['分镜脚本', '拆成可拍摄的分镜，逐镜写出景别、运镜、人物动作和台词，标清说话人、画外音和内心独白。'],
+  ['分镜脚本', '拆成可拍摄的分镜。每镜另起一行，以“镜头1（5秒）：”这样的连续编号和实际时长开头，避免表格。逐镜分行写“场景：”“在场角色：”“本镜道具：”和景别、运镜、动作，角色和素材名称保持一致。逐句另起一行，按“人名：原话”“人名（内心）：原话”或“旁白：原话”区分声源。'],
   ['角色设定', '写一份可用于连续拍摄的角色设定，明确外形、服装、性格和习惯动作。'],
   ['音乐描述', '为这段故事写配乐提示词，描述情绪变化、节奏、乐器和环境声。'],
 ]
@@ -37,11 +37,12 @@ type Props = {
   expanded: boolean
   setExpanded: (expanded: boolean) => void
   active: boolean
+  outputs?: ReactNode
   empty: boolean
   source: string
   model: string
   onModel: (model: string) => void
-  onWrite: (type?: 'video_generation' | 'audio_generation') => void
+  onWrite: (type?: 'image_generation' | 'video_generation' | 'audio_generation') => void
   onSelect: () => void
   onAdopt: (text: string) => void
   getPolishContext: () => object
@@ -49,7 +50,7 @@ type Props = {
 }
 
 export default function CanvasTextTools({
-  projectId, nodeId, setPending, expanded, setExpanded, active, empty, source, model, onModel, onWrite, onSelect, onAdopt, getPolishContext, onRestore,
+  projectId, nodeId, setPending, expanded, setExpanded, active, outputs, empty, source, model, onModel, onWrite, onSelect, onAdopt, getPolishContext, onRestore,
 }: Props) {
   const input = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -120,7 +121,7 @@ export default function CanvasTextTools({
     setTask({ mode, since: Date.now() })
     setError('')
     setShowPresets(false)
-    const options = { method: 'POST', signal: controller.signal, timeoutMs: model.startsWith('codex-local:') ? 640000 : 130000 }
+    const options = { method: 'POST', signal: controller.signal, timeoutMs: !model || model.startsWith('codex-local:') ? 640000 : 130000 }
     try {
       let text: string
       let mock = false
@@ -185,6 +186,7 @@ export default function CanvasTextTools({
       <div className="nodrag" data-canvas-no-drag onPointerDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()}
         onDoubleClick={e => e.stopPropagation()}>
         <button type="button" onClick={() => onWrite()}><PenLine />自己编写内容<ChevronRight /></button>
+        <button type="button" onClick={() => onWrite('image_generation')} title="连接图片节点，写好文字后再生成"><ImageIcon />文生图<ChevronRight /></button>
         <button type="button" onClick={() => onWrite('video_generation')} title="连接视频节点，写好文字后再生成"><Video />文生视频<ChevronRight /></button>
         <button type="button" disabled={busy || !!result} onClick={() => { onSelect(); fileInput.current?.click() }}
           title="选择并上传一张图片，使用文本模型解析"><ImageIcon />图片反推提示词<ChevronRight /></button>
@@ -219,6 +221,7 @@ export default function CanvasTextTools({
           else setExpanded(false)
         }
       }}>
+        {outputs}
         <div className="sf-write-head">
           {task ? <>
             <strong role="status"><span className="sf-spin" />{status}</strong>
@@ -283,7 +286,7 @@ export default function CanvasTextTools({
         </> : <>
           {task ? <div className="sf-write-wait">可切换到其他节点，完成后回这里查看草稿。</div> :
           <textarea ref={input} className="sf-write-input" aria-label="AI 写作指令" value={instruction}
-            placeholder={body ? '想怎么修改正文？例如，保留对白，补充镜头动作。' : '写下你想讲的故事、场景或角色设定…'}
+            placeholder={body ? (outputs ? '想怎么修改这段正文？' : '想怎么修改正文？例如，保留对白，补充镜头动作。') : '写下你想讲的故事、场景或角色设定…'}
             onChange={e => editInstruction(e.target.value)}
             onFocus={() => setShowPresets(false)}
             onKeyDown={e => {
@@ -299,7 +302,8 @@ export default function CanvasTextTools({
           </div>}
           <div className="sf-node-composer-foot sf-prompt-node-actions">
             <div className="sf-node-composer-model">
-              <ModelPicker scene="text_generation" value={model} onChange={onModel} disabled={busy} dark />
+              <ModelPicker scene="text_generation" value={model} onChange={onModel}
+                autoDefault={false} preserveUnavailable disabled={busy} dark />
             </div>
             {!task && <>
               {instructionLength > 3500 && instructionLength <= 4000 && <small>{instructionLength}/4000</small>}

@@ -434,6 +434,74 @@ def test_twelve_seconds_is_split_into_two_valid_video_segments() -> None:
     assert all("时长 6 秒" in shot["video_prompt"] for shot in prepared["shots"])
 
 
+def test_story_duration_never_injects_stage_singing_or_merges_speakers_and_locations():
+    shots = [
+        {"label": "抬眼", "duration": 3, "scene_key": "room", "characters": ["林一", "苏晚"],
+         "video_prompt": "林一抬眼。", "speaker": "林一", "dialogue": "你等了10秒？", "audio_mode": "dialogue"},
+        {"label": "反应", "duration": 2, "scene_key": "room", "characters": ["苏晚"],
+         "video_prompt": "苏晚看表。", "speaker": "苏晚", "dialogue": "怎么还没来？", "audio_mode": "voiceover"},
+        {"label": "换场", "duration": 5, "scene_key": "street", "scene_change": True,
+         "video_prompt": "车驶入街道。", "audio_mode": "silent"},
+    ]
+    plan = {"type": "create_workflow", "name": "送别", "shots": shots, "params": {"generate_audio": True},
+            "video_prompt": "一段对白，不唱歌，不加背景音乐。"}
+    prepared = _normalize_workflow_duration(plan, 10)
+    assert [s["duration"] for s in prepared["shots"]] == [3, 2, 5]
+    assert [s.get("speaker") for s in prepared["shots"]] == ["林一", "苏晚", None]
+    assert [s["audio_mode"] for s in prepared["shots"]] == ["dialogue", "voiceover", "silent"]
+    assert prepared["shots"][0]["dialogue"] == "你等了10秒？"
+    assert prepared["shots"][2]["scene_change"] and prepared["shots"][2]["scene_key"] == "street"
+    assert not any("舞台" in s["video_prompt"] or "演唱" in s["video_prompt"] for s in prepared["shots"])
+    assert "music_style" not in prepared
+
+
+def test_longer_story_keeps_its_dialogue_once_and_expands_only_the_correct_scene():
+    action = {"name": "旅程", "shots": [
+        {"video_prompt": "苏晚：到站了。", "speaker": "苏晚", "audio_mode": "dialogue", "scene": "车厢"},
+        {"video_prompt": "林一走出站台。", "audio_mode": "silent", "scene": "站台", "scene_change": True},
+    ]}
+    shots = _normalize_workflow_duration(action, 23)["shots"]
+    assert len(shots) == 3 and sum(s["duration"] for s in shots) == 23
+    assert sum(s["video_prompt"].count("到站了。") for s in shots) == 1
+    assert all("站台" not in s["video_prompt"] for s in shots if s["scene"] == "车厢")
+    assert shots[-1]["scene"] == "站台" and shots[-1]["audio_mode"] == "silent"
+
+
+@pytest.mark.parametrize("update", [False, True])
+def test_resizing_a_dialogue_node_neither_sings_nor_repeats_the_line(update):
+    graph = {"nodes": [{"id": "v", "type": "video_generation", "data": {
+        "prompt": "老者偏头。\n林一（OS）：发生了什么？",
+        "params": {"duration": 5, "generate_audio": True, "audio_mode": "voiceover", "scene": "车厢",
+                   "characters": ["林一"], "speaker": "林一", "dialogue": "发生了什么？"},
+    }}]}
+    actions = [{"type": "update_node", "node_id": "v", "data": {"params": {"duration": 12}}}] if update else []
+    plan, = canvas_agent._prepare_actions(actions, "改成12秒", 12, is_music=False,
+                                         graph=graph, selected_node_ids=["v"])
+    assert plan["params"]["generate_audio"] is True
+    assert not ({"dialogue", "speaker", "audio_mode", "lyrics"} & plan["params"].keys())
+    first, second = plan["shots"]
+    assert first["audio_mode"] == "voiceover" and first["speaker"] == "林一"
+    assert first["scene"] == second["scene"] == "车厢" and first["duration"] == second["duration"] == 6
+    assert "发生了什么" not in second["video_prompt"] and not second.get("dialogue")
+    assert second["audio_mode"] == "silent" and not second.get("speaker")
+    assert all("演唱" not in s["video_prompt"] and not s.get("lyrics") for s in plan["shots"])
+
+
+def test_changing_a_song_into_a_speaking_shot_drops_old_lyrics_and_keeps_only_the_new_voice():
+    node = {"id": "song", "type": "video_generation", "data": {
+        "prompt": "舞台上演唱。",
+        "params": {"audio_mode": "singing", "lyrics": "旧台词", "music_style": "舞曲", "speaker": "歌手",
+                   "scene": "舞台", "generate_audio": True, "resolution": "1080p"},
+    }}
+    result = canvas_agent._replace_video_action(node, 12, {"audio_mode": "dialogue", "speaker": "苏晚"},
+                                                prompt="苏晚：火车来了。", is_music=False)
+    first, last = result["shots"]
+    assert "music_style" not in result["params"] and result["params"]["resolution"] == "1080p"
+    assert first["speaker"] == "苏晚" and first["audio_mode"] == "dialogue" and not first.get("scene")
+    assert last["audio_mode"] == "silent" and "火车来了" not in last["video_prompt"]
+    assert all(not s["lyrics"] for s in result["shots"])
+
+
 def test_music_workflow_without_requested_duration_defaults_to_sixty_seconds() -> None:
     action = {
         "type": "create_workflow",

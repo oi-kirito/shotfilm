@@ -10,6 +10,24 @@ from app.api import project_canvas as canvas_api
 from app.services.canvas_graph import plan_retry_targets, starter_graph, validate_graph
 
 
+@pytest.mark.asyncio
+async def test_only_the_latest_failed_sequence_is_offered_for_manual_resume(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    run = SimpleNamespace(id="seq", summary_json={"sequential": True}, status="partial_failed")
+    session = SimpleNamespace(scalar=AsyncMock(return_value=run))
+    payload = AsyncMock(return_value={"id": "seq"})
+    monkeypatch.setattr(canvas_api, "_run_payload", payload)
+    assert await canvas_api._interrupted_sequence(session, "u", "p") == {"id": "seq"}
+    for state in ("succeeded", "canceled", "running"):
+        run.status = state
+        assert await canvas_api._interrupted_sequence(session, "u", "p") is None
+    run.status = "partial_failed"
+    run.summary_json = {}
+    assert await canvas_api._interrupted_sequence(session, "u", "p") is None
+    payload.assert_awaited_once_with(session, run)
+
+
 def _two_outputs_graph() -> dict:
     """prompt → image-1 → output-1；prompt → image-2（批量生成的两个目标：output-1、image-2）"""
     graph = starter_graph()
@@ -76,13 +94,13 @@ def test_plan_skips_target_whose_type_is_no_longer_runnable() -> None:
     assert "不是能生成的类型" in plan["skipped"][0]["reason"]
 
 
-def _patch_endpoint(monkeypatch, *, old_graph: dict, row, failed: list[str], targets: list[str]):
+def _patch_endpoint(monkeypatch, *, old_graph: dict, row, failed: list[str], targets: list[str], sequential=False):
     calls: list[dict] = []
     old_run = SimpleNamespace(
         id="run-old",
         graph_json=old_graph,
         target_node_id=targets[0] if targets else None,
-        summary_json={"target_node_ids": targets},
+        summary_json={"target_node_ids": targets, "sequential": sequential},
     )
 
     async def own_project(_session, _user, _project_id):
@@ -97,8 +115,9 @@ def _patch_endpoint(monkeypatch, *, old_graph: dict, row, failed: list[str], tar
     async def active_canvas_run(_session, _user_id, _project_id):
         return None
 
-    async def failed_ids(_session, run_id):
+    async def failed_ids(_session, run_id, *, include_canceled=False):
         assert run_id == "run-old"
+        assert include_canceled == sequential
         return failed
 
     async def create_run(_session, **kwargs):
@@ -116,6 +135,25 @@ def _patch_endpoint(monkeypatch, *, old_graph: dict, row, failed: list[str], tar
     monkeypatch.setattr(canvas_api, "create_run", create_run)
     monkeypatch.setattr(canvas_api, "_run_payload", run_payload)
     return calls
+
+
+@pytest.mark.asyncio
+async def test_sequential_retry_starts_with_failed_shot_and_cannot_skip_it_if_removed(monkeypatch):
+    ids = ["one", "two", "three"]
+    old = {"nodes": [{"id": k, "type": "video_generation", "position": {"x": 0, "y": 0},
+                     "data": {"prompt": "车站"}} for k in ids], "edges": []}
+    row = SimpleNamespace(revision=3, graph_json=deepcopy(old))
+    calls = _patch_endpoint(monkeypatch, old_graph=old, row=row, failed=["three", "two"], targets=ids, sequential=True)
+    await canvas_api.retry_failed_project_canvas_nodes("p1", "run-old", SimpleNamespace(id="u1"), None)
+    assert calls[0]["target_node_ids"] == ["two", "three"] and calls[0]["sequential"]
+    assert calls[0]["retry_node_ids"] == {"two", "three"}
+    row.graph_json["nodes"][1]["type"] = "image_generation"
+    with pytest.raises(HTTPException, match="重新选择"):
+        await canvas_api.retry_failed_project_canvas_nodes("p1", "run-old", SimpleNamespace(id="u1"), None)
+    row.graph_json["nodes"].pop(1)
+    with pytest.raises(HTTPException, match="重新选择"):
+        await canvas_api.retry_failed_project_canvas_nodes("p1", "run-old", SimpleNamespace(id="u1"), None)
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio

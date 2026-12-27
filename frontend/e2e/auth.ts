@@ -8,7 +8,7 @@ export async function enterDemoWorkspace(page: Page) {
     await page
       .getByLabel('账号或邮箱')
       .fill(process.env.SHOTFILM_E2E_USER || 'admin')
-    await page.getByLabel('密码').fill(process.env.SHOTFILM_E2E_PASSWORD || '')
+    await page.getByLabel('密码', { exact: true }).fill(process.env.SHOTFILM_E2E_PASSWORD || '')
     await page.getByRole('button', { name: '登录', exact: true }).click()
   }
 

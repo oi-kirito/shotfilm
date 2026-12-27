@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Clapperboard } from 'lucide-react'
+import { Clapperboard, RotateCw } from 'lucide-react'
 import { mediaUrl, thumbUrl, videoUrl } from '../lib/api'
 import { useToast } from '../lib/store'
 import { IconCollapse, IconExpand, IconPause, IconPlay } from './Icons'
 import type { Fragment } from '../lib/types'
+import type { ShotReplay } from '../lib/shotReplay'
+import ShotReplayBar from './ShotReplayBar'
 
 /** mm:ss */
 function clock(sec: number) {
@@ -81,6 +83,8 @@ export default function FragmentPlayer({
   clipVideos = {},
   onReplaceFirstFrame,
   onPlayingChange,
+  replay,
+  onReplay,
   expanded = false,
   onToggleExpanded,
 }: {
@@ -102,6 +106,8 @@ export default function FragmentPlayer({
   onReplaceFirstFrame?: () => void
   /** 把播放器实际播放状态同步给片段条，用于突出「当前播放到哪」 */
   onPlayingChange?: (playing: boolean) => void
+  replay?: ShotReplay | null
+  onReplay?: (shot: ShotReplay | null) => void
   expanded?: boolean
   onToggleExpanded?: () => void
 }) {
@@ -222,6 +228,10 @@ export default function FragmentPlayer({
      的话这一层永远不会挂上新片子，画面就卡在出片前的首帧上
      （用户报：守着工作台等出片，任务跑完了播放器里也没引入新片段）。 */
   const curSrc = videoOf(current)
+  const [failedSrc, setFailedSrc] = useState('')
+  const loadFailed = !!curSrc && failedSrc === curSrc
+  const [slow, setSlow] = useState(false)
+  const retryable = loadFailed || slow
   const { '--sf-ar': previewAspect, ...frame } = frameStyle(ratio, mediaDimensions[curSrc])
 
   const idx = current ? frags.findIndex((f) => f.id === current.id) : -1
@@ -281,6 +291,7 @@ export default function FragmentPlayer({
    * 已经在播就接着播（正在看的时候翻下一段，断了很别扭）。
    */
   const isPlaying = () => {
+    if (loading.current) return wantPlay.current
     const el = activeEl()
     return !!el && !el.paused
   }
@@ -318,7 +329,9 @@ export default function FragmentPlayer({
       show(i)
       if (wantPlay.current) {
         wantPlay.current = false
-        void el.play().catch(() => {})
+        void el.play().catch(() => {
+          if (activeRef.current === i && layersRef.current[i] === current?.id && el.paused) setPlaying(false)
+        })
       }
       setBufferRevision((n) => n + 1)
     },
@@ -328,6 +341,8 @@ export default function FragmentPlayer({
   /* 换片段：决定用哪一层出画 */
   useEffect(() => {
     const id = current?.id
+    setFailedSrc('')
+    setSlow(false)
     setPosId(id ?? null)
     setCur(0)
     setDur(0)
@@ -355,6 +370,22 @@ export default function FragmentPlayer({
       loading.current = false
       const el = els[found].current
       if (el) {
+        // 预热时失败只在选中这一段后提示，不能让自动连播卡在「播放中」。
+        if (el.error && el.getAttribute('src') === videoUrl(curSrc)) {
+          wantPlay.current = false
+          seekFrac.current = null
+          setPlaying(false)
+          setFailedSrc(curSrc)
+          show(found)
+          return
+        }
+        // 已挂上预热地址但还没有时长，保留拖动比例，等首帧到达后再定位。
+        if (!el.error && el.readyState < HTMLMediaElement.HAVE_METADATA) {
+          activeEl()?.pause()
+          loading.current = true
+          wantSwap.current = found
+          return
+        }
         const d = el.duration
         setPosId(id)
         setDur(Number.isFinite(d) && d > 0 ? d : Number(current?.duration_sec) || 0)
@@ -380,6 +411,7 @@ export default function FragmentPlayer({
 
     /* 两层都没这镜 → 让空闲层去加载，加载好再切（期间画面停在上一层，不黑） */
     const idle = ls[0] === '' ? 0 : ls[1] === '' ? 1 : activeRef.current === 0 ? 1 : 0
+    activeEl()?.pause()
     loading.current = true
     wantSwap.current = idle
     setLayers((p) => {
@@ -391,6 +423,17 @@ export default function FragmentPlayer({
     // Other clips finishing must not pause or rewind the current source.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.id, curSrc])
+
+  // 首帧迟迟不到时提供手动重试。慢网请求仍可正常完成，不能自动中断它。
+  useEffect(() => {
+    const id = current?.id
+    if (!id || !curSrc || retryable) return
+    const timeout = window.setTimeout(() => {
+      const video = els[layersRef.current.indexOf(id)]?.current
+      if (video && !video.error && video.readyState < 2 && !video.currentTime) setSlow(true)
+    }, 8000)
+    return () => window.clearTimeout(timeout)
+  }, [current?.id, curSrc, retryable, els])
 
   /* setLayers 之后 DOM 才真正换 src。若那一层恰好早就是这个源、早就解码完了，
      `loadeddata` 不会再触发一次 —— 在这儿补一刀，免得切换一直等在那儿不落地。 */
@@ -449,6 +492,10 @@ export default function FragmentPlayer({
           return
         }
         lastSeg.current = ti
+        if (loading.current) {
+          seekFrac.current = f
+          return
+        }
         const cvEl = activeEl()
         if (!cvEl) return
         cvEl.currentTime = f * (cvEl.duration || 0)
@@ -481,6 +528,10 @@ export default function FragmentPlayer({
         return
       }
       lastSeg.current = ti
+      if (loading.current) {
+        seekFrac.current = frac
+        return
+      }
       const el = activeEl()
       if (!el || !curDur) return
       el.currentTime = frac * curDur
@@ -555,8 +606,26 @@ export default function FragmentPlayer({
       toast.push(emptyHint)
       return
     }
+    // 加载期间展示的是上一段的停帧。把播放意图留给新片，不能重新播放旧片。
+    if (loading.current) {
+      if (slow && wantSwap.current !== NONE) {
+        setSlow(false)
+        wantPlay.current = true
+        els[wantSwap.current].current?.load()
+      } else {
+        wantPlay.current = !wantPlay.current
+      }
+      setPlaying(wantPlay.current)
+      setAutoNext(wantPlay.current)
+      return
+    }
     const el = activeEl()
     if (!el) return
+    if (retryable && isCurrentLayer(activeRef.current)) {
+      setSlow(false)
+      setFailedSrc('')
+      el.load()
+    }
     if (el.paused) {
       /* 重新开播就把「播完自动接下一镜」打开 —— 否则暂停过一次之后，
          合并片段再也连不起来（用户会以为合并没生效）。 */
@@ -570,6 +639,11 @@ export default function FragmentPlayer({
 
   /** ←/→ 切**片段**（保持当前播放状态），空格播放/暂停 */
   function onKey(e: React.KeyboardEvent) {
+    if (replay && e.key === 'Escape') {
+      e.stopPropagation()
+      onReplay?.(null)
+      return
+    }
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
       // 播放器有焦点时别让方向键去滚页面
       e.preventDefault()
@@ -603,12 +677,18 @@ export default function FragmentPlayer({
             type="button"
             className={`sf-playbig${playing ? ' on' : ''}`}
             onClick={() => void toggle()}
-            title={playing ? '暂停' : hasVideo ? '播放' : '这一段还没出片，点了会跳到后面已出好的段播放'}
-            aria-label={playing ? '暂停' : '播放'}
+            title={retryable ? '只重试播放，保留当前成片' : playing ? '暂停' : hasVideo ? '播放' : '这一段还没出片，点了会跳到后面已出好的段播放'}
+            aria-label={retryable ? '重新加载视频' : playing ? '暂停' : '播放'}
           >
-            <span className="sf-playbig-icon">
+            {retryable ? <span className="sf-player-retry">
+              <span role="status">{loadFailed ? '视频加载失败' : '视频加载较慢'}</span>
+              <strong><RotateCw size={15} aria-hidden="true" />重新加载</strong>
+            </span> : hasVideo && layers[active] !== current.id ? <span className="sf-player-retry">
+              <span role="status">正在加载片段 {String(gi + 1).padStart(2, '0')}</span>
+              <strong>{playing ? <IconPause size={15} /> : <IconPlay size={15} />}{playing ? '取消播放' : '加载后播放'}</strong>
+            </span> : <span className="sf-playbig-icon">
               {playing ? <IconPause size={24} /> : <IconPlay size={28} />}
-            </span>
+            </span>}
           </button>
         ) : null}
         {onReplaceFirstFrame ? (
@@ -662,14 +742,18 @@ export default function FragmentPlayer({
               poster={posterOf(i)}
               playsInline
               preload="auto"
-              onLoadedData={(e) => onLayerReady(i, e.currentTarget)}
+              onLoadedData={(e) => {
+                if (isCurrentLayer(i) || wantSwap.current === i) setSlow(false)
+                onLayerReady(i, e.currentTarget)
+              }}
               /* 这段源坏了：别把切换卡在这儿，直接放行到它（至少显示 poster） */
               onError={() => {
-                /* 干活的那一层放不出来：把「播放中」收回去，否则自动续到一段坏
-                   源上会一直戴着大播放键（看着像死在那儿） */
-                if (isCurrentLayer(i)) setPlaying(false)
-                /* 11-26 打磨16：正在看的这一段放不出来时说一声（预热中的下一段坏了不提示） */
-                if (isCurrentLayer(i) || wantSwap.current === i) toast.err('这一段成片放不出来：视频文件可能被删了，或者后端没连上。刷新页面再试；还不行就重新生成这一段')
+                if (!isCurrentLayer(i) && wantSwap.current !== i) return
+                setSlow(false)
+                wantPlay.current = false
+                seekFrac.current = null
+                setPlaying(false)
+                setFailedSrc(curSrc)
                 if (wantSwap.current !== i) return
                 wantSwap.current = NONE
                 loading.current = false
@@ -706,6 +790,7 @@ export default function FragmentPlayer({
               }}
               onEnded={() => {
                 if (!isCurrentLayer(i)) return
+                if (replay && onReplay) return
                 /* 有下一段就直接续上，别先把 playing 落回 false —— 中间那一帧里
                    大播放键会闪回画面上（用户报：切段时「播放框会跳」）。接着播的
                    状态由新层的 onPlay 接管；真没得续了才落回暂停态。
@@ -740,6 +825,10 @@ export default function FragmentPlayer({
 
       {/* 走带：按片段切节 —— ▶ ▮▮▮ ▮▮▮ 片段 n/N 00:07/00:26
           整条可拖：按住横向拖 = 连续擦洗，拖过界就切到那节并落点。 */}
+      {replay && onReplay ? (
+        <ShotReplayBar videoRef={isCurrentLayer(active) ? els[active] : null}
+          shot={replay} time={cur} duration={dur} onSeek={setCur} onReplay={onReplay} />
+      ) : (
       <div className="sf-fbar">
 
         <div
@@ -818,6 +907,7 @@ export default function FragmentPlayer({
           </button>
         ) : null}
       </div>
+      )}
     </div>
   )
 }

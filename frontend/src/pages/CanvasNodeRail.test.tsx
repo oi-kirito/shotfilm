@@ -28,6 +28,32 @@ function setup() {
   return { ...view, props, labels }
 }
 
+it('finds starred nodes in a collapsed group, respects search and keeps stars local to this project', () => {
+  const { props, labels, rerender } = setup()
+  const key = 'test-rail-stars'
+  localStorage.setItem(key, 'bad value')
+  rerender(<CanvasNodeRail key={key} {...props} starKey={key} />)
+  fireEvent.click(screen.getByTitle('给「视频甲」添加星标'))
+  fireEvent.click(screen.getByTitle('给「文本」添加星标'))
+  expect(props.onSelect).not.toHaveBeenCalled()
+  expect(JSON.parse(localStorage.getItem(key)!)).toEqual(['视频甲', '文本'])
+  fireEvent.click(screen.getByRole('button', { name: '收起分组 剪辑' }))
+  fireEvent.click(screen.getByRole('button', { name: '只看星标 2' }))
+  expect(labels().sort()).toEqual(['文本', '视频甲'])
+  rerender(<CanvasNodeRail key={key} {...props} starKey={key} query="视频" />)
+  expect(labels()).toEqual(['视频甲'])
+  fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+  expect(props.onSelect).toHaveBeenCalledWith('视频甲')
+  rerender(<CanvasNodeRail key="elsewhere" {...props} starKey="other-project" />)
+  expect(screen.queryByTitle('取消「视频甲」的星标')).toBeNull()
+  rerender(<CanvasNodeRail key={key} {...props} starKey={key} />)
+  fireEvent.click(screen.getByRole('button', { name: '只看星标 2' }))
+  fireEvent.click(screen.getByTitle('取消「视频甲」的星标'))
+  fireEvent.click(screen.getByTitle('取消「文本」的星标'))
+  expect(labels()).toHaveLength(7)
+  expect(localStorage.getItem(key)).toBeNull()
+})
+
 it('orders each member under its first valid group and keeps groups and loose nodes selectable', () => {
   const { props, labels } = setup()
   expect(labels()).toEqual(['剪辑', '视频甲', '图片', '镜头', '视频乙', '空组', '文本'])
@@ -95,10 +121,10 @@ it('jumps to failed nodes and cycles active nodes across folded groups without c
 
 it('shows each direct connection once and searches by its frame role', () => {
   const { props, labels, rerender } = setup()
-  const upstream = { id: '文本', label: '文本', type: 'prompt' as const }
+  const upstream = { id: '文本', edgeId: '文本连线', label: '文本', type: 'prompt' as const }
   const connections = {
     upstream: [upstream, upstream, { ...upstream, id: '已删除' }],
-    downstream: [{ id: '视频乙', label: '视频乙', type: 'video_generation' as const, role: 'tail_frame' }],
+    downstream: [{ id: '视频乙', edgeId: '尾帧连线', label: '视频乙', type: 'video_generation' as const, role: 'tail_frame' }],
   }
   rerender(<CanvasNodeRail {...props} filter="related" connections={connections} />)
   expect(labels()).toEqual(['文本', '视频乙'])

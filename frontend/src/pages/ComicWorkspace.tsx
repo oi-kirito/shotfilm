@@ -21,7 +21,8 @@ import {
   rememberProjectView,
 } from '../lib/projectView'
 import { isTerminal } from '../lib/format'
-import { useAsk, useToast } from '../lib/store'
+import { useAsk, useAuth, useToast } from '../lib/store'
+import PromptDraftReview, { readPromptDraft, storePromptDraft } from './comic-workspace/PromptDraftReview'
 import { friendlyError, taskFriendlyError, type FriendlyError } from '../lib/friendlyError'
 import { nextStepLine } from '../lib/taskFailure'
 import { useClipFailureHints } from './comic-workspace/useClipFailureHints'
@@ -37,6 +38,8 @@ import { videoGenerationState } from '../lib/videoGenerationState'
 import { assetRunningLabel, clipPromptItemPercent, clipPromptLabel, progressBarStyle } from '../lib/taskProgress'
 import { assetImageStale } from '../lib/assetStale'
 import { exportWithReview } from '../lib/episodeExport'
+import JianyingExportDialog from './comic-workspace/JianyingExportDialog'
+import QaFeedbackDialog from './comic-workspace/QaFeedbackDialog'
 import { ffmpegBlockReason, useCapabilities } from '../lib/capabilities'
 import { useTaskFeed } from '../lib/useTasks'
 import type {
@@ -85,12 +88,15 @@ import type { SoundEffect } from '../components/SoundPickerModal'
 import FragmentPlayer, { type ClipGroup } from '../components/FragmentPlayer'
 import AutoTextarea from '../components/AutoTextarea'
 import AssetText from '../components/AssetText'
-import AssetSidePanel from '../components/AssetSidePanel'
+import AssetSidePanel, { SHEET_MODEL } from '../components/AssetSidePanel'
 import VoicePlayButton from '../components/VoicePlayButton'
+import ClipVoiceReview from './comic-workspace/ClipVoiceReview'
+import { localCheck, subtitleSpans } from './comic-workspace/clipMarks'
 import { assetVoiceSource } from '../lib/voicePlayer'
 import ClipVersionHover, { useClipVersionHover } from '../components/ClipVersionHover'
 import ImportedStorySetting from '../components/ImportedStorySetting'
 import ClipShotsView, { hasShotView, type ShotEditField } from '../components/ClipShotsView'
+import type { ShotReplay } from '../lib/shotReplay'
 import H3ReadyBadge from '../components/H3ReadyBadge'
 import AssetPeek from '../components/AssetPeek'
 import '../components/clip-card.css'
@@ -135,6 +141,10 @@ const SoundPickerModal = lazy(() => import('../components/SoundPickerModal'))
 const FragmentVersionsModal = lazy(() => import('../components/FragmentVersionsModal'))
 const EpisodeReelModal = lazy(() => import('../components/EpisodeReelModal'))
 const ClipVersionsModal = lazy(() => import('../components/ClipVersionsModal'))
+const ClipCompareDialog = lazy(() => import('./comic-workspace/ClipCompareDialog'))
+const ClipCutDialog = lazy(() => import('./comic-workspace/ClipCutDialog'))
+const ClipMarkersDialog = lazy(() => import('./comic-workspace/ClipMarkersDialog'))
+const ClipPictureReview = lazy(() => import('./comic-workspace/ClipPictureReview'))
 
 /** 弹窗第一次打开时才挂载（之后一直挂着，保留关闭动画和内部状态） */
 function MountWhenOpened({ open, children }: { open: boolean; children: ReactNode }) {
@@ -146,8 +156,9 @@ function MountWhenOpened({ open, children }: { open: boolean; children: ReactNod
 /** 提示词编辑框：打字先存在自己这里，停顿 180ms（或失焦）再交给工作台。
     以前每敲一个字整个工作台（时间轴、预览、所有片段卡）都要重绘一遍，长片段列表时打字发涩。
     失焦时先交出缓冲内容，再保存当前片段。 */
-function BufferedPromptEditor({ value, onChange, assets, onBlur }: {
+function BufferedPromptEditor({ value, onBuffer, onChange, assets, onBlur }: {
   value: string
+  onBuffer: (value: string) => void
   onChange: (value: string) => void
   assets: ProjectAsset[]
   onBlur?: () => void
@@ -184,11 +195,12 @@ function BufferedPromptEditor({ value, onChange, assets, onBlur }: {
   }, [value])
   useEffect(() => () => flush(), [flush])
   const change = useCallback((next: string) => {
+    onBuffer(next)
     setLocal(next)
     pendingRef.current = next
     if (timerRef.current !== null) window.clearTimeout(timerRef.current)
     timerRef.current = window.setTimeout(flush, 180)
-  }, [flush])
+  }, [flush, onBuffer])
   const blur = useCallback(() => {
     flush()
     onBlurRef.current?.()
@@ -214,8 +226,9 @@ function writeDraft(projectId: string, text: string, finishIdea = false): DraftW
     .then(() => true, () => false)
   const write = { text, finishIdea, saved }
   draftWrites.set(projectId, write)
-  void saved.then(() => {
-    if (draftWrites.get(projectId) === write) draftWrites.delete(projectId)
+  void saved.then(ok => {
+    // 离开工作台后才失败的稿件留在本页内存，直到原项目重新接手。
+    if (ok && draftWrites.get(projectId) === write) draftWrites.delete(projectId)
   })
   return write
 }
@@ -524,9 +537,9 @@ function episodeDisplayName(index: number | string, title?: string | null): stri
   return `${head} · ${name}`
 }
 
-/** 后端「提示词过期」标记：字段名暂按 clip.prompt_stale 写，后端定稿后在这里对齐；字段不存在时一律不显示 */
-function promptStaleOf(clip: unknown): boolean {
-  return !!clip && typeof clip === 'object' && (clip as { prompt_stale?: unknown }).prompt_stale === true
+/** 与后端 _reusable_clip_prompt 一致，自动续拍不能沿用调整分镜前的旧稿。 */
+function reusablePrompt(clip?: Clip | null): boolean {
+  return !!clip?.prompt?.trim() && !clip.prompt_stale
 }
 
 /* 报错条里的英文字段名（提示词校验报错常带 start_state.props 这类）→ 中文说法 */
@@ -701,11 +714,15 @@ function ComicWorkspace() {
   requestedClipIdRef.current = requestedClipId
   /* 内嵌在画布的「剧本工坊」抽屉里：跳转类操作改成通知画布 */
   const embedded = searchParams.get('embed') === '1' && typeof window !== 'undefined' && window.parent !== window
+  const backToCanvas = embedded || searchParams.get('from') === 'canvas'
+  const saveAssetBeforeLeave = useRef<(() => Promise<boolean>) | null>(null)
+  const [leaving, setLeaving] = useState(false)
   function postToCanvas(type: 'close' | 'import-episode', extra: Record<string, string> = {}) {
     window.parent.postMessage({ source: 'shotfilm-workshop', type, projectId: id, ...extra }, window.location.origin)
   }
   const nav = useNavigate()
   const toast = useToast()
+  const { user } = useAuth()
   const ask = useAsk()
   async function openCanvas(u30Draft?: string) {
     if (promptDirty && !(await savePrompt(true))) return
@@ -801,6 +818,34 @@ function ComicWorkspace() {
 
   const [textModel, setTextModel] = useState('')
   const [imageModel, setImageModel] = useState('')
+  const [sheetSize, setSheetSize] = useState('1K')
+  const sheetKey = 'shotfilm.characterSheet.' + id
+  const [sheetFor, setSheetFor] = useState<string | null>(null)
+  const [imageLabel, setImageLabel] = useState({ model: '', name: '' })
+  useEffect(() => {
+    setSheetSize('1K')
+    setSheetFor(window.localStorage.getItem(sheetKey))
+  }, [sheetKey])
+  // 只有用户在角色栏明确选过才覆盖同一项目模型。旧版 on/off 不能覆盖项目里选定的模型。
+  const useSheet = imageModel === SHEET_MODEL || sheetFor === imageModel
+  const imageName = (imageLabel.model === imageModel && imageLabel.name) || imageModel || '默认生图模型'
+  function clearSheet() {
+    setSheetFor(null)
+    window.localStorage.removeItem(sheetKey)
+  }
+  function selectAssetModel(kind: string, model: string) {
+    if (kind !== 'character' && model === SHEET_MODEL) {
+      toast.push('本地三视图只支持角色')
+      return
+    }
+    if (model === SHEET_MODEL) {
+      setSheetFor(imageModel)
+      window.localStorage.setItem(sheetKey, imageModel)
+      return
+    }
+    clearSheet()
+    setProjectModel('image_model', model)
+  }
   /* 分集单独选过的视频模型；未单独选择时直接显示项目模型。 */
   const [videoChoice, setVideoChoice] = useState({ video_model: '', episode_video_models: {} as Record<string, string> })
   const { video_model: videoModel, episode_video_models: episodeVideoModels } = videoChoice
@@ -829,6 +874,7 @@ function ComicWorkspace() {
 
   const [episodeId, setEpisodeId] = useState<string | null>(null)
   const [fragments, setFragments] = useState<Fragment[]>([])
+  const [savingShotIds, setSavingShotIds] = useState<string[]>([])
   /* 片段层（对齐参考站 aimetis）：后端按 clip_index 归好组，还带着这一段的提示词文档。
      分镜条本地也能按 clip_index 分组，但「片段描述」只有后端有 —— 所以这份要留着。 */
   const [clipsApi, setClipsApi] = useState<Clip[]>([])
@@ -853,20 +899,38 @@ function ComicWorkspace() {
   const refPickRef = useRef<HTMLDivElement>(null)
   /* 「AI 调整」就地浮层（对齐 SHUO）：补充要求 + 语言转换 */
   const [aiAdjOpen, setAiAdjOpen] = useState(false)
-  const [aiAdjText, setAiAdjText] = useState('')
+  const [aiAdjDrafts, setAiAdjDrafts] = useState<Record<string, { text: string; review?: string }>>({})
   const [aiAdjLang, setAiAdjLang] = useState(false)
   const [aiAdjBusy, setAiAdjBusy] = useState(false)
   const aiAdjBusyRef = useRef(false)
   const aiAdjRef = useRef<HTMLDivElement>(null)
-  const aiAdjInputRef = useRef<HTMLInputElement>(null)
+  const aiAdjInputRef = useRef<HTMLTextAreaElement>(null)
   const [videoModelLabel, setVideoModelLabel] = useState('')
   /* 分镜脚本页「分镜提示词格式」按钮上显示的实际格式（ModelPicker 按当前视频模型回报） */
   const [sbFormat, setSbFormat] = useState('')
   /* 片段编辑区：默认看「分镜描述」（中文、按镜头），原始提示词收进「完整提示词」 */
   const [promptView, setPromptView] = useState<'desc' | 'raw'>('desc')
+  const [shotReplay, setShotReplay] = useState<ShotReplay | null>(null)
+  const replayTrigger = useRef<HTMLButtonElement | null>(null)
+  const [voiceReviewOpen, setVoiceReviewOpen] = useState(false)
+  const [pictureReviewOpen, setPictureReviewOpen] = useState(false)
+  const voiceReviewTrigger = useRef<HTMLButtonElement>(null)
+  const changeReplay = useCallback((shot: ShotReplay | null, trigger?: HTMLButtonElement) => {
+    if (!shot) {
+      replayTrigger.current?.focus({ preventScroll: true })
+      replayTrigger.current?.scrollIntoView({ block: 'nearest' })
+    }
+    replayTrigger.current = shot ? trigger ?? null : null
+    setShotReplay(shot)
+  }, [])
   /* 用版本 ID 记录预览，历史列表刷新后也能定位到原来那一版。null 表示当前成片。 */
   const [renderVersions, setRenderVersions] = useState<ClipRenderVersion[]>([])
   const [pvVersionId, setPvVersionId] = useState<string | null>(null)
+  const [compareId, setCompareId] = useState<string | null>(null)
+  const [cutNumber, setCutNumber] = useState<number | null>(null)
+  const [markedTake, setMarkedTake] = useState<{
+    clipId: string; url: string; time: number; label: string; inspect: boolean
+  } | null>(null)
   const [pvVerWithPrompt, setPvVerWithPrompt] = useState(false)
   const [pvVerBusy, setPvVerBusy] = useState(false)
   const [pvVerDur, setPvVerDur] = useState(0)
@@ -874,7 +938,8 @@ function ComicWorkspace() {
   /* 时间轴片段卡悬停「历史版本」浮层；点了别的片段的某一版：等那段版本列表拉回来再切过去 */
   const verHover = useClipVersionHover()
   const pendingVerRef = useRef<{ clipId: string; versionId: string | null } | null>(null)
-  const [submittingClip, setSubmittingClip] = useState(false)
+  const [renderStep, setRenderStep] = useState<'check' | 'confirm' | 'submit' | null>(null)
+  const renderLabel = renderStep === 'check' ? '检查中…' : renderStep === 'confirm' ? '待确认' : renderStep === 'submit' ? '提交中…' : ''
   /* 视频工作台默认收起分镜 / 资产栏，把宽度留给提示词和预览。 */
   const [generationTarget, setGenerationTarget] = useState<EpisodeGenerationTarget | null>(null)
   const [continuationFrom, setContinuationFrom] = useState<Episode | null>(null)
@@ -883,6 +948,8 @@ function ComicWorkspace() {
   const [promptDraft, setPromptDraft] = useState('')
   const [savingPrompt, setSavingPrompt] = useState(false)
   const [promptSaveFailed, setPromptSaveFailed] = useState(false)
+  const [promptReview, setPromptReview] = useState<'recovered' | 'conflict' | null>(null)
+  const [reviewOpen, setReviewOpen] = useState(false)
   const [promptCopied, setPromptCopied] = useState(false)
   /* 人物小传：展开哪一条来编辑 */
   const [openChar, setOpenChar] = useState<number | null>(null)
@@ -960,8 +1027,15 @@ function ComicWorkspace() {
   /* 11-30：从「识别题材」提示点进设置时，告诉设置弹窗滚到题材那一项 */
   const [settingsFocusField, setSettingsFocusField] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
+  const [feedback, setFeedback] = useState<{ kind: 'good' | 'issue'; stage: 'clip' | 'shots' } | null>(null)
+  const [jianyingOpen, setJianyingOpen] = useState(false)
+  useEffect(() => {
+    setJianyingOpen(false)
+    setFeedback(null)
+  }, [id, episodeId])
   const [assetContextMenu, setAssetContextMenu] = useState<{
     asset: ProjectAsset
+
     x: number
     y: number
   } | null>(null)
@@ -1056,12 +1130,17 @@ function ComicWorkspace() {
   const stageSaveChain = useRef<Promise<void>>(Promise.resolve())
   const confirmedStageRef = useRef('')
   const projectModelSaveChain = useRef<Promise<void>>(Promise.resolve())
+  const modelWrites = useRef({ text_model: { saved: '', revision: 0 }, image_model: { saved: '', revision: 0 } })
   /** 项目 config 里的三个模型 → 本地状态。刷新、设置框里改完都要同步。 */
   function syncModels(p: Project | null) {
     if (!p) return
     const c = (p.config || {}) as Record<string, unknown>
-    setTextModel(typeof c.text_model === 'string' ? c.text_model : '')
-    setImageModel(typeof c.image_model === 'string' ? c.image_model : '')
+    modelWrites.current = {
+      text_model: { saved: typeof c.text_model === 'string' ? c.text_model : '', revision: 0 },
+      image_model: { saved: typeof c.image_model === 'string' ? c.image_model : '', revision: 0 },
+    }
+    setTextModel(modelWrites.current.text_model.saved)
+    setImageModel(modelWrites.current.image_model.saved)
     const savedEpisodeModels =
       c.episode_video_models &&
       typeof c.episode_video_models === 'object' &&
@@ -1081,6 +1160,8 @@ function ComicWorkspace() {
   }
 
   function setProjectModel(key: 'text_model' | 'image_model', model: string) {
+    const entry = modelWrites.current[key]
+    const revision = ++entry.revision
     if (key === 'text_model') setTextModel(model)
     else setImageModel(model)
     const config = { [key]: model }
@@ -1092,8 +1173,15 @@ function ComicWorkspace() {
       .then(async () => {
         try {
           await patch(`/projects/${id}`, { config })
+          entry.saved = model
         } catch (e) {
-          toast.err(friendlyError(e).text)
+          // 只回滚最后一次失败的选择，避免旧请求覆盖新选择或另一个项目。
+          if (entry !== modelWrites.current[key] || revision !== entry.revision || loadedProjectIdRef.current !== id) return
+          const restored = entry.saved
+          if (key === 'text_model') setTextModel(restored)
+          else setImageModel(restored)
+          setProject(prev => prev?.id === id ? { ...prev, config: { ...prev.config, [key]: restored } } : prev)
+          toast.err(`模型没保存上，已恢复上次选择。${friendlyError(e).text}`)
         }
       })
   }
@@ -1130,6 +1218,7 @@ function ComicWorkspace() {
     key: string
     seq: number
     promise: Promise<LoadFragmentsData>
+    savedCast?: Map<string, string[]>
   } | null>(null)
   const epStatsInFlight = useRef<{
     id: string
@@ -1267,7 +1356,9 @@ function ComicWorkspace() {
               (typeof seedCfg.seed_text === 'string' ? seedCfg.seed_text : '')
             : ''
         if (!sameProject) draftSavedRef.current = typeof seedCfg.story_draft === 'string' ? seedCfg.story_draft : seed
-        const pending = !sameProject && (draftWrites.get(id) ?? savingAtStart)
+        const analyzed = !!data.script.summary && Object.keys(data.script.summary).length > 0
+        if (analyzed) draftWrites.delete(id)
+        const pending = !sameProject && !analyzed && (draftWrites.get(id) ?? savingAtStart)
         if (pending) {
           autoIdeateRef.current = id
           watchDraft(pending)
@@ -1345,7 +1436,10 @@ function ComicWorkspace() {
       try {
         const data = await promise
         if (!aliveRef.current || seq !== loadFragmentsSeq.current || activeEpisodeRef.current !== eid) return
-        setFragments(data.items)
+        // 整集请求可能比选角保存更早发出，保留期间刚保存的选择。
+        const savedCast = request.savedCast
+        setFragments(savedCast ? data.items.map(f => savedCast.has(f.id)
+          ? { ...f, character_asset_ids: savedCast.get(f.id)! } : f) : data.items)
         // 整集刷新可能早于手改保存发出、晚于它返回，不能把刚保存的片段退回旧稿。
         setClipsApi(previous => {
           const byId = new Map(previous.map(clip => [clip.id, clip]))
@@ -1637,6 +1731,14 @@ function ComicWorkspace() {
     () => foldChildTasks(episodeLiveTasks.filter((t) => ['render_fragment', 'render_episode', 'auto_episode'].includes(t.task_type))),
     [episodeLiveTasks],
   )
+  const promptWaits = useMemo(() => {
+    const waits = new Map<number, Task>()
+    for (const root of episodeRenderRoots) {
+      const index = root.result?.chain_wait_index
+      if (typeof index === 'number' && root.payload?.follow_chain === true) waits.set(index, root)
+    }
+    return waits
+  }, [episodeRenderRoots])
   const [stoppingRender, setStoppingRender] = useState(false)
   /* 连续生成按编号逐段出片，失败即停。关掉后只出所选片段。 */
   const [followChain, setFollowChain] = useState<boolean>(() => {
@@ -1653,15 +1755,18 @@ function ComicWorkspace() {
       ? rootsTouchingFragments(episodeRenderRoots, episodeLiveTasks, onlyClips.flatMap((clip) => clip.source_segment_ids),
         onlyClips.map((clip) => clip.id))
       : []
-    const roots = related.length ? related : episodeRenderRoots
+    const waiting = onlyClips?.length === 1 && promptWaits.get(onlyClips[0].index)
+    const roots = waiting ? [waiting] : related.length ? related : episodeRenderRoots
     const others = episodeRenderRoots.length - roots.length
     const cancel = taskCancelRef.current
     if (!roots.length || !cancel || stoppingRender) return
     const yes = await ask.confirm({
-      title: others > 0 ? '停止这次出片？' : '停止这一集的出片？',
-      body: '已经出完的片段保留；正在出的这一段和后面排队的都会停下。正在出的这段已经用掉的云机时间不退。' +
+      title: waiting ? '停止这次连续生成？' : others > 0 ? '停止这次出片？' : '停止这一集的出片？',
+      body: (waiting
+        ? '写提示词的任务会继续，已出好的片段会保留。若这批视频刚开始续拍，也会一并停止。'
+        : '已出好的片段会保留。正在生成和排队的都会停下，已经用掉的云机时间不退。') +
         (others > 0 ? `这一集另外还有 ${others} 次出片在跑，不受影响。` : ''),
-      okText: '停止出片',
+      okText: waiting ? '停止等待' : '停止出片',
       danger: true,
     })
     if (!yes) return
@@ -1673,7 +1778,8 @@ function ComicWorkspace() {
       if (failed.length) {
         toast.err(`有 ${failed.length} 个任务未能确认停止，请在任务中心查看状态`)
       } else {
-        toast.push(results.every(result => result.status === 'rejected') ? '出片已经结束了，不用停止' : '已停止出片，已出完的片段保留')
+        toast.push(results.every(result => result.status === 'rejected') ? '出片已经结束了，不用停止'
+          : waiting ? '已停止连续生成，提示词仍会正常保存' : '已停止出片，已出完的片段保留')
       }
       if (results.some(result => result.status === 'rejected')) void taskReloadRef.current?.()
       if (episodeId) void loadFragments(episodeId, true, true)
@@ -1706,7 +1812,7 @@ function ComicWorkspace() {
   )
   const canAutoEpisode = Boolean(episodeId) && !taskLocks.structure && !taskLocks.batch &&
     !otherProjectTaskBusy && (!episodeBusy || (
-      availableContinueClips.length > 0 && availableContinueClips.every((clip) => clip.prompt?.trim())
+      availableContinueClips.length > 0 && availableContinueClips.every(reusablePrompt)
     ))
   const episodeVideoModelValue = episodeId ? episodeVideoModels[episodeId] || videoModel : ''
   const [h3ReferenceWorkflow, setH3ReferenceWorkflow] = useState<string | null>(null)
@@ -1721,8 +1827,11 @@ function ComicWorkspace() {
     const sources = [
       api<{ models?: Array<{ model_str?: string; available?: boolean; access?: { allowed?: boolean } | null }> }>('/models/available', { ...opts, query: { scene: 'video_generation' } })
         .then(out => (out.models || []).some(model => model.model_str && model.available !== false && model.access?.allowed !== false)),
-      api<{ items?: Array<{ output_type?: string; enabled?: boolean }> }>('/comfy/workflows', opts)
-        .then(out => (out.items || []).some(w => w.output_type === 'video' && w.enabled !== false)),
+      api<{ items?: Array<{ id: string; output_type?: string; enabled?: boolean }> }>('/comfy/workflows', opts)
+        .then(out => {
+          const active = (out.items || []).filter(w => w.enabled !== false)
+          return active.some(w => w.output_type === 'video')
+        }),
     ]
     const empty = new Error('没有可用的视频模型')
     const check = Promise.any(sources.map(async source => {
@@ -2021,6 +2130,20 @@ function ComicWorkspace() {
     [clips, currentId],
   )
   const currentClipNumber = currentClip ? clips.indexOf(currentClip) + 1 : current?.index
+  const cuts = useMemo(() => {
+    const takes = clips.map((group, i) => {
+      const row = clipApiByIndex.get(group.index)
+      const url = row?.video_url || (group.fragments.length === 1 && group.fragments[0].video_url)
+      return url ? { number: i + 1, url, stale: row?.video_status === 'stale' } : null
+    })
+    // 只看时间轴相邻的成片，缺片时不能跳过去拼接。
+    return takes.flatMap((after, i) => {
+      const before = takes[i - 1]
+      return before && after ? [{ before, after }] : []
+    })
+  }, [clips, clipApiByIndex])
+  const nearestCut = cuts.find(cut => cut.after.number === currentClipNumber || cut.before.number === currentClipNumber)
+  const reviewCut = cutNumber && cuts.find(cut => cut.before.number === cutNumber)
 
   /* 当前片段对应的后端片段行（带提示词文档）。本地分组只按 clip_index 认号，
      「片段描述」得从后端这份取 —— 找不到就是还没生成过提示词。 */
@@ -2035,7 +2158,31 @@ function ComicWorkspace() {
   const renderVersionCount = renderVersions.length || currentClipApi?.render_version_count || (historyUrl ? 1 : 0)
   const pvVer = renderVersions.findIndex(v => v.id === pvVersionId)
   const previewVersion = pvVersionId ? renderVersions[pvVer] : undefined
+  const reviewUrl = previewVersion?.video_url || historyUrl
+  const subtitles = previewVersion ? [] : subtitleSpans(currentClipApi)
+  function openMarkers(button: HTMLButtonElement, at?: number) {
+    if (!historyClipId || !reviewUrl) return
+    const player = button.closest('.sf-preview-column')?.querySelector<HTMLVideoElement>('.sf-vlayer.on, .sh-pv-ver video')
+    player?.pause()
+    const version = renderVersionCount - Math.max(0, pvVer)
+    const label = '片段 ' + String(currentClipNumber).padStart(2, '0') + ' · V' + String(version).padStart(2, '0')
+    setMarkedTake({ clipId: historyClipId, url: reviewUrl, time: at ?? player?.currentTime ?? 0, label, inspect: at != null })
+  }
+  useLayoutEffect(() => { setMarkedTake(null) }, [historyClipId])
+  const currentTake = historyUrl && renderVersions.find(v => v.is_current && v.video_url === historyUrl)
+  const otherTakes = renderVersions.filter(v => v.id && v.video_url !== historyUrl)
   useLayoutEffect(() => {
+    setVoiceReviewOpen(false)
+    setPictureReviewOpen(false)
+  }, [historyClipId, episodeVideoModelValue])
+  const compareTake = compareId ? otherTakes.find(v => v.id === compareId) : undefined
+  useLayoutEffect(() => {
+    replayTrigger.current = null
+    setShotReplay(null)
+  }, [historyClipId, historyUrl, pvVersionId, compareId, cutNumber, versionsOpen, promptView])
+  useLayoutEffect(() => {
+    setCompareId(null)
+    setCutNumber(null)
     setRenderVersions([])
     const want = pendingVerRef.current
     setPvVersionId(want && want.clipId === historyClipId ? want.versionId : null)
@@ -2164,6 +2311,38 @@ function ComicWorkspace() {
     }
   }
 
+  /** 12-24：跨镜头角色参考的选择与持久化（人物一致性）——给这一镜（具体一条分镜）显式指定要用的
+   * 角色资产 id，存进 fragment.character_asset_ids；只影响下一次出片，不动已出的成片（同 ref_image_urls）。
+   * 空数组 = 清空显式选择，退回按本镜文字自动匹配角色（向下兼容旧项目）。 */
+  async function setShotCharacterRefs(fragmentId: string, assetIds: string[]): Promise<boolean> {
+    if (!id || !episodeId || savingShotIds.includes(fragmentId)) return false
+    setSavingShotIds(prev => [...prev, fragmentId])
+    try {
+      const out = await patch<{ fragment: Fragment }>(
+        `/projects/${id}/episodes/${episodeId}/fragments/${fragmentId}`,
+        { character_asset_ids: assetIds },
+      )
+      if (!aliveRef.current || activeEpisodeRef.current !== episodeId) return false
+      const saved = out.fragment.character_asset_ids
+      if (!Array.isArray(saved)) {
+        toast.err('当前后端还不支持逐镜选角，请更新并重启后端')
+        return false
+      }
+      const request = loadFragmentsInFlight.current
+      if (request?.key === `${id}:${episodeId}`) {
+        request.savedCast ??= new Map()
+        request.savedCast.set(fragmentId, saved)
+      }
+      setFragments(prev => prev.map(f => f.id === fragmentId ? { ...f, character_asset_ids: saved } : f))
+      return true
+    } catch (e) {
+      if (aliveRef.current && activeEpisodeRef.current === episodeId) toast.err(friendlyError(e).text)
+      return false
+    } finally {
+      setSavingShotIds(prev => prev.filter(fid => fid !== fragmentId))
+    }
+  }
+
   async function deletePreviewVersion() {
     const v = previewVersion
     if (!currentClipApi || !v?.id || pvVerBusy) return
@@ -2213,8 +2392,28 @@ function ComicWorkspace() {
   }, [refPickOpen])
   useEffect(() => setRefPickOpen(false), [currentClipApi?.id])
   /* 「AI 调整」浮层：打开时聚焦输入框；Esc / 点外面关闭（文本模型下拉挂在 body 上，点它不算外面） */
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!aiAdjOpen) return
+    const panel = aiAdjRef.current?.querySelector<HTMLElement>('.sh-aiadj-pop')
+    const viewport = window.visualViewport
+    const place = () => {
+      if (!panel) return
+      const width = viewport?.width ?? window.innerWidth
+      const height = viewport?.height ?? window.innerHeight
+      const top = viewport?.offsetTop ?? 0
+      const anchor = refPickRef.current?.getBoundingClientRect()
+      const centered = width <= 760 || height <= 640 || !!anchor && anchor.bottom + 280 > top + height
+      panel.classList.toggle('is-centered', centered)
+      if (!centered) return
+      panel.style.setProperty('--adj-x', (viewport?.offsetLeft ?? 0) + width / 2 + 'px')
+      panel.style.setProperty('--adj-y', top + height / 2 + 'px')
+      panel.style.setProperty('--adj-w', width + 'px')
+      panel.style.setProperty('--adj-h', height + 'px')
+    }
+    place()
+    window.addEventListener('resize', place)
+    viewport?.addEventListener('resize', place)
+    viewport?.addEventListener('scroll', place)
     const focusTimer = window.setTimeout(() => aiAdjInputRef.current?.focus(), 0)
     const close = (e: MouseEvent) => {
       const el = e.target as Element | null
@@ -2223,7 +2422,7 @@ function ComicWorkspace() {
       setAiAdjOpen(false)
     }
     const esc = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return
       // 模型下拉开着时先让它自己关，第二下 Esc 再关浮层
       if (document.querySelector('.mp-layer')) return
       setAiAdjOpen(false)
@@ -2234,11 +2433,17 @@ function ComicWorkspace() {
     document.addEventListener('keydown', esc)
     return () => {
       window.clearTimeout(focusTimer)
+      window.removeEventListener('resize', place)
+      viewport?.removeEventListener('resize', place)
+      viewport?.removeEventListener('scroll', place)
       document.removeEventListener('mousedown', close)
       document.removeEventListener('keydown', esc)
     }
   }, [aiAdjOpen])
-  useEffect(() => setAiAdjOpen(false), [currentClipApi?.id])
+  useEffect(() => {
+    setAiAdjOpen(false)
+    setAiAdjLang(false)
+  }, [currentClipApi?.id])
 
   /* 提示词改了但旧成片还在：旧片继续可播（用户要看得到），旁边明确标需重出 */
   const clipStale = currentClipApi?.video_status === 'stale'
@@ -2253,12 +2458,13 @@ function ComicWorkspace() {
     return m
   }, [clipsApi])
   const currentClipBusy = !!currentClip && currentClip.fragments.some((f) => busyFragmentIds.has(f.id))
+  const currentPromptWait = currentClipApi && promptWaits.has(currentClipApi.index)
   /* p11：时间轴选中栏里「生成视频」是否已原位变成「停止出片」（和下面 IIFE 里 inPlaceStop 同一口径）；
      是的话右边那颗独立停止按钮不重复显示，不是就一定显示（以前多选时两颗都可能不显示） */
   const timelineStopInPlace = episodeRenderRoots.length > 0 && (pickedClipIds.length
     ? clipsApi.some((clip) => pickedClipIds.includes(clip.id) &&
       (clip.video_status === 'rendering' || clip.source_segment_ids.some((fid) => busyFragmentIds.has(fid))))
-    : !!currentClipApi && (currentClipBusy || currentClipApi.video_status === 'rendering'))
+    : !!currentClipApi && (currentPromptWait || currentClipBusy || currentClipApi.video_status === 'rendering'))
   const confirmingClipIds = useRef(new Set<string>())
   const currentPromptBusy = !!currentClipApi && busyPromptClipIds.has(currentClipApi.id)
   /* p06：liveTasks 只含进行中的任务，出片结束后提醒就丢了；这里按项目查一次已结束的任务记录（只读），
@@ -2309,7 +2515,6 @@ function ComicWorkspace() {
         ? clip.source_segment_ids.includes(task.payload.fragment_id)
         : true
   })
-  const [submittingReadyClips, setSubmittingReadyClips] = useState(false)
   const pickedRerenderClips = taskLocks.structure || otherProjectTaskBusy ? [] : clipsApi.filter((clip) =>
     pickedClipIds.includes(clip.id) && !!clip.prompt?.trim() && clip.source_segment_ids.length > 0 &&
     clip.video_status !== 'rendering' && !taskLocks.prompts.has(clip.id) &&
@@ -2317,7 +2522,7 @@ function ComicWorkspace() {
     !clipHasVideoConflict(clip),
   )
   const readyVideoClips = taskLocks.structure || otherProjectTaskBusy ? [] : clipsApi.filter((clip) =>
-    !!clip.prompt?.trim() && clip.source_segment_ids.length > 0 &&
+    reusablePrompt(clip) && clip.source_segment_ids.length > 0 &&
     !(clip.video_status === 'ready' && clip.video_url) && clip.video_status !== 'rendering' &&
     !taskLocks.prompts.has(clip.id) &&
     !clip.source_segment_ids.some((id) => taskLocks.rendering.has(id)) &&
@@ -2332,7 +2537,8 @@ function ComicWorkspace() {
     const previous = clips[i - 1]
     const junction = clip && clipJunctions.items[clip.id]
     const blocked = !!clip && taskLocks.blockedClips.has(clip.id)
-    const queued = blocked || group.fragments.some(f => taskLocks.reserved.has(f.id))
+    const waiting = promptWaits.has(group.index)
+    const queued = waiting || blocked || group.fragments.some(f => taskLocks.reserved.has(f.id))
     // 旧版调度也把普通排队写进 blocked_clip_ids，只有真正接尾帧的段才提示等上一段。
     const waitingForPrevious = blocked && !!previous && (junction?.follows_previous ??
       (junction ? junction.kind === 'continuous' : inheritsPreviousFrame(group.fragments, previous.fragments)))
@@ -2340,17 +2546,22 @@ function ComicWorkspace() {
       running: group.fragments.some(f => taskLocks.rendering.has(f.id)),
       failed: !!clip && taskLocks.failedClips.has(clip.id),
       queued, waitingForPrevious,
-      waitingForPrompt: currentEpisodeAutoLive && !clip?.prompt?.trim(),
+      waitingForPrompt: waiting || (currentEpisodeAutoLive && !reusablePrompt(clip)),
       videoUrl: clip?.video_url || '',
     })
     const no = String(i + 1).padStart(2, '0')
     const prev = previous && clipApiByIndex.get(previous.index)
     const previousFailed = prev && taskLocks.failedClips.has(prev.id)
-    const hold = queued && state.tone === 'err' ? `片段 ${no} 出片失败，本批结束后可重试`
+    const hold = waiting ? `片段 ${no} 等提示词，写好后自动出片`
+      : queued && state.tone === 'err' ? `片段 ${no} 出片失败，本批结束后可重试`
       : state.text === '等前镜末帧'
         ? `片段 ${no} 等待片段 ${String(i).padStart(2, '0')} 的末帧${previousFailed ? '（前段出片失败）' : ''}` : ''
     return [group.index, { ...state, hold }]
-  })), [clips, clipApiByIndex, clipJunctions.items, taskLocks, currentEpisodeAutoLive])
+  })), [clips, clipApiByIndex, clipJunctions.items, taskLocks, currentEpisodeAutoLive, promptWaits])
+  function savingCast(clip: Clip) {
+    return savingShotIds.length > 0 && clip.source_segment_ids.some(fid => savingShotIds.includes(fid))
+  }
+
   function promptBlockReason(clipIds: string[]): string {
     if (!clipIds.length) return '先选片段'
     if (taskLocks.structure) return '正在拆分镜，拆完才能写提示词'
@@ -2359,6 +2570,7 @@ function ComicWorkspace() {
     for (const clipId of clipIds) {
       const clip = clipsApi.find((x) => x.id === clipId)
       if (!clip) continue
+      if (savingCast(clip)) return '正在保存角色参考'
       if (taskLocks.prompts.has(clip.id)) return `片段 ${clipNoOf(clip)} 正在写提示词`
       const hold = clipStates.get(clip.index)?.hold
       if (hold) return hold
@@ -2377,8 +2589,9 @@ function ComicWorkspace() {
   function singleRenderReason(): string {
     const clip = currentClipApi
     if (!clip) return '先选一个片段'
+    if (savingCast(clip)) return '正在保存角色参考'
     if (!promptDraft.trim()) return `片段 ${clipNoOf(clip)} 还没有提示词，先生成提示词`
-    if (submittingClip) return '正在提交'
+    if (renderStep) return renderLabel
     if (taskLocks.structure) return '正在拆分镜，拆完才能出片'
     if (otherProjectTaskBusy) return '项目里有别的任务在改片段，稍后再试'
     if (currentPromptBusy) return `片段 ${clipNoOf(clip)} 正在写提示词`
@@ -2389,14 +2602,23 @@ function ComicWorkspace() {
     if (clipHasVideoConflict(clip)) return `片段 ${clipNoOf(clip)} 已有出片任务`
     return ''
   }
+  const busyElsewhere = (clip: Clip) => clip.video_status === 'rendering' ||
+    clip.source_segment_ids.some((fid) => taskLocks.reserved.has(fid) || taskLocks.rendering.has(fid))
   function pickedRenderReason(): string {
+    if (pickedRerenderClips.some(savingCast)) return '正在保存角色参考'
     if (taskLocks.structure) return '正在拆分镜，拆完才能出片'
     if (otherProjectTaskBusy) return '项目里有别的任务在改片段，稍后再试'
     if (followChain && pickedRerenderClips.length > 1) {
       const indexes = pickedRerenderClips.map(clip => clip.index)
       const first = Math.min(...indexes), last = Math.max(...indexes)
-      const missing = clipsApi.find(clip => first < clip.index && clip.index < last && !clip.prompt?.trim())
-      if (missing) return `片段 ${clipNoOf(missing)} 还没有提示词，请先补齐再连续生成`
+      for (const clip of clipsApi) {
+        if (clip.index <= first || clip.index >= last || pickedClipIds.includes(clip.id)) continue
+        if (!clip.source_segment_ids.length) return `片段 ${clipNoOf(clip)} 缺少分镜，请先检查分镜`
+        if (busyElsewhere(clip)) return `片段 ${clipNoOf(clip)} 正在出片或排队，请等它完成或关闭连续生成`
+        if (taskLocks.prompts.has(clip.id)) return `片段 ${clipNoOf(clip)} 正在写提示词，写好后再连续生成`
+        if (clip.prompt_stale) return `片段 ${clipNoOf(clip)} 提示词已过期，请先更新再连续生成`
+        if (!reusablePrompt(clip)) return `片段 ${clipNoOf(clip)} 还没有提示词，请先补齐再连续生成`
+      }
     }
     for (const clipId of pickedClipIds) {
       if (pickedRerenderClips.some((x) => x.id === clipId)) continue
@@ -2406,7 +2628,7 @@ function ComicWorkspace() {
       if (taskLocks.prompts.has(clip.id)) return `片段 ${clipNoOf(clip)} 正在写提示词`
       const hold = clipStates.get(clip.index)?.hold
       if (hold) return hold
-      if (clip.video_status === 'rendering' || clip.source_segment_ids.some((fid) => taskLocks.reserved.has(fid))) {
+      if (busyElsewhere(clip)) {
         return `片段 ${clipNoOf(clip)} 正在出片或排队`
       }
       return `片段 ${clipNoOf(clip)} 暂时不能出片`
@@ -2425,29 +2647,34 @@ function ComicWorkspace() {
       if (!j) return false
       return typeof j.follows_previous === 'boolean' ? j.follows_previous : j.kind === 'continuous'
     }
-    const empty = { between: [] as Clip[], after: [] as Clip[], skipped: [] as Clip[], loose: null as Clip | null, looseBusy: false, stale: false, stopAt: null as Clip | null }
+    const empty = { between: [] as Clip[], after: [] as Clip[], skipped: [] as Clip[], loose: null as Clip | null, looseBusy: false, stale: false, stopAt: null as Clip | null, writing: null as Clip | null }
     if (!selected.length) return empty
     /* p12：衔接接口没有 follows_previous 字段 = 后台还是老版本（没重启），连带范围按老规则估，结果可能不准 */
     const junctionList = Object.values(clipJunctions.items) as Array<{ follows_previous?: unknown }>
     const stale = junctionList.length > 0 && junctionList.every((j) => !('follows_previous' in j))
-    /* 别的出片任务正在出 / 排着的段，后端（p12）不会往这次里带，链到那里为止 */
-    const busyElsewhere = (clip: Clip) => clip.video_status === 'rendering' ||
-      clip.source_segment_ids.some((fid) => taskLocks.reserved.has(fid) || taskLocks.rendering.has(fid))
     const first = Math.min(...selected.map((clip) => clip.index))
     let last = Math.max(...selected.map((clip) => clip.index))
     const after: Clip[] = []
     const skipped: Clip[] = []
     let stopAt: Clip | null = null
+    let writing: Clip | null = null
     for (const clip of ordered) {
       if (clip.index <= last) continue
-      if (!clip.prompt?.trim()) break
+      if (followChain && (!clip.source_segment_ids.length || busyElsewhere(clip))) break
+      if (followChain && taskLocks.prompts.has(clip.id)) {
+        writing = clip
+        break
+      }
+      if (!reusablePrompt(clip)) {
+        if (followChain && clip.prompt_stale) stopAt = clip
+        break
+      }
       const takesTail = follows(clip)
       if (!followChain) {
         if (!takesTail) break
         skipped.push(clip)
         continue
       }
-      if (busyElsewhere(clip)) break
       if (!takesTail && clip.video_status === 'ready') {
         last = clip.index
         continue
@@ -2461,7 +2688,7 @@ function ComicWorkspace() {
     }
     const between = followChain
       ? ordered.filter((clip) => clip.index > first && clip.index < Math.max(...selected.map((c) => c.index)) &&
-        !picked.has(clip.id) && !!clip.prompt?.trim())
+        !picked.has(clip.id) && reusablePrompt(clip))
       : []
     /* 第一段要接上一段尾帧、但上一段没出好：后端让它这次独立起步（不接尾帧） */
     const head = ordered.find((clip) => clip.index === first)
@@ -2470,23 +2697,31 @@ function ComicWorkspace() {
     const prevReady = !!prev && clipOutputReady(prev, fragments.filter((f) => prev.source_segment_ids.includes(f.id)))
     const loose = head && prev && !picked.has(prev.id) && follows(head) && !prevReady ? prev : null
     const looseBusy = !!loose && busyElsewhere(loose)
-    return { between, after, skipped, loose, looseBusy, stale, stopAt }
+    return { between, after, skipped, loose, looseBusy, stale, stopAt, writing }
   }
   /** 确认框里那一段说明：会连带出哪几段、要多久；关掉开关时哪几段会过期；第一段为什么不接尾帧 */
   function chainNote(selected: Clip[]): string {
     const plan = chainPlan(selected)
     const range = (list: Clip[]) => list.length === 1 ? clipNoOf(list[0]) : `${clipNoOf(list[0])}–${clipNoOf(list[list.length - 1])}`
     const parts: string[] = []
-    if (followChain && (selected.length > 1 || plan.after.length)) {
-      parts.push('连续生成会按编号逐段出片，失败就停。修好后从失败片段继续。')
+    const stale = selected.filter(clip => clip.prompt_stale)
+    if (stale.length) parts.push(`片段 ${stale.map(clipNoOf).join('、')} 的分镜已调整，旧稿可能与当前画面或台词不符。建议先更新提示词。`)
+    if (followChain && (selected.length > 1 || plan.after.length || plan.writing)) {
+      parts.push('按编号逐段出片，失败就停。修好后从失败段继续。')
     }
     if (plan.between.length) parts.push(`中间的片段 ${plan.between.map(clipNoOf).join('、')} 会一起出。`)
     if (plan.after.length) {
-      parts.push(`后续片段 ${plan.after.map(clipNoOf).join('、')} 预计另用 ${plan.after.length * 10} 分钟云机。期间写好提示词的后续片段也会接着生成。只想出所选片段时，请先关闭「连续生成」。`)
+      parts.push(`还会生成片段 ${plan.after.map(clipNoOf).join('、')}，消耗额外生成额度。`)
     } else if (plan.skipped.length) {
       parts.push(`「连续生成」关着：只出所选。后面接它尾帧的片段 ${range(plan.skipped)} 会标成过期，要自己再点生成。`)
     }
-    if (plan.stopAt) {
+    if (plan.writing) {
+      parts.push(`片段 ${clipNoOf(plan.writing)} 正在写提示词，写好后自动续片并消耗额度。写稿失败或取消时不会使用旧稿。`)
+    }
+    if (plan.after.length || plan.writing) parts.push('只出所选片段，请先关闭「连续生成」。')
+    if (plan.stopAt?.prompt_stale) {
+      parts.push(`连续生成会在片段 ${clipNoOf(plan.stopAt)} 前停止，请更新该段提示词后继续。`)
+    } else if (plan.stopAt) {
       parts.push(`片段 ${clipNoOf(plan.stopAt)} 成片已过期、又不接上一段，连续生成到它为止（重出要再花一次钱，要重出就单独点它）。`)
     }
     if (plan.loose) {
@@ -2497,7 +2732,7 @@ function ComicWorkspace() {
     if (plan.stale && (plan.after.length || plan.skipped.length)) {
       parts.push('（后台还没重启到最新版：上面说的连带范围和「连续生成」开关，要重启后台后才完全准。）')
     }
-    return parts.length ? ' ' + parts.join(' ') : ''
+    return parts.length ? '\n' + parts.join('\n') : ''
   }
   const currentClipDur = currentClip
     ? Math.round(currentClip.fragments.reduce((a, f) => a + (Number(f.duration_sec) || 4), 0))
@@ -2513,7 +2748,23 @@ function ComicWorkspace() {
   const promptUserEditedRef = useRef(false)
   const promptSaveRef = useRef<Promise<Clip | false> | null>(null)
   const promptClipIdRef = useRef<string | null>(null)
-  promptDraftRef.current = promptDraft
+  const promptBaseVersion = useRef(1)
+  const draftKey = user?.id && currentClipApi ? `sf:clip-draft:${user.id}:${id}:${currentClipApi.id}` : ''
+  // 仅在离开、转后台或保存失败时备份。最初 180ms 仍在编辑器里的输入也要保住。
+  const backupPrompt = useCallback(() => {
+    if (promptUserEditedRef.current) storePromptDraft(draftKey, promptDraftRef.current, promptBaseVersion.current)
+  }, [draftKey])
+  useLayoutEffect(() => {
+    if (!draftKey) return
+    const onHide = () => { if (document.hidden) backupPrompt() }
+    window.addEventListener('pagehide', backupPrompt)
+    document.addEventListener('visibilitychange', onHide)
+    return () => {
+      window.removeEventListener('pagehide', backupPrompt)
+      document.removeEventListener('visibilitychange', onHide)
+      backupPrompt()
+    }
+  }, [draftKey, backupPrompt])
 
   /* 提示词始终可编辑：切片段或后台生成完成时只换草稿，不切阅读/编辑模式。 */
   /* 11-26：换片段时用 useLayoutEffect 在画面出来之前就换好草稿。以前用 useEffect，换片段后的第一帧草稿还是上一段的，
@@ -2523,12 +2774,19 @@ function ComicWorkspace() {
     promptClipIdRef.current = currentClipApi?.id || null
     const next = normalizeStoryboardPrompt(currentClipApi?.prompt || '')
     if (clipChanged || !promptUserEditedRef.current) {
-      setPromptDraft(next)
+      const cached = clipChanged && draftKey ? readPromptDraft(draftKey) : null
+      const recover = cached && cached.text !== next ? cached : null
+      if (cached && !recover) storePromptDraft(draftKey)
+      promptDraftRef.current = recover?.text ?? next
+      promptBaseVersion.current = recover?.version ?? (currentClipApi?.version || 1)
+      setPromptDraft(promptDraftRef.current)
       setPromptSaveFailed(false)
-      promptUserEditedRef.current = false
+      setPromptReview(recover ? 'recovered' : null)
+      setReviewOpen(false)
+      promptUserEditedRef.current = !!recover
     }
     setPromptCopied(false)
-  }, [currentClipApi?.id, currentClipApi?.prompt, assets])
+  }, [currentClipApi?.id, currentClipApi?.prompt, currentClipApi?.version, draftKey, assets])
 
   useEffect(() => {
     if (!promptCopied) return
@@ -2543,20 +2801,26 @@ function ComicWorkspace() {
     promptDraft !== normalizeStoryboardPrompt(currentClipApi?.prompt || '')
   const promptLength = refsToVisibleText(promptDraft, assets).length
   const previewState = currentClip && clipStates.get(currentClip.index)
-  const previewHint = currentPromptBusy ? '正在写提示词，完成后会自动显示'
+  const previewHint = currentPromptWait ? previewState?.hold
+    : currentPromptBusy ? '正在写提示词，完成后会自动显示'
     : previewState?.hold ? previewState.hold
     : previewState?.text === '生成中' ? '已提交，生成后会自动显示视频'
     : previewState?.text === '排队中' ? '已加入队列，轮到这一段时会自动生成'
-    : submittingClip ? (savingVideoModel ? '模型保存后将提交本次生成' : '正在提交视频生成任务…')
+    : renderStep === 'check' ? '正在检查提示词和视频模型…'
+    : renderStep === 'confirm' ? '等待确认，尚未提交出片'
+    : renderStep === 'submit' ? (savingVideoModel ? '模型保存后将提交本次生成' : '正在提交视频生成任务…')
     : previewState?.tone === 'err' ? '本段出片失败，检查提示词和视频模型后可从这里重试'
     : !promptDraft.trim() ? '先填写提示词，或点击「生成提示词」'
     : videoModelsReady === false ? '请先在「模型服务」中配置视频模型'
     : '点击「生成视频」，完成后在这里预览'
 
-  function changePromptDraft(next: string) {
+  const bufferPrompt = useCallback((next: string) => {
+    if (promptDraftRef.current !== next) setPromptSaveFailed(false)
     promptDraftRef.current = next
     promptUserEditedRef.current = true
-    setPromptSaveFailed(false)
+  }, [])
+  function changePromptDraft(next: string) {
+    bufferPrompt(next)
     setPromptDraft(next)
   }
 
@@ -2572,9 +2836,13 @@ function ComicWorkspace() {
   }
 
   /** 保存片段描述（提示词文档）：后端 PATCH 片段就是收这个 prompt */
-  async function savePrompt(quiet = false, remove?: ProjectAsset): Promise<Clip | false> {
-    let clip = currentClipApi
+  async function savePrompt(quiet = false, remove?: ProjectAsset, reviewed?: Clip): Promise<Clip | false> {
+    let clip = reviewed || currentClipApi
     if (!clip || promptClipIdRef.current !== clip.id) return false
+    if (promptReview && !reviewed) {
+      setReviewOpen(true)
+      return false
+    }
     const clipId = clip.id
     const prompt = promptDraftRef.current
     const stillCurrent = () => promptClipIdRef.current === clipId && promptDraftRef.current === prompt
@@ -2587,6 +2855,7 @@ function ComicWorkspace() {
     const edited = promptUserEditedRef.current && prompt !== normalizeStoryboardPrompt(clip.prompt || '')
     if (!edited && !remove) {
       promptUserEditedRef.current = false
+      storePromptDraft(draftKey)
       return clip
     }
     const url = `/projects/${id}/clips/${clipId}`
@@ -2597,10 +2866,14 @@ function ComicWorkspace() {
       try {
         // 先收下失焦时的最新稿及其新绑定，再从这份列表移除，避免覆盖刚添加的图。
         if (edited) {
-          const out = await patch<{ clip: Clip }>(url, { prompt })
+          const out = await patch<{ clip: Clip }>(url, { prompt, expected_version: promptBaseVersion.current })
           savedClip = out.clip
           setClipsApi((prev) => prev.map((c) => (c.id === clipId ? out.clip : c)))
-          if (stillCurrent()) promptUserEditedRef.current = false
+          if (promptClipIdRef.current === clipId) promptBaseVersion.current = savedClip.version
+          if (stillCurrent()) {
+            promptUserEditedRef.current = false
+            storePromptDraft(draftKey)
+          }
         }
         if (remove && stillCurrent() && savedClip.referenced_asset_ids.includes(remove.id)) {
           const out = await patch<{ clip: Clip }>(url, {
@@ -2615,7 +2888,11 @@ function ComicWorkspace() {
         } else if (!quiet && stillCurrent()) toast.ok('提示词已保存')
         return savedClip
       } catch (e) {
-        if (stillCurrent() && promptUserEditedRef.current) setPromptSaveFailed(true)
+        if (promptClipIdRef.current === clipId && promptUserEditedRef.current) {
+          backupPrompt()
+          if (e instanceof ApiError && e.status === 409) setPromptReview('conflict')
+          else if (stillCurrent()) setPromptSaveFailed(true)
+        }
         toast.err(friendlyError(e).text)
         return false
       } finally {
@@ -2629,12 +2906,28 @@ function ComicWorkspace() {
   }
 
   useEffect(() => {
-    if (!promptDirty || savingPrompt || promptSaveFailed || currentPromptBusy) return
+    if (!promptDirty || savingPrompt || promptSaveFailed || currentPromptBusy || promptReview) return
     const timer = window.setTimeout(() => void savePrompt(true), 800)
     return () => window.clearTimeout(timer)
     // savePrompt 读取的就是这一组状态；单独列 promptDraft 已能保证每次输入重置计时。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [promptDraft, promptDirty, savingPrompt, promptSaveFailed, currentPromptBusy, currentClipApi?.id])
+  }, [promptDraft, promptDirty, savingPrompt, promptSaveFailed, currentPromptBusy, currentClipApi?.id, promptReview])
+
+  function pickPrompt(latest: Clip, keepLocal: boolean) {
+    if (promptClipIdRef.current !== latest.id) return
+    setReviewOpen(false)
+    setPromptReview(null)
+    promptBaseVersion.current = latest.version
+    setClipsApi(prev => prev.map(c => c.id === latest.id ? latest : c))
+    if (keepLocal && promptDraftRef.current !== normalizeStoryboardPrompt(latest.prompt || '')) {
+      void savePrompt(false, undefined, latest)
+      return
+    }
+    promptUserEditedRef.current = false
+    promptDraftRef.current = normalizeStoryboardPrompt(latest.prompt || '')
+    setPromptDraft(promptDraftRef.current)
+    storePromptDraft(draftKey)
+  }
   /* 当前分集。这里不能读下面那个 `episodes` 变量（它在本行之后才声明） */
   const curEp = (script?.episodes || []).find((e) => e.id === episodeId) || null
   function clipPreview(asset: ProjectAsset) {
@@ -2710,6 +3003,16 @@ function ComicWorkspace() {
   const selectFragment = useEventCallback((fragmentId: string) => {
     void selectAfterSaving(() => setFragId(fragmentId))
   })
+  function locateReviewedClip(clipId: string) {
+    const group = clips.find(c => clipApiByIndex.get(c.index)?.id === clipId)
+    if (!group?.fragments.length) return toast.warn('片段已变动，请重新核对')
+    void selectAfterSaving(() => {
+      setPickedClipIds([])
+      setFragId(group.fragments[0].id)
+      setVoiceReviewOpen(false)
+      setPictureReviewOpen(false)
+    })
+  }
   /* 11-24：选片段像文件管理器 —— 单击看这一段（并清掉多选）；Ctrl/⌘ 单击逐个加减；Shift 单击连选 */
   const pickAnchorRef = useRef<number | null>(null)
   const onClipSelect = useEventCallback((clipIndex: number, mods?: { ctrl?: boolean; shift?: boolean }) => {
@@ -3117,7 +3420,7 @@ function ComicWorkspace() {
       if (ok) {
         draftSavedRef.current = write.text
         draftWriteRef.current = null
-      }
+      } else if (draftWrites.get(id) === write) draftWrites.delete(id)
       setDraftState(ok ? 'saved' : 'error')
     })
   }
@@ -3155,6 +3458,30 @@ function ComicWorkspace() {
   }, [rawText, project?.id, !!script, scriptAnalyzed])
   const draftDirty = !!script && !scriptAnalyzed && (rawText !== draftSavedRef.current || !!draftWriteRef.current?.finishIdea)
   const draftFailed = draftDirty && draftState === 'error'
+  async function goBack() {
+    if (leaving || !(await confirmDiscardStoryEdits())) return
+    setLeaving(true)
+    try {
+      if (saveAssetBeforeLeave.current && !await saveAssetBeforeLeave.current()) return
+      // 返回列表时由 flushDraft 接续保存。画布需要立即读回新稿，已知失败也要在这里重试。
+      if (draftFailed || (backToCanvas && (draftDirty || draftState === 'saving'))) {
+        let pending = draftWriteRef.current
+        if (pending?.text !== rawText || draftFailed) {
+          pending = writeDraft(id, rawText, pending?.finishIdea)
+          watchDraft(pending)
+        }
+        if (!await pending.saved) {
+          toast.err('剧本草稿还没保存成功，请重试后再返回')
+          return
+        }
+      }
+      if (!aliveRef.current) return
+      if (backToCanvas) await openCanvas()
+      else if (!promptDirty || await savePrompt(true)) nav('/projects')
+    } finally {
+      setLeaving(false)
+    }
+  }
   /* 关页 / 刷新前提醒：分集、人物小传、片段提示词有改动没保存，或原文草稿还没来得及存 */
   const leaveGuard = storyEditDirty || promptDirty || draftDirty || draftState === 'saving'
   useEffect(() => {
@@ -3266,16 +3593,25 @@ function ComicWorkspace() {
   /* 出图要花额度：点下去先确认一次（对齐「重新出片」的二次确认）。 */
   const extractAll = async (kind?: string) => {
     const scope = kind ? KIND_LABELS[kind] || '素材' : '全部素材'
-    const todo = assets.filter((a) => (!kind || a.kind === kind) && !a.image_url).length
+    const pending = assets.filter((a) => (!kind || a.kind === kind) && !a.image_url)
+    const todo = pending.length
+    const local = kind === 'character' && useSheet
+    if (local && pending.some(a => a.ref_urls?.length)) {
+      toast.push('待生成角色中有参考图，请切换支持参考图的模型')
+      return
+    }
     const yes = await ask.confirm({
       title: todo ? `生成 ${todo} 个还没有形象图的${kind ? scope : '素材'}？` : `一键生成${scope}？`,
-      body: `只给还没出图 / 失败的${kind ? scope : '素材'}出图，已经生成好的不重新生成；每张图消耗一次出图额度，最多 4 张同时进行（本机 Codex 出图一次只出一张），过程中可以随时停止（已出好的保留）。`,
+      body: local ? `使用本地 Krea2 生成 ${sheetSize} 近景和三视图，保留已有图片。` : `使用「${imageName}」生成还没出图或失败的${kind ? scope : '素材'}，保留已有图片。每张消耗一次出图额度，过程中可停止。`,
       okText: '开始生成',
     })
     if (!yes) return
     const qs = new URLSearchParams()
     if (kind) qs.set('kind', kind)
-    if (imageModel) qs.set('model_str', imageModel)
+    if (local) {
+      qs.set('model_str', SHEET_MODEL)
+      qs.set('size', sheetSize)
+    } else if (imageModel) qs.set('model_str', imageModel)
     const q = qs.toString()
     return run(
       `/projects/${id}/assets/generate-all${q ? `?${q}` : ''}`,
@@ -3287,16 +3623,23 @@ function ComicWorkspace() {
 
   /* 单张重出：已有图时会替换原图，先确认；第一次出图（还没有图）直接开始，不弹确认 */
   const regenerateAsset = async (a: ProjectAsset) => {
+    const local = a.kind === 'character' && useSheet
+    if (local && a.ref_urls?.length) {
+      toast.push('此角色有参考图，请切换支持参考图的模型')
+      return
+    }
     if (a.image_url) {
       const yes = await ask.confirm({
         title: `重新生成「${a.name}」？`,
-        body: '会按提示词重新出一张图（消耗一次出图额度），并替换现在这张。',
+        body: local ? `将用本地 Krea2 生成 ${sheetSize} 角色设定板并替换当前图片。` : `将用「${imageName}」按提示词重新生成并替换当前图片，消耗一次出图额度。`,
         okText: '重新生成',
         danger: true,
       })
       if (!yes) return
     }
-    const q = imageModel ? `?model_str=${encodeURIComponent(imageModel)}` : ''
+    const q = local
+      ? `?model_str=${encodeURIComponent(SHEET_MODEL)}&size=${sheetSize}`
+      : imageModel ? `?model_str=${encodeURIComponent(imageModel)}` : ''
     return run(
       `/projects/${id}/assets/${a.id}/generate${q}`,
       undefined,
@@ -3414,17 +3757,24 @@ function ComicWorkspace() {
 
   async function regeneratePicked() {
     const ids = visiblePicked.map((a) => a.id)
+    const local = useSheet && visiblePicked.every(a => a.kind === 'character')
+    if (local && visiblePicked.some(a => a.ref_urls?.length)) {
+      toast.push('选中角色中有参考图，请切换支持参考图的模型')
+      return
+    }
     if (!ids.length) return
     const yes = await ask.confirm({
       title: `重新生成选中的 ${ids.length} 个素材？`,
-      body: '已经出过图的也会重新出图并替换原图；每张消耗一次出图额度。',
+      body: local ? `将用本地 Krea2 生成 ${sheetSize} 角色设定板并替换已选图片。` : `将用「${imageName}」重新生成并替换已选图片，每张消耗一次出图额度。`,
       okText: '开始生成',
       danger: true,
     })
     if (!yes) return
     const task = await run(
       `/projects/${id}/assets/regenerate`,
-      { asset_ids: ids, model_str: imageModel || undefined },
+      local
+        ? { asset_ids: ids, model_str: SHEET_MODEL, size: sheetSize }
+        : { asset_ids: ids, model_str: imageModel || undefined },
       `已开始生成 ${ids.length} 个素材`,
     )
     if (task) {
@@ -3691,17 +4041,50 @@ function ComicWorkspace() {
         }
       })
   }
-  /* 从画布点分镜序号进来：直接进分镜脚本那一步，定位到这一集这一条 */
+  /* 从任务中心或画布定位。工作台已打开时路由不会重新挂载，也要切到目标片段。 */
   const clipJumpDone = useRef('')
+  const clipEpisodeLookup = useRef('')
+  const syncClipUrl = useEventCallback(() => {
+    const clipKey = currentClipApi?.id
+    if (!episodeId || !clipKey) return
+    if (requestedEpisodeId === episodeId && requestedClipId === clipKey && !requestedFragmentId) return
+    clipJumpDone.current = clipKey
+    clipEpisodeLookup.current = clipKey
+    const next = new URLSearchParams(searchParams)
+    next.set('episode', episodeId)
+    next.set('clip', clipKey)
+    next.delete('fragment')
+    setSearchParams(next, { replace: true })
+  })
   useEffect(() => {
-    if (!project || !requestedClipId || clipJumpDone.current === requestedClipId) return
-    clipJumpDone.current = requestedClipId
+    const key = requestedClipId || requestedFragmentId
+    if (!key) {
+      clipJumpDone.current = ''
+      return
+    }
+    if (!project || project.id !== id || clipJumpDone.current === key) return
+    clipJumpDone.current = key
     if (stage !== 'video') goStage('video')
     setEpDetail(true)
+    // 保存失败时保留当前稿和对应的链接。较晚发起的定位优先。
+    const afterJump = (ok: boolean) => {
+      if (!ok && aliveRef.current && clipJumpDone.current === key) syncClipUrl()
+    }
+    if (requestedEpisodeId && requestedEpisodeId !== episodeId) {
+      if (script?.episodes.some(ep => ep.id === requestedEpisodeId)) void selectEpisode(requestedEpisodeId).then(afterJump)
+      return
+    }
+    const target = requestedFragmentId || clipsApi.find(c => c.id === requestedClipId)?.source_segment_ids[0]
+    if (target && fragments.some(f => f.id === target) && (target !== fragId || pickedClipIds.length)) {
+      void selectAfterSaving(() => {
+        setPickedClipIds([])
+        pickAnchorRef.current = null
+        setFragId(target)
+      }).then(afterJump)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project, requestedClipId])
+  }, [project, requestedClipId, requestedFragmentId, requestedEpisodeId])
   /* 只带 ?clip=、没带 ?episode= 的链接：片段不一定在第一集，逐集找到它所在的那一集再进去 */
-  const clipEpisodeLookup = useRef('')
   useEffect(() => {
     if (!script || !requestedClipId || requestedEpisodeId || clipEpisodeLookup.current === requestedClipId) return
     clipEpisodeLookup.current = requestedClipId
@@ -3709,9 +4092,10 @@ function ComicWorkspace() {
     if (eps.length < 2) return
     void (async () => {
       for (const e of eps) {
-        if (!aliveRef.current) return
+        if (!aliveRef.current || requestedClipIdRef.current !== requestedClipId) return
         try {
           const out = await get<{ clips?: Clip[] }>(`/projects/${id}/episodes/${e.id}/fragments`)
+          if (requestedClipIdRef.current !== requestedClipId) return
           if ((out.clips || []).some((c) => c.id === requestedClipId)) {
             if (aliveRef.current && activeEpisodeRef.current !== e.id) selectEpisode(e.id)
             return
@@ -3728,23 +4112,9 @@ function ComicWorkspace() {
   const editingClipUrl = stage === 'video' && epDetail && !!episodeId
   const wasEditingRef = useRef(false)
   useEffect(() => {
-    const clipKey = currentClipApi?.id || ''
-    if (editingClipUrl && episodeId && clipKey) {
+    if (editingClipUrl && currentClipApi?.id) {
       wasEditingRef.current = true
-      if (searchParams.get('episode') === episodeId && searchParams.get('clip') === clipKey && !searchParams.has('fragment')) return
-      /* 自己写进去的，不当成外部跳转再处理一遍 */
-      clipJumpDone.current = clipKey
-      clipEpisodeLookup.current = clipKey
-      setSearchParams(
-        (prev) => {
-          const next = new URLSearchParams(prev)
-          next.set('episode', episodeId)
-          next.set('clip', clipKey)
-          next.delete('fragment')
-          return next
-        },
-        { replace: true },
-      )
+      syncClipUrl()
       return
     }
     if (!editingClipUrl && wasEditingRef.current) {
@@ -4176,22 +4546,68 @@ function ComicWorkspace() {
     }
   }
 
+  function pictureWarning(selected: Clip[], plan = chainPlan(selected)) {
+    const byId = new Map(assets.map(asset => [asset.id, asset]))
+    const byShot = new Map(fragments.map(f => [f.id, f]))
+    const ordered = [...selected, ...plan.between, ...plan.after].sort((a, b) => a.index - b.index)
+    const empty: string[] = []
+    const missing = new Map<ProjectAsset, string[]>()
+    for (const clip of ordered) {
+      const members = clip.source_segment_ids.map(fid => byShot.get(fid))
+      const pins = members.flatMap(f => f?.character_asset_ids || [])
+      const ids = new Set([...pins, ...(clip.referenced_asset_ids || [])])
+      let hasImage = members.some(f => f?.ref_image_urls?.some(url => url.trim()))
+      let incomplete = false
+      for (const id of ids) {
+        const asset = byId.get(id)
+        if (!asset) continue
+        if ((clipLookOf(asset, clip, curEp?.index).look?.url || asset.image_url)?.trim()) hasImage = true
+        else {
+          const affected = missing.get(asset) || []
+          affected.push(clipNoOf(clip))
+          missing.set(asset, affected)
+          incomplete = true
+        }
+      }
+      if (!hasImage && !incomplete) empty.push(clipNoOf(clip))
+    }
+    const brief = (items: string[]) => items.slice(0, 4).join('、') + (items.length > 4 ? ' 等' : '')
+    const first = missing.keys().next().value
+    const body = [
+      ...[...missing].slice(0, 3).map(([asset, affected]) => '片段 ' + brief(affected) + ' 缺少「' + asset.name + '」参考图。'),
+      missing.size > 3 && '另有 ' + (missing.size - 3) + ' 个素材缺图。',
+      empty.length > 0 && '片段 ' + brief(empty) + ' 没有参考图，人物和场景可能与前后镜头不一致。',
+    ].filter(Boolean).join('\n')
+    const canFill = !!first || (empty.length > 0 && assets.some(a => !a.image_url))
+    return { body, action: canFill ? {
+      cancelText: '先去补素材',
+      onCancelClick: () => void selectAfterSaving(() => first ? openAssetInSettings(first.id) : goStage('assets')),
+    } : {} }
+  }
+
   /** 未完成分镜补缺失视频，已完成的单镜明确提交重出任务。 */
   async function renderReadyClips(selection?: Clip[]) {
-    if (!episodeId || submittingReadyClips || submittingClip) return
+    if (!episodeId || renderStep) return
     const targets = (selection ?? readyVideoClips).filter((clip) => !confirmingClipIds.current.has(clip.id))
     if (!targets.length) return
+    if (targets.some(savingCast)) {
+      toast.warn('正在保存角色参考，请稍后再生成')
+      return
+    }
     targets.forEach((clip) => confirmingClipIds.current.add(clip.id))
-    setSubmittingReadyClips(true)
+    setRenderStep(selection ? 'confirm' : 'check')
     try {
+      const warning = pictureWarning(targets)
       if (selection && !await ask.confirm({
         title: `重新生成所选的 ${targets.length} 个片段？`,
         body: `片段 ${targets.map(clipNoOf).join('、')} 将用当前提示词和视频模型出片，消耗生成额度。旧视频保留到新视频生成成功。` +
           (targets.length < pickedClipIds.length ? ` 本次跳过 ${pickedClipIds.length - targets.length} 个暂不可提交的片段。` : '') +
-          chainNote(targets),
+          (warning.body ? '\n' + warning.body : '') + chainNote(targets),
+        ...warning.action,
         okText: '重新生成',
         danger: true,
       })) return
+      setRenderStep('check')
       if ((promptDirty || promptSaveRef.current) && !(await savePrompt(true))) return
       if (!await videoModelSaved() || activeEpisodeRef.current !== episodeId) return
       /* 一次提交、按片段顺序出（用户：没按顺序提交）。以前每段各发一条，几条同时进云机队列，
@@ -4199,12 +4615,13 @@ function ComicWorkspace() {
       const ordered = [...targets].sort((a, b) => a.index - b.index)
       const fragmentIds = ordered.flatMap((clip) => clip.source_segment_ids)
       const request = clipRenderRequest(id, episodeId, fragmentIds, true, { model_str: episodeVideoModelValue || undefined, resolution, follow_chain: followChain, allow_independent_start: true })
+      setRenderStep('submit')
       await run(request.path, request.body, `已按顺序提交 ${ordered.length} 个片段出片（片段 ${ordered.map(clipNoOf).join('、')}）`)
     } catch (error) {
       toast.err((error as Error).message)
     } finally {
       targets.forEach((clip) => confirmingClipIds.current.delete(clip.id))
-      setSubmittingReadyClips(false)
+      setRenderStep(null)
     }
   }
 
@@ -4245,6 +4662,20 @@ function ComicWorkspace() {
 
   /* ---------- 片段编辑页（截图 6）的动作 ---------- */
   /** 「语言转换」的目标语言：当前稿以中文为主就转英文，否则转中文 */
+  const aiAdjDraft = currentClipApi && aiAdjDrafts[currentClipApi.id]
+  const aiAdjText = aiAdjDraft?.text || ''
+  const aiAdjTooLong = aiAdjText.length > 950
+  function setAiAdjText(text: string, review = aiAdjDraft?.review) {
+    if (!currentClipApi) return
+    setAiAdjDrafts(old => ({ ...old, [currentClipApi.id]: { text, review: text ? review : undefined } }))
+  }
+  function applyReview(review: string) {
+    const last = aiAdjDraft?.review
+    const userText = last && aiAdjText.endsWith(last) ? aiAdjText.slice(0, -last.length).trimEnd() : aiAdjText
+    setAiAdjText(userText.includes(review) ? userText : [userText, review].filter(Boolean).join('\n'), review)
+    setMarkedTake(null)
+    toggleAiAdjust(true)
+  }
   const aiAdjTarget = (() => {
     const text = promptDraft || currentClipApi?.prompt || ''
     const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length
@@ -4261,7 +4692,7 @@ function ComicWorkspace() {
 
   /** 浮层里点「生成」：让文本模型按当前分镜 + 用户补充要求重写这一段的视频提示词（旧稿进提示词历史版本） */
   async function submitAiAdjust() {
-    if (!episodeId || !currentClipApi || promptBlockReason([currentClipApi.id]) || currentPromptBusy || aiAdjBusyRef.current) return
+    if (!episodeId || !currentClipApi || promptBlockReason([currentClipApi.id]) || currentPromptBusy || aiAdjBusyRef.current || aiAdjTooLong || episodeBusy) return
     const extra = aiAdjText.trim()
     const instruction = [extra, aiAdjLang ? `请输出${aiAdjTarget}提示词` : '']
       .filter(Boolean)
@@ -4287,8 +4718,9 @@ function ComicWorkspace() {
 
   /** 生成本片段：没有提示词先写提示词，有提示词就按当前视频模型出片 */
   async function generateCurrentClip() {
-    if (!episodeId || !currentClipApi || submittingClip || submittingReadyClips) return
+    if (!episodeId || !currentClipApi || renderStep) return
     const clip = currentClipApi
+    if (savingCast(clip)) return
     if (!clip.prompt?.trim() && !promptDraft.trim()) {
       await run(`/projects/${id}/episodes/${episodeId}/clips/prompts`, {
         clip_ids: [clip.id],
@@ -4296,14 +4728,14 @@ function ComicWorkspace() {
       }, '正在生成这一段的提示词')
       return
     }
-    setSubmittingClip(true)
+    setRenderStep('check')
     try {
       const saved = await savePrompt(true)
       if (!saved || saved.id !== clip.id || activeEpisodeRef.current !== episodeId) return
       if (!saved.prompt?.trim()) return
       await submitCurrentClip(episodeId, saved)
     } finally {
-      setSubmittingClip(false)
+      setRenderStep(null)
     }
   }
 
@@ -4319,34 +4751,22 @@ function ComicWorkspace() {
       return
     }
     const no = String(currentClipNumber ?? clip.index).padStart(2, '0')
-    const refImageCount = (clip.referenced_asset_ids || [])
-      .filter((assetId) => assets.some((asset) => asset.id === assetId && asset.image_url)).length
-    const missingRefNames = (clip.referenced_asset_ids || [])
-      .map((assetId) => assets.find((asset) => asset.id === assetId))
-      .filter((asset): asset is ProjectAsset => !!asset && !asset.image_url)
-      .map((asset) => asset.name)
-    const refWarning = refImageCount === 0
-      ? ' 注意：这一段还没有任何参考图，人物和场景只能靠文字描述，前后镜头可能对不上。建议先到「素材设定」生成素材图，再在上方参考图格子里加入。'
-      : missingRefNames.length
-        ? ` 注意：${missingRefNames.slice(0, 4).join('、')}${missingRefNames.length > 4 ? ' 等' : ''}还没有素材图，这些不会作为参考图提交。`
-        : ''
-    /* 12-09：点「生成」本身就是确认。只有两种情况还弹框：会连带多出别的片段（多花云机时间），
-       或者一张参考图都没有（人物场景大概率对不上）。重出时旧视频留在历史版本里，不用再问。 */
     const plan = chainPlan([clip])
     const extraClips = plan.between.length + plan.after.length
-    if (extraClips > 0 || refImageCount === 0) {
+    const warning = pictureWarning([clip], plan)
+    const confirmRender = extraClips > 0 || !!plan.writing || !!warning.body || clip.prompt_stale
+    if (confirmRender) {
+      setRenderStep('confirm')
       const yes = await ask.confirm({
-        title: extraClips > 0 ? `出片段${no}会连带出 ${extraClips} 段` : `片段${no}没有参考图`,
-        body: (refImageCount === 0 ? '这一段没有任何参考图，人物和场景只能靠文字，前后可能对不上。' : '') + chainNote([clip]).trim(),
-        okText: extraClips > 0 ? `出 ${extraClips + 1} 段` : '仍然生成',
-        cancelText: refImageCount === 0 && assets.some((asset) => !asset.image_url) ? '先去补素材' : undefined,
+        title: plan.writing ? `从片段 ${no} 连续生成？` : extraClips > 0 ? `片段 ${no} 将连带生成 ${extraClips} 段` : clip.prompt_stale ? `片段 ${no} 提示词已过期` : `片段 ${no} 参考图不完整`,
+        body: [warning.body, chainNote([clip]).trim()].filter(Boolean).join('\n\n'),
+        okText: plan.writing ? '按顺序生成' : extraClips > 0 ? `出 ${extraClips + 1} 段` : clip.prompt_stale ? '仍用旧稿生成' : '仍然生成',
+        ...warning.action,
       })
-      if (!yes) {
-        if (refImageCount === 0 && assets.some((asset) => !asset.image_url)) void goStage('assets')
-        return
-      }
+      if (!yes) return
     }
     try {
+      setRenderStep('submit')
       if (!await videoModelSaved()) return
       if (activeEpisodeRef.current !== episodeId || promptClipIdRef.current !== clip.id) return
       if (promptUserEditedRef.current || promptDraftRef.current !== normalizeStoryboardPrompt(clip.prompt || '')) {
@@ -4356,9 +4776,8 @@ function ComicWorkspace() {
       const request = clipRenderRequest(id, episodeId, clip.source_segment_ids, true, { model_str: episodeVideoModelValue || undefined, resolution, follow_chain: followChain, allow_independent_start: true })
       const out = await post<{ task: Task }>(request.path, request.body)
       void taskReloadRef.current?.(out.task)
-      /* 不弹框时，缺图和「后面几段会过期」这类说明放进提示条 */
-      const notes = extraClips > 0 || refImageCount === 0 ? [] : [refWarning.trim(), chainNote([clip]).trim()].filter(Boolean)
-      if (notes.length) toast.warn(`片段${no}已提交出片。${notes.join(' ')}`, { ms: 9000 })
+      const note = confirmRender ? '' : chainNote([clip]).trim()
+      if (note) toast.warn(`片段${no}已提交出片。${note}`, { ms: 9000 })
       else toast.push(`片段${no}已用「${videoModelLabel || '项目默认视频模型'}」提交${clip.video_url ? '重新出片，旧视频留在历史版本里' : '出片'}`)
     } catch (e) {
       if (e instanceof ApiError && !e.status) void taskReloadRef.current?.()
@@ -4521,7 +4940,7 @@ function ComicWorkspace() {
       return
     }
     if (action.do === 'prompts') {
-      const ids = picked.length ? picked.map((clip) => clip.id) : clipsApi.filter((clip) => !clip.prompt?.trim()).map((clip) => clip.id)
+      const ids = picked.length ? picked.map((clip) => clip.id) : clipsApi.filter((clip) => !reusablePrompt(clip)).map((clip) => clip.id)
       if (!ids.length) {
         toast.push('这一集的片段都有英文稿了')
         return
@@ -4748,12 +5167,24 @@ function ComicWorkspace() {
   type TodoItem = { key: string; label: string; tone?: 'busy' | 'warn' | 'err' | 'ok'; title?: string; onClick?: () => void }
   const todoItems: TodoItem[] = []
   const gotoClip = (clip: Clip) => {
-    setEpDetail(true)
-    if (clip.source_segment_ids[0]) selectFragment(clip.source_segment_ids[0])
-    void goStage('video')
+    void selectAfterSaving(() => {
+      setPickedClipIds([])
+      pickAnchorRef.current = null
+      if (clip.source_segment_ids[0]) setFragId(clip.source_segment_ids[0])
+      setEpDetail(true)
+      void goStage('video')
+    })
   }
   if (liveCount > 0) {
     todoItems.push({ key: 'live', tone: 'busy', label: `${liveCount} 个任务进行中`, title: '完成后自动刷新；点这里查看任务记录', onClick: () => nav('/tasks') })
+  }
+  const stalePrompts = clipsApi.filter(c => c.prompt_stale && c.prompt?.trim() && !taskLocks.prompts.has(c.id))
+  if (stage === 'video' && episodeId && stalePrompts.length) {
+    todoItems.push({
+      key: 'stale', tone: 'warn', label: `${stalePrompts.length} 个片段提示词已过期`,
+      title: `片段 ${stalePrompts.map(clipNoOf).join('、')} 的分镜有变，点这里查看旧稿`,
+      onClick: () => gotoClip(stalePrompts[0]),
+    })
   }
   if (!summary) {
     if (stage !== 'script') todoItems.push({ key: 'story', label: '故事设定未分析', onClick: () => void goStage('script') })
@@ -4786,7 +5217,7 @@ function ComicWorkspace() {
       if (noPrompt.length) todoItems.push({ key: 'prompt', label: `第 ${epNo} 集 ${noPrompt.length} 个片段没写提示词`, onClick: () => gotoClip(noPrompt[0]) })
       if (failedClips.length) todoItems.push({ key: 'clipfail', tone: 'err', label: `第 ${epNo} 集 ${failedClips.length} 个片段出片失败`, onClick: () => gotoClip(failedClips[0]) })
       /* 11-27：出片后本地检查（疑似字幕 / 镜头没切）标出来的段，汇总成一条，点了跳到第一段 */
-      const qaClips = clipsApi.filter((c) => c.video_url && c.video_status === 'ready' && c.quality_review?.source === 'local_check' && c.quality_review.video_url === c.video_url)
+      const qaClips = clipsApi.filter(c => localCheck(c))
       if (qaClips.length) {
         const labels = Array.from(new Set(qaClips.map((c) => c.quality_review?.label || '待复核')))
         todoItems.push({
@@ -4865,7 +5296,7 @@ function ComicWorkspace() {
         if (otherProjectTaskBusy) return '剧本分析正在进行，等它结束'
         if (isCurrent) {
           const picked = assistClipsOf(action)
-          const ids = picked.length ? picked.map((clip) => clip.id) : clipsApi.filter((clip) => !clip.prompt?.trim()).map((clip) => clip.id)
+          const ids = picked.length ? picked.map((clip) => clip.id) : clipsApi.filter((clip) => !reusablePrompt(clip)).map((clip) => clip.id)
           if (!ids.length) return `${epName}的片段都有英文稿了；要重写请说明是哪几段`
           return promptBlockReason(ids) || null
         }
@@ -4980,22 +5411,10 @@ function ComicWorkspace() {
         {/* 顶部导航：剧本项目 / 三个步骤 / 当前分集 / AI创作 */}
         <div className="sh-ws-nav">
           <div className="sh-ws-left">
-            <button type="button" className="sh-ws-back" title={embedded ? '回到画布' : '返回剧本项目'} onClick={() => {
-              if (!embedded) {
-                void (async () => {
-                  if (!(await confirmDiscardStoryEdits())) return
-                  if (promptDirty && !(await savePrompt(true))) return
-                  nav('/projects')
-                })()
-                return
-              }
-              void (async () => {
-                if (promptDirty && !(await savePrompt(true))) return
-                postToCanvas('close')
-              })()
-            }}>
-              <span className="ic">◀</span>
-              {embedded ? '回到画布' : '剧本项目'}
+            <button type="button" className="sh-ws-back" title={backToCanvas ? '回到画布' : '返回剧本项目'}
+              disabled={leaving} aria-busy={leaving} onClick={() => void goBack()}>
+              <span className="ic" aria-hidden="true">{leaving ? '…' : '◀'}</span>
+              {backToCanvas ? '回到画布' : '剧本项目'}
             </button>
           </div>
           <div className="sh-ws-steps">
@@ -5072,6 +5491,8 @@ function ComicWorkspace() {
                   <ChipSelect value="" placeholder="导出" title="导出" align="right" menuWidth={200}
                     options={[
                       { value: 'episode', label: '导出整集视频…', disabled: clips.length === 0 || !episodeId },
+                      { value: 'jianying', label: '导出剪映草稿…',
+                        disabled: clips.length === 0 || !episodeId },
                       /* 11-24：时间轴多选时，下载并进这里（选中栏不再单独放「下载」，免得两处重复） */
                       ...(pickedClipIds.length
                         ? [
@@ -5084,6 +5505,7 @@ function ComicWorkspace() {
                     onChange={(v) => {
                       /* 整集导出统一走「整集预览」弹窗里的后台导出（可跳过未出片段、结果进素材库） */
                       if (v === 'episode') setReelOpen(true)
+                      else if (v === 'jianying') setJianyingOpen(true)
                       else if (v === 'clip') void downloadCurrentClip()
                       else if (v === 'picked') void downloadPickedClips()
                       else if (v === 'picked-merged') void exportPickedClips()
@@ -6194,14 +6616,19 @@ function ComicWorkspace() {
                 ) : shSelAsset ? (
                   <AssetSidePanel
                     key={shSelAsset.id}
+                    saveBeforeLeave={saveAssetBeforeLeave}
                     projectId={id}
                     asset={shSelAsset}
                     role={shSelAsset.kind === 'character' ? shRoleOf.get(shSelAsset.name) || '' : ''}
                     running={assetRunStates.get(shSelAsset.id) === 'running' || assetRunStates.get(shSelAsset.id) === 'queued'}
                     voices={voices}
                     voiceGroups={voiceGroups}
-                    imageModel={imageModel}
-                    onImageModel={(model) => setProjectModel('image_model', model)}
+                    imageModel={shSelAsset.kind === 'character' && useSheet ? SHEET_MODEL : imageModel}
+                    imageLabel={imageLabel}
+                    onImageLabel={setImageLabel}
+                    onImageModel={(model) => selectAssetModel(shSelAsset.kind, model)}
+                    sheetSize={sheetSize}
+                    setSheetSize={setSheetSize}
                     onSaved={(a) => setAssets((prev) => prev.map((x) => (x.id === a.id ? a : x)))}
                     onDeleted={(aid) => setAssets((prev) => prev.filter((x) => x.id !== aid))}
                   />
@@ -6268,7 +6695,7 @@ function ComicWorkspace() {
                           menuWidth={300}
                         />
                       </div>
-                      {sbPickMode ? (
+                      {!episodes.length ? null : sbPickMode ? (
                         <button type="button" className="sh-ws-ghost" onClick={() => { setSbPickMode(false); setSbPicked([]) }}>
                           取消
                         </button>
@@ -6276,14 +6703,13 @@ function ComicWorkspace() {
                         <button
                           type="button"
                           className="sh-ws-ghost"
-                          disabled={!episodes.length}
                           onClick={() => { setSbPickMode(true); setSbPicked(episodes.map((e) => e.id)) }}
                         >
                           全选
                         </button>
                       )}
                       {/* 一个分镜都没拆时，生成分镜只留底栏和分集卡上的入口 */}
-                      {shNoStoryboard ? null : (
+                      {!episodes.length || shNoStoryboard ? null : (
                         <button
                           type="button"
                           className="sh-ws-ghost"
@@ -6428,7 +6854,11 @@ function ComicWorkspace() {
                       })}
                     </div>
                   ) : (
-                    <Empty title="还没有分集" hint="先在「故事设定」里完成剧本分析" />
+                    <Empty
+                      title={shAnalyzing || analysisSubmitting ? '正在分析剧本' : '还没有分集'}
+                      hint={shAnalyzing || analysisSubmitting ? '分析完成后会自动显示分集。' : '在「故事设定」里分析剧本，分集后就能在这里拆分镜。'}
+                      action={<button type="button" className="sh-foot-btn primary" onClick={() => goStage('script')}>前往故事设定</button>}
+                    />
                   )}
                 </div>
               ) : (
@@ -6655,30 +7085,6 @@ function ComicWorkspace() {
                         .map((rid) => assets.find((a) => a.id === rid))
                         .filter((a): a is ProjectAsset => !!a)
                       const refImages = refAssets.filter(a => clipPreview(a).imageUrl)
-                      // 出片只给本片段有台词的角色传音色参考（最多 3 段），没台词的角色不传；
-                      // 这里按同一口径计数，避免显示「音频 2」实际却没提交音频。
-                      const clipSpeakers = new Set<string>()
-                      for (const shot of ((currentClipApi?.shots || []) as unknown as Array<{
-                        speech?: Array<{ speaker?: string; speech_type?: string }>
-                      }>)) {
-                        for (const sp of shot?.speech || []) {
-                          const who = String(sp?.speaker || '').trim()
-                          if (who && sp?.speech_type !== 'voice_over') clipSpeakers.add(who)
-                        }
-                      }
-                      for (const f of currentClip?.fragments || []) {
-                        for (const line of String(f.body || '').split('\n')) {
-                          const m = line.match(/^\s*([^\s△：:（(]{1,12})\s*(?:[（(][^）)]*[）)])?\s*[：:]/)
-                          if (m) clipSpeakers.add(m[1])
-                        }
-                      }
-                      const refAudio = refAssets.flatMap(a => {
-                        const source = clipPreview(a).voice
-                        return source && [...clipSpeakers].some(who => who === a.name || who.includes(a.name) || a.name.includes(who))
-                          ? [`${a.name}（${source.label}）`] : []
-                      })
-                      /* 11-24：有旁白的段，出片时会带一条固定的旁白音色参考（H3），这里一起算进「音频」 */
-                      const hasNarration = [...clipSpeakers].some((who) => /^(旁白|画外音|VO|OS)$/i.test(who))
                       const no = String(currentClipNumber ?? '').padStart(2, '0')
                       /* 有提示词、且有镜头描述或分镜原文时才提供「分镜描述」视图；正在手改原文时保持在原文 */
                       const canDesc = !!currentClipApi?.prompt?.trim() && !(officialNote && !currentClipApi?.shots?.length) && hasShotView(currentClipApi, currentClip?.fragments || [])
@@ -6713,7 +7119,7 @@ function ComicWorkspace() {
                               {clipStale && !currentClipBusy ? (
                                 <span className="sf-stale-label" title="提示词改了，或上一段重新出过片（这一段接它的尾帧）；当前成片是旧的，重新生成后才对得上">成片过期</span>
                               ) : null}
-                              {promptStaleOf(currentClipApi) && !currentPromptBusy ? (
+                              {currentClipApi?.prompt_stale && !currentPromptBusy ? (
                                 <span className="sf-stale-label" title="分镜或素材改过，这一段的提示词还是按旧内容写的">提示词已过期，请重新生成</span>
                               ) : null}
                             </div>
@@ -6734,7 +7140,11 @@ function ComicWorkspace() {
                                   </div>
                                 ) : null}
                                 {savingPrompt || savingVideoModel ? <span className="sf-prompt-saving" aria-live="polite">{savingVideoModel ? '正在保存模型…' : '保存中…'}</span> : null}
-                                {promptSaveFailed ? (
+                                {promptReview ? (
+                                  <button type="button" className="sh-ed-mini primary" onClick={() => setReviewOpen(true)}>
+                                    {promptReview === 'conflict' ? '版本冲突' : '已找回草稿'}，核对两稿
+                                  </button>
+                                ) : promptSaveFailed ? (
                                   <button type="button" className="sh-ed-mini" onClick={() => void savePrompt()}>保存失败，重试</button>
                                 ) : null}
                                 {h3ReferenceWorkflow && currentClipApi?.prompt && id && episodeId ? (
@@ -6758,6 +7168,10 @@ function ComicWorkspace() {
                                       options={[
                                         { value: 'copy', label: '复制提示词', meta: promptLength ? `${promptLength} 字` : undefined, disabled: !promptLength },
                                         { value: 'history', label: '提示词历史版本', disabled: !currentClipApi },
+                                        { value: 'mark_good', label: showDesc ? '存为满意做法（分镜）' : '存为满意做法',
+                                          disabled: !currentClipApi?.prompt?.trim() },
+                                        { value: 'mark_issue', label: showDesc ? '记录问题（分镜）' : '记录问题',
+                                          disabled: !currentClipApi?.prompt?.trim() },
                                         ...(h3ReferenceWorkflow && currentClipApi?.prompt
                                           ? [{ value: 'english', label: '英文预览', disabled: !!englishPreview }]
                                           : []),
@@ -6769,16 +7183,29 @@ function ComicWorkspace() {
                                         if (v === 'copy') void copyClipPrompt()
                                         else if (v === 'history') setClipVerOpen(true)
                                         else if (v === 'english') void previewEnglishPrompt()
+                                        else if (v === 'mark_good' || v === 'mark_issue') {
+                                          setFeedback({ stage: showDesc ? 'shots' : 'clip', kind: v === 'mark_good' ? 'good' : 'issue' })
+                                        }
                                       }}
                                     />
                                   </div>
                                 ) : null}
                               </div>
                               <div className="sh-ed-counts">
-                                <span>图片：<b>{refImages.length}</b></span>
-                                <span title={refAudio.length || hasNarration
-                                  ? `出片时自动带上：${[...refAudio, ...(hasNarration ? ['旁白（固定旁白音色，每段一致）'] : [])].join('、')}`
-                                  : '这一段没有台词，或说话的角色还没绑声音；出片时不带参考音频'}>音频：<b>{refAudio.length + (hasNarration ? 1 : 0)}</b></span>
+                                {currentClipApi && <button type="button" className="sh-voice-open" aria-label="核对图片与造型"
+                                  aria-haspopup="dialog" title="查看角色造型、场景和未选用的参考图"
+                                  onClick={e => {
+                                    e.currentTarget.closest('.sf-clip-split')?.querySelectorAll('video').forEach(v => v.pause())
+                                    setShotReplay(null)
+                                    setPictureReviewOpen(true)
+                                  }}>图片核对 <b>{refImages.length}</b></button>}
+                                {currentClipApi && <button type="button" className="sh-voice-open" ref={voiceReviewTrigger}
+                                  aria-haspopup="dialog" aria-label="核对台词与音色" title="逐镜核对台词、口型和参考音频"
+                                  onClick={e => {
+                                    e.currentTarget.closest('.sf-clip-split')?.querySelectorAll('video').forEach(v => v.pause())
+                                    setShotReplay(null)
+                                    setVoiceReviewOpen(true)
+                                  }}>音频核对</button>}
                                 <span>视频：<b>{renderVersionCount}</b></span>
                               </div>
                             </div>
@@ -6816,6 +7243,7 @@ function ComicWorkspace() {
                               </div>
                               <div className="sh-aiadj-wrap" ref={aiAdjRef}>
                                 <button type="button" className={`sh-ai-adjust${aiAdjOpen ? ' is-open' : ''}`}
+                                  aria-haspopup="dialog"
                                   onClick={() => toggleAiAdjust()}
                                   disabled={!currentClipApi || !!promptBlockReason([currentClipApi.id]) || currentPromptBusy}
                                   aria-expanded={aiAdjOpen}
@@ -6827,6 +7255,8 @@ function ComicWorkspace() {
                                   <span className="sh-aiadj-why" role="note">{promptBlockReason([currentClipApi.id])}</span>
                                 ) : null}
                                 {aiAdjOpen && currentClipApi ? (
+                                  <>
+                                  <div className="sh-aiadj-shade" aria-hidden="true" onClick={() => setAiAdjOpen(false)} />
                                   <div className="sh-aiadj-pop" role="dialog" aria-label="AI 调整这一段的提示词">
                                     <div className="sh-aiadj-top">
                                       <div className="sh-aiadj-chip" title="用哪个文本模型来改写提示词">
@@ -6845,31 +7275,45 @@ function ComicWorkspace() {
                                         onClick={() => setAiAdjLang((v) => !v)}>
                                         语言转换{aiAdjLang ? ` · 转${aiAdjTarget}` : ''}
                                       </button>
+                                      <button type="button" aria-label="关闭调整" className="sh-aiadj-ic" onClick={() => {
+                                        setAiAdjOpen(false)
+                                        aiAdjRef.current?.querySelector<HTMLButtonElement>('.sh-ai-adjust')?.focus()
+                                      }}>×</button>
                                     </div>
                                     <div className="sh-aiadj-row">
-                                      <input
+                                      <textarea
                                         ref={aiAdjInputRef}
                                         className="sh-aiadj-input"
+                                        aria-label="补充调整要求"
+                                        aria-invalid={aiAdjTooLong}
                                         value={aiAdjText}
-                                        maxLength={950}
+                                        rows={Math.min(5, Math.max(2, aiAdjText.split('\n').length))}
+                                        disabled={aiAdjBusy}
                                         placeholder="可选：补充这一段还要怎么调整"
                                         onChange={(e) => setAiAdjText(e.target.value)}
                                         onKeyDown={(e) => {
-                                          if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229) return
+                                          if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.nativeEvent.isComposing || e.keyCode === 229) return
                                           e.preventDefault()
                                           void submitAiAdjust()
                                         }}
                                       />
                                       <button type="button" className="sh-aiadj-go"
-                                        disabled={aiAdjBusy || episodeBusy || currentPromptBusy}
+                                        disabled={aiAdjBusy || episodeBusy || currentPromptBusy || aiAdjTooLong}
                                         onClick={() => void submitAiAdjust()}>
                                         {aiAdjBusy ? '生成中…' : '生成'}
                                       </button>
                                     </div>
+                                    <div className="sh-aiadj-meta">
+                                      <span>Enter 换行 · Ctrl / ⌘ + Enter 生成</span>
+                                      <span role={aiAdjTooLong ? 'alert' : undefined}>
+                                        {aiAdjTooLong ? '请精简 ' + (aiAdjText.length - 950) + ' 字' : aiAdjText.length + ' / 950'}
+                                      </span>
+                                    </div>
                                     <div className="sh-aiadj-note">
-                                      {aiAdjLang ? `会输出${aiAdjTarget}提示词。` : ''}点「生成」会调用一次文本模型（消耗文本额度），覆盖当前内容；旧稿可以在「⋯ → 提示词历史版本」里找回。
+                                      {aiAdjLang ? `会输出${aiAdjTarget}提示词。` : ''}生成会消耗文本额度，自动返修可能追加调用。新稿将替换当前提示词，旧稿可在「⋯ → 提示词历史版本」找回。
                                     </div>
                                   </div>
+                                  </>
                                 ) : null}
                               </div>
                               {refPickOpen ? (
@@ -6940,14 +7384,19 @@ function ComicWorkspace() {
                                   </div>
                                 )
                               })() : currentClipApi && showDesc ? (
-                                <ClipShotsView clip={currentClipApi} fragments={currentClip?.fragments || []} assets={assets}
-                                  onEdit={currentPromptBusy || episodeBusy ? undefined : editClipShot} />
+                                <ClipShotsView key={currentClipApi.id} clip={currentClipApi} fragments={currentClip?.fragments || []} assets={assets}
+                                  replay={shotReplay}
+                                  onReplay={historyUrl && !previewVersion ? changeReplay : undefined}
+                                  episodeIndex={curEp?.index}
+                                  onEdit={currentPromptBusy || episodeBusy ? undefined : editClipShot}
+                                  onSetShotCharacters={currentPromptBusy || episodeBusy || renderStep ? undefined : setShotCharacterRefs} />
                               ) : currentClipApi ? (
                                 <BufferedPromptEditor
                                   value={promptDraft}
+                                  onBuffer={bufferPrompt}
                                   onChange={changePromptDraft}
                                   assets={promptAssets}
-                                  onBlur={() => { if (!promptSaveFailed) void savePrompt(true) }}
+                                  onBlur={() => { if (!promptSaveFailed && !promptReview) void savePrompt(true) }}
                                 />
                               ) : (
                                 <div className="sf-small sf-muted" style={{ padding: 12 }}>
@@ -7036,6 +7485,8 @@ function ComicWorkspace() {
                             current={current}
                             onSelect={selectFragment}
                             onPlayingChange={setPlayerPlaying}
+                            replay={shotReplay}
+                            onReplay={changeReplay}
                             expanded={previewExpanded}
                             /* 「放大 / 缩小预览」按钮已去掉（用户：多余）：预览区默认就是放大的，
                                不传 onToggleExpanded，播放器就不渲染那个按钮。 */
@@ -7048,7 +7499,7 @@ function ComicWorkspace() {
                             const vPrompt = (v.prompt || '').trim()
                             const samePrompt = vPrompt === (currentClipApi?.prompt || '').trim()
                             const promptNote = !vPrompt ? '未保存提示词' : samePrompt ? '提示词与当前一致' : '提示词与当前不同'
-                            const details = [(v as { model_label?: string }).model_label, when, pvVerDur ? `${pvVerDur.toFixed(1)} 秒` : ''].filter(Boolean).join(' · ')
+                            const details = [v.model_label, when, pvVerDur ? `${pvVerDur.toFixed(1)} 秒` : ''].filter(Boolean).join(' · ')
                             return (
                               <div className="sh-pv-ver" role="region" aria-label={`历史成片 ${label}`}>
                                 <video key={v.video_url} src={videoUrl(v.video_url)} controls autoPlay playsInline
@@ -7096,8 +7547,32 @@ function ComicWorkspace() {
                           )
                         })()}
                         <div className="sh-pv-foot">
-                          <span>{previewVersion ? <em className="sh-pv-foot-old">导出和一键成片使用当前版</em> : '视频结果'}</span>
+                          {subtitles.length > 0 ? (
+                            <button type="button" className="sh-pv-flag" aria-haspopup="dialog"
+                              aria-label={'复核疑似字幕 ' + subtitles.length + ' 处'} title="暂停到第一处疑似字幕，逐段复核"
+                              onClick={e => openMarkers(e.currentTarget, subtitles[0].at / 100)}>疑似字幕 · {subtitles.length} 处</button>
+                          ) : <span>{previewVersion ? <em className="sh-pv-foot-old">导出和一键成片使用当前版</em> : '视频结果'}</span>}
                           <div className="sh-pv-ver-nav">
+                            {historyClipId && reviewUrl && (
+                              <button type="button" className="sh-compare-trigger" aria-label="审片标记" aria-haspopup="dialog"
+                                title="在这一帧记录口型、角色或场景问题，复制返修清单"
+                                onClick={e => openMarkers(e.currentTarget)}>标记</button>
+                            )}
+                            {nearestCut && !previewVersion && (
+                              <button type="button" className="sh-compare-trigger" aria-label="接戏对照" aria-haspopup="dialog"
+                                title="对照相邻片段的尾帧和首帧，播放切点前后" onClick={e => {
+                                  e.currentTarget.closest('.sf-preview-column')?.querySelectorAll('video').forEach(v => v.pause())
+                                  setCutNumber(nearestCut.before.number)
+                                }}>接戏</button>
+                            )}
+                            {currentTake && otherTakes.length > 0 && (
+                              <button type="button" className="sh-compare-trigger" aria-label="对比成片" aria-haspopup="dialog"
+                                title="与历史版同步播放，检查画面和口型" disabled={pvVerBusy || taskLocks.structure}
+                                onClick={e => {
+                                  e.currentTarget.closest('.sf-preview-column')?.querySelectorAll('video').forEach(v => v.pause())
+                                  setCompareId((otherTakes.find(v => v.id === pvVersionId) ?? otherTakes[0]).id)
+                                }}>对比</button>
+                            )}
                             <button type="button" aria-label="更早的一版" title="更早的一版"
                               disabled={pvVerBusy || pvVer >= renderVersions.length - 1} onClick={() => setPvVersionId(renderVersions[pvVer + 1].id)}>‹</button>
                             <button type="button" onClick={() => setVersionsOpen(true)} title="查看全部成片版本列表"
@@ -7142,18 +7617,18 @@ function ComicWorkspace() {
                             const deleteWhy = episodeBusy ? '有任务在跑，跑完才能删除' : changingFragments ? '正在调整片段，稍等' : ''
                             const noPrompt = selClips.length > 0 && selClips.every((clip) => !clip.prompt?.trim())
                             /* 打磨16：还没提示词时「生成视频」是灰的，原来不写原因；「生成提示词」也灰时先说它为什么灰 */
-                            const why = promptWhy || (noPrompt ? '先点「生成提示词」，写好提示词才能出片' : renderWhy)
+                            const waiting = single && currentPromptWait
+                            const why = waiting ? previewState?.hold : renderStep ? '' : promptWhy || (noPrompt ? '先点「生成提示词」，写好提示词才能出片' : renderWhy)
                             /* p11：原位「停止出片」——所选片段正在出（或在这次出片的队列里）就把「生成视频」换成停止；
                                多选时所选都没在出（出的是被连续生成带出来的后段）也要能停：交给右边那颗独立按钮 */
                             const inPlaceStop = episodeRenderRoots.length > 0 && (single
-                              ? currentClipBusy || currentClipApi?.video_status === 'rendering'
+                              ? waiting || currentClipBusy || currentClipApi?.video_status === 'rendering'
                               : selClips.some((clip) => clip.video_status === 'rendering' || clip.source_segment_ids.some((fid) => busyFragmentIds.has(fid))))
-                            const videoLabel = single
-                              ? submittingClip ? '提交中…'
-                                : currentClipBusy || currentClipApi?.video_status === 'rendering' ? '生成中…'
+                            const videoLabel = renderLabel || (single
+                              ? currentClipBusy || currentClipApi?.video_status === 'rendering' ? '生成中…'
                                   : videoModelsReady === false ? '先配置视频模型'
                                     : currentClipApi?.video_url ? '重新生成视频' : '生成视频'
-                              : submittingReadyClips ? '提交中…' : '生成视频'
+                              : '生成视频')
                             return (
                               <>
                                 <span className="sh-tl-picked">
@@ -7166,11 +7641,11 @@ function ComicWorkspace() {
                                 {/* 11-25 晚：正在出片时这个按钮直接变「停止出片」（用户：生成中也要能随时取消，ComfyUI 一起停） */}
                                 {inPlaceStop ? (
                                   <button type="button" className="sh-tl-btn danger" disabled={stoppingRender}
-                                    title="停止正在出的片和后面排队的片（已出完的保留，云机上的生成也一起停）"
-                                    onClick={() => void stopEpisodeRender(selClips)}>{stoppingRender ? '正在停止…' : '■ 停止出片'}</button>
+                                    title={waiting ? '只停止这批连续生成，保留写稿任务' : '停止正在出的片和后面排队的片（已出完的保留，云机上的生成也一起停）'}
+                                    onClick={() => void stopEpisodeRender(selClips)}>{stoppingRender ? '正在停止…' : waiting ? '■ 停止等待' : '■ 停止出片'}</button>
                                 ) : (
                                 <button type="button" className={`sh-tl-btn${noPrompt ? '' : ' primary'}`}
-                                  disabled={!!renderWhy || submittingReadyClips || pickingClips}
+                                  disabled={!!renderWhy || !!renderStep || pickingClips}
                                   title={renderWhy || '用当前提示词、参考图和视频模型出片（多段按片段顺序）'}
                                   onClick={() => void (single ? generateCurrentClip() : renderReadyClips(pickedRerenderClips))}>{videoLabel}</button>
                                 )}
@@ -7190,7 +7665,7 @@ function ComicWorkspace() {
                                   连续生成
                                 </label>
                                 {why ? <span className="sh-tl-why" title={why}>{why}</span>
-                                  : single && clipsApi.length > 1 ? <span className="sh-tl-tip">Ctrl 点选多段 · Shift 连选 · 拖动框选 · Esc 取消</span>
+                                  : !renderStep && single && clipsApi.length > 1 ? <span className="sh-tl-tip">Ctrl 点选多段 · Shift 连选 · 拖动框选 · Esc 取消</span>
                                     : null}
                               </>
                             )
@@ -7284,6 +7759,7 @@ function ComicWorkspace() {
                             inheritsPreviousFrame(c.fragments, previousGroup.fragments)
                           const on = c.fragments.some((f) => f.id === currentId)
                           const clipApi = clipApiByIndex.get(c.index)
+                          const check = localCheck(clipApi)
                           const versionCount = clipApi ? clipApi.render_version_count ?? versionCounts[clipApi.id] ?? 0 : 0
                           const selected = !!clipApi && pickedClipIds.includes(clipApi.id)
                           const dur = c.fragments.reduce((a, f) => a + (Number(f.duration_sec) || 4), 0)
@@ -7337,7 +7813,7 @@ function ComicWorkspace() {
                           const stRaw = clipStates.get(c.index)!
                           /* p12：video_status = stale 时 videoGenerationState 只看有没有旧片，会显示「已完成」（绿）。
                              上一段重出后，后面接它尾帧的段旧片还能播，但已经对不上了：卡片上写「成片过期」（提示词过期优先显示那个） */
-                          const videoStale = clipApi?.video_status === 'stale' && stRaw.tone === 'ok' && !promptStaleOf(clipApi)
+                          const videoStale = clipApi?.video_status === 'stale' && stRaw.tone === 'ok' && !clipApi.prompt_stale
                           const st = videoStale ? { text: '成片过期', tone: 'warn' } : stRaw.text === '待生成' ? { ...stRaw, tone: 'muted' } : stRaw
                           const failHint = st.tone === 'err'
                             ? (clipApi ? clipFailHints.get(clipApi.id) : undefined) ?? c.fragments.map((f) => clipFailHints.get(f.id)).find(Boolean)
@@ -7361,7 +7837,7 @@ function ComicWorkspace() {
                           const busy = c.fragments.some((f) => optimizingIds.includes(f.id))
                           const feedbackKind: ClipCardFeedbackKind = st.tone === 'accent' ? 'run'
                             : st.tone === 'err' || ['排队中', '等前镜末帧', '等提示词', '成片过期'].includes(st.text) ? 'state'
-                            : promptStaleOf(clipApi) ? 'stale' : ''
+                            : clipApi?.prompt_stale ? 'stale' : ''
                           const charCheck = clipApi ? clipCharChecks.items[clipApi.id] : undefined
                           return (
                             <ReactFragment key={c.fragments[0]?.id ?? i}>
@@ -7413,8 +7889,8 @@ function ComicWorkspace() {
                                 progressValueText={[clipStage || clipProgressLabel, clipEta].filter(Boolean).join(' · ')}
                                 progressTitle={clipVideo ? [`${clipVideo.percent}%`, clipStage, clipEta].filter(Boolean).join(' · ') : ''}
                                 busy={busy}
-                                qaWarn={clipApi?.video_url && clipApi?.quality_review?.source === 'local_check' ? (clipApi.quality_review.reason || '') : ''}
-                                qaLabel={clipApi?.quality_review?.label || ''}
+                                qaWarn={check?.reason || ''}
+                                qaLabel={check?.label || ''}
                                 charCheck={charCheck && charCheck.status !== 'skipped' ? charCheck : undefined}
                                 charChecking={clipCharChecks.checking}
                                 onHoverEnter={onClipHoverEnter}
@@ -7558,10 +8034,10 @@ function ComicWorkspace() {
           </div>
           {/* 底部悬浮条（照 shuo 截图）。分镜编辑页没有底栏：时间线占底部 */}
           {/* 还没有剧本时不放底栏：下一步本来就点不了，入口在上面的空状态里 */}
-          {(stage === 'video' && epDetail) || (stage === 'script' && !summary && !shRenderPending) ? null : (
+          {(stage === 'video' && (epDetail || !episodes.length)) || (stage === 'script' && !summary && !shRenderPending) ? null : (
           <div className="sf-footerbar sh-footbar">
             <div className="sh-foot-text">
-              <div className="t">{stage === 'video' ? (!episodes.length ? '还没有分集' : shNoStoryboard ? '还没有分镜' : '分镜脚本已生成') : shFootTitle}</div>
+              <div className="t">{stage === 'video' ? (shNoStoryboard ? '还没有分镜' : '分镜脚本已生成') : shFootTitle}</div>
               <div className="s">
               {stage === 'script'
                 ? shFootScriptSub
@@ -7571,9 +8047,7 @@ function ComicWorkspace() {
                     : `素材 ${readyAssets}/${assets.length} 已生成${
                         characterAssets.length ? ` · 配音 ${readyVoices}/${characterAssets.length}` : ''
                       }`
-                  : !episodes.length
-                    ? '先在「故事设定」里分析剧本，分出分集后再来这里拆分镜。'
-                    : shNoStoryboard
+                  : shNoStoryboard
                       ? '按剧本正文拆出分镜后，就可以进入分集逐段写提示词、出片。'
                       : '进入分集后可编辑片段并选择视频模型'}
               </div>
@@ -7585,8 +8059,8 @@ function ComicWorkspace() {
                   上一步
                 </button>
                 <button className="sh-foot-btn" title="改动都是自动保存的，不用另外点保存"
-                  onClick={() => (embedded ? postToCanvas('close') : nav('/projects'))}>
-                  {embedded ? '回到画布' : '返回项目列表'}
+                  disabled={leaving} onClick={() => void goBack()}>
+                  {backToCanvas ? '回到画布' : '返回项目列表'}
                   <span aria-hidden="true">⟶</span>
                 </button>
                 {/* 0 个分镜时，这一屏的主操作是「生成分镜」（只给还没分镜的分集拆镜，不覆盖已有的） */}
@@ -7694,6 +8168,10 @@ function ComicWorkspace() {
         </Suspense>
       )}
 
+      {reviewOpen && currentClipApi && promptReview && (
+        <PromptDraftReview key={currentClipApi.id} projectId={id} clipId={currentClipApi.id} local={promptDraft}
+          assets={assets} onPick={pickPrompt} onClose={() => setReviewOpen(false)} />
+      )}
       <Modal open={!!englishPreview} title={englishPreview?.submitted ? 'H3 本版已提交提示词' : 'H3 英文提示词预览'} width={760}
         sub="对白保留原文。正式提交稿取决于实际参考图、接戏设置和工作流的提示词优化方式。"
         onClose={() => setEnglishPreview(null)}>
@@ -7703,6 +8181,51 @@ function ComicWorkspace() {
           <p role="status">{englishPreview?.error || '正在生成英文提示词…'}</p>
         )}
       </Modal>
+      {pictureReviewOpen && currentClipApi && id && (
+        <Suspense fallback={null}>
+          <ClipPictureReview projectId={id} clipId={currentClipApi.id} number={currentClipNumber ?? currentClipApi.index}
+            timeline={clips.map(group => ({ clip: clipApiByIndex.get(group.index), fragments: group.fragments }))}
+            assets={assets} episodeIndex={curEp?.index} onLocate={locateReviewedClip}
+            model={episodeVideoModelValue} edited={promptDirty} onClose={() => setPictureReviewOpen(false)}
+            onAsset={assetId => void selectAfterSaving(() => {
+              setPictureReviewOpen(false)
+              openAssetInSettings(assetId)
+            })} />
+        </Suspense>
+      )}
+      {voiceReviewOpen && currentClipApi && id && (
+        <ClipVoiceReview projectId={id} episodeId={episodeId} clip={currentClipApi} fragments={currentClip?.fragments || []}
+          timeline={new Map(clips.map(group => [group.index, { clip: clipApiByIndex.get(group.index), fragments: group.fragments }]))}
+          model={episodeVideoModelValue} assets={assets} voices={voices} edited={promptDirty || !!currentClipApi.prompt_edited}
+          onLocate={locateReviewedClip}
+          onClose={() => setVoiceReviewOpen(false)}
+          onReplay={historyUrl && !previewVersion ? shot => {
+            setVoiceReviewOpen(false)
+            changeReplay(shot, voiceReviewTrigger.current || undefined)
+          } : undefined} />
+      )}
+      {reviewCut && (
+        <Suspense fallback={null}>
+          <ClipCutDialog cut={reviewCut} cuts={cuts} onChoose={setCutNumber} onClose={() => setCutNumber(null)} />
+        </Suspense>
+      )}
+      {markedTake && (
+        <Suspense fallback={null}>
+          <ClipMarkersDialog {...markedTake} projectId={id} projectTitle={project?.title || ''}
+            onAdjust={markedTake.clipId === historyClipId && markedTake.url === historyUrl && !previewVersion &&
+              !episodeBusy && !currentPromptBusy && !aiAdjBusy && !promptBlockReason([markedTake.clipId]) ? applyReview : undefined}
+            episodeId={episodeId} model={episodeVideoModelValue} assets={assets}
+            plans={clips.map(group => ({ clip: clipApiByIndex.get(group.index), fragments: group.fragments }))}
+            episode={curEp?.index} onClose={() => setMarkedTake(null)} />
+        </Suspense>
+      )}
+      {historyClipId && currentTake && compareTake && (
+        <Suspense fallback={null}>
+          <ClipCompareDialog projectId={id} clipId={historyClipId} current={currentTake} history={compareTake} versions={renderVersions}
+            clipNumber={currentClipNumber} onChoose={setCompareId} onClose={() => setCompareId(null)}
+            onPreview={() => { setPvVersionId(compareTake.id); setCompareId(null) }} />
+        </Suspense>
+      )}
       <MountWhenOpened open={clipVerOpen}>
         <ClipVersionsModal
           open={clipVerOpen}
@@ -7713,9 +8236,9 @@ function ComicWorkspace() {
         />
       </MountWhenOpened>
 
-      {/* 沉淀到题材：写一句这次有效的做法，提交进候选池（后台采纳后才进该题材提示词） */}
-
-
+      {feedback && id && (
+        <QaFeedbackDialog projectId={id} {...feedback} onClose={() => setFeedback(null)} />
+      )}
       {/* 「编辑角色 / 场景 / 道具」弹窗已去掉：改名、音色、音频、删除都在右侧详情（AssetSidePanel）的「⋯」里 */}
 
       {/* 系统音效库：挑一个作为【音效：…】追加进当前镜的正文。
@@ -7729,6 +8252,10 @@ function ComicWorkspace() {
           onConfirm={pickSound}
         />
       </MountWhenOpened>
+
+      {jianyingOpen && id && episodeId && (
+        <JianyingExportDialog projectId={id} episodeId={episodeId} onClose={() => setJianyingOpen(false)} />
+      )}
 
       <MountWhenOpened open={reelOpen}>
         <EpisodeReelModal open={reelOpen} onClose={() => setReelOpen(false)} projectId={id || ''} episodeId={episodeId} projectTitle={project?.title || ''} ratio={ratio} />
@@ -7911,10 +8438,12 @@ function ComicWorkspace() {
       <ComicSettingsModal
         project={project}
         open={settingsOpen}
+        onResetSheet={sheetFor === imageModel ? clearSheet : undefined}
         focusField={settingsFocusField}
         onClose={() => { setSettingsOpen(false); setSettingsFocusField(null) }}
         onSaved={(p) => {
           if (loadedProjectIdRef.current !== p.id) return
+          if ((p.config?.image_model || '') !== imageModel) clearSheet()
           setProject(p)
           /* 设置框里换了生图 / 视频模型，本地这份也要跟上 —— 出片请求读的是它 */
           syncModels(p)

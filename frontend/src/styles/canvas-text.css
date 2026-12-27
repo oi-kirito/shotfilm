@@ -20,7 +20,7 @@
   background: transparent; color: #c9c9d3; font: inherit; font-size: 13px; white-space: nowrap; cursor: pointer;
 }
 .sf-node-prompt .sf-text-start button {
-  justify-content: start; padding: 0 10px; height: clamp(30px, 19cqh, 44px); font-size: 14px; gap: 12px; color: #e2e2e9;
+  justify-content: start; padding: 0 10px; height: clamp(30px, 16cqh, 44px); font-size: 14px; gap: 12px; color: #e2e2e9;
 }
 .sf-text-start button svg, .sf-text-composer :is(.sf-write-head, .sf-node-composer-foot > button) svg {
   width: 16px; height: 16px; stroke-width: 1.7;
@@ -30,9 +30,10 @@
 .sf-node-prompt :is(.sf-write-head, .sf-write-presets, .sf-write-review, .sf-node-composer-foot) > button:not(.primary):is(:hover, :focus-visible),
 .sf-node-prompt .sf-text-start button:is(:hover, :focus-visible) { background: #303039; color: #fff; }
 .sf-text-start button:is(:hover, :focus-visible) svg { color: #bfaaff; }
-@container (max-height: 169px) {
+@container (max-height: 204px) {
   .sf-text-start > :is(svg, small) { display: none; }
   .sf-text-start > div { border: none; padding-top: 0; margin-top: 0; }
+  .sf-node-prompt .sf-text-start button { height: min(19cqh, 36px); }
 }
 .sf-text-node-foot {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -47,13 +48,14 @@
   display: inline-flex; align-items: center; gap: 5px; padding: 0 8px; height: 27px; flex: none;
   background: #ffffff09; color: #d3d3df; font: inherit; border: 0; border-radius: 7px; cursor: pointer;
 }
+.sf-canvas-editor .sf-node-card.sf-node-prompt .sf-text-outputs button.is-split { color: #cabaff; background: #9072ff20; }
 .sf-text-outputs button.is-linked { min-width: 0; flex-shrink: 1; }
 .sf-text-outputs button.is-linked svg { flex: none; }
 .sf-text-outputs button.is-linked span { overflow: hidden; text-overflow: ellipsis; }
 .sf-canvas-editor .sf-node-card.sf-node-prompt .sf-text-outputs button:is(.is-linked, .sf-cs-btn) { color: #cabaff; background: #9072ff20; }
 .sf-canvas-editor .sf-node-card.sf-node-prompt .sf-text-outputs button:is(:hover, :focus-visible, [aria-expanded=true]) { background: #453a6d; color: white; }
 .sf-canvas-editor .sf-node-card.sf-node-prompt .sf-text-outputs .sf-cs-btn span { color: inherit; }
-@container (max-width: 211px) {
+@container (max-width: 265px) {
   .sf-text-outputs button { padding-inline: 5px; }
   .sf-text-outputs > button:not(.is-linked) svg { display: none; }
 }
@@ -68,7 +70,7 @@
 @media (min-width: 761px) {
   .sh-node-toolbar.sf-text-node-toolbar button .lb { max-width: 88px; margin-left: 6px; }
 }
-@media (max-width: 760px) {
+@media (max-width: 760px), (max-height: 530px) {
   .sf-canvas-editor .beef-canvas-node:has(.sf-text-node-toolbar) > .beef-node-caption:not(.is-renaming) {
     max-width: max(0px, calc(100% / var(--canvas-inverse-scale, 1) - 156px));
   }
@@ -86,6 +88,11 @@
   max-height: max(158px, min(var(--sf-text-room, 100dvh), 100dvh - 210px)); overflow-y: auto; scrollbar-width: thin;
 }
 .sf-text-composer > :is(.sf-write-head, .sf-write-review, .sf-node-composer-foot) { flex: none; }
+.sf-text-composer .sf-text-outputs {
+  flex: none; font-size: 13px; padding-bottom: 5px; border-bottom: 1px solid #ffffff12;
+}
+.sf-text-composer .sf-text-outputs > button { flex: 1; min-width: 0; justify-content: center; height: 34px; }
+.sf-text-composer .sf-text-outputs > .is-linked { flex: 2; }
 .sf-text-composer .sf-write-head, .sf-text-composer .sf-write-review, .sf-text-composer .sf-write-presets {
   display: flex; align-items: center; gap: 6px;
 }
@@ -152,6 +159,16 @@
 @media (max-height: 530px) {
   .sf-canvas-editor .sf-node-card .sf-text-composer { gap: 3px; padding-block: 6px; }
   .sf-text-composer .sf-write-input { height: 44px; }
+}
+@media (max-height: 630px) {
+  .sf-canvas-editor .sf-node-card .sf-text-composer:has(.sf-text-outputs) {
+    gap: 3px; padding: 4px 10px !important; max-height: max(146px, 100dvh - 180px);
+  }
+  .sf-canvas-editor .sf-text-composer .sf-text-outputs { padding-bottom: 0; border: 0; }
+  .sf-canvas-editor .sf-text-composer:not(.is-text-expanded):has(.sf-text-outputs) > .sf-write-input { min-height: 29px; }
+  .sf-canvas-editor .sf-text-composer:has(.sf-text-outputs) .sf-node-composer-foot {
+    margin-top: 0; padding-top: 0;
+  }
 }
 @media (max-width: 430px) {
   .sf-text-composer .sf-write-head button { padding: 0 5px; gap: 3px; font-size: 12px; }

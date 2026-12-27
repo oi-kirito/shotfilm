@@ -15,6 +15,7 @@ import json
 import re
 
 from app.services.ark.text import chat
+from app.services.h3_official import VOICEOVER_CLOSURE
 from app.services.production_prompts import (
     EDIT_NOTES_SEPARATOR,
     SECTIONS,
@@ -35,7 +36,7 @@ _SHOT_PREFIX = re.compile(
 )
 _DIALOGUE = re.compile(
     r"(?:<Subject \d+> \([^()\n]*\)|the (?:off|on)-screen speaker [^()<>\n]+?) \((S\d+(?:,S\d+)*)\) says"
-    r"(?: in an off-screen voiceover)?: <d>.*?</d>"
+    rf"(?: in an off-screen voiceover)?: <d>.*?</d>(?:{re.escape(VOICEOVER_CLOSURE)})?"
     r"(?: Speak only within (\d+(?:\.\d+)?)-(\d+(?:\.\d+)?) seconds; keep the surrounding pauses for listening "
     r"and reaction, without repeating the line\.)?",
     re.DOTALL,

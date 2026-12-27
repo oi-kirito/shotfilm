@@ -55,6 +55,17 @@ def test_cancel_finished_run_is_noop() -> None:
     assert run.finished_at is None
 
 
+def test_finished_image_with_only_result_ids_remains_available_to_the_next_shot() -> None:
+    task = SimpleNamespace(id="image", status="succeeded", asset_ids=[], credits_settled=0,
+                           result={"asset_ids": ["portrait"]})
+    row = SimpleNamespace(task_id="image", status="running")
+    asyncio.run(_refresh_tasks(_FakeSession([task]), [row]))
+    assert row.asset_ids == ["portrait"]
+    task.asset_ids = ["updated"]
+    asyncio.run(_refresh_tasks(_FakeSession([task]), [row]))
+    assert row.asset_ids == ["updated"]
+
+
 def test_running_node_without_task_record_fails() -> None:
     row = SimpleNamespace(task_id="gone", status="running", error=None, result_json={})
 
