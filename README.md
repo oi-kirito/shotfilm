@@ -8,7 +8,7 @@
 
 跟着科幻短片《敲门》，从导入剧本、设定角色和拆分分镜，一路做到整集预览与导出。
 
-[![ShotFilm 操作预览，点击下载 90 秒中文教程](docs/shotfilm-quickstart.gif)](https://github.com/oi-kirito/shotfilm/releases/download/tutorial-90s/ShotFilm-90s.mp4)
+https://github.com/user-attachments/assets/e8da3500-0a83-4932-90a3-deb9e50379e2
 
 **[下载完整视频（1080p · 中文讲解）](https://github.com/oi-kirito/shotfilm/releases/download/tutorial-90s/ShotFilm-90s.mp4)** · **[下载《敲门》跟练包](https://github.com/oi-kirito/shotfilm/releases/download/tutorial-90s/Knock-practice.zip)**
 
