@@ -1919,7 +1919,7 @@ test('canvas review marks stay with the video, follow the playhead and replay be
   expect(submissions).toEqual([])
 })
 
-test('canvas video comparison syncs two selected clips, switches audio and opens the chosen draft without edits', async ({ page, baseURL }) => {
+async function openVideoComparison(page: Page, baseURL: string) {
   const shots = ['街角 · 第一版', '街角 · 第二版'].map((label, i) => ({
     id: 'shot' + i, type: 'video_generation' as const, position: { x: 100 + 580 * i, y: 100 },
     data: { label, prompt: i ? '停下脚步，向远处望去。' : '转头，停下脚步。', video_url: '/static/take-' + i + '.mp4' },
@@ -1939,6 +1939,49 @@ test('canvas video comparison syncs two selected clips, switches audio and opens
   await expect(videos.first()).toHaveAttribute('src', /take-0\.mp4/)
   await expect(videos.last()).toHaveAttribute('src', /take-1\.mp4/)
   await expect(d.getByRole('slider', { name: '同步进度' })).toHaveAttribute('max', '4')
+  return { saved, before, submissions, launch, d, videos }
+}
+
+test('canvas video comparison retries at the same frame and preserves the open draft and controls', async ({ page, baseURL }) => {
+  const { saved, before, submissions, d, videos } = await openVideoComparison(page, baseURL!)
+  const seek = d.getByRole('slider', { name: '同步进度' })
+  await seek.fill('2.5')
+  const audio = d.getByRole('button', { name: '听 B' })
+  const slow = d.getByRole('button', { name: '半速播放' })
+  await audio.click()
+  await slow.click()
+  for (const [width, height] of [[375, 667], [320, 568], [480, 320], [568, 320]]) {
+    await page.setViewportSize({ width, height })
+    for (const video of await videos.all()) {
+      await expect(video).toBeInViewport({ ratio: 0.99 })
+      expect((await video.boundingBox())!.height).toBeGreaterThan(100)
+    }
+    await expect(d.getByText('对照提示词')).toBeInViewport({ ratio: 0.99 })
+    await expect(audio).toBeInViewport({ ratio: 0.99 })
+    await expect(seek).toBeInViewport({ ratio: 0.99 })
+  }
+  await d.getByText('对照提示词').click()
+  await page.route('**/lost-take.mp4', route => route.fulfill({ status: 404 }))
+  await videos.first().evaluate((v: HTMLVideoElement) => { v.src = '/static/lost-take.mp4' })
+  await expect(d.getByRole('alert')).toContainText('视频 A')
+  await d.getByRole('button', { name: '重试' }).click()
+  await expect(seek).toBeFocused()
+  await expect(seek).toHaveValue('2.5')
+  await expect(d.getByText('停下脚步，向远处望去。')).toBeVisible()
+  await expect(audio).toHaveAttribute('aria-pressed', 'true')
+  await expect(slow).toHaveAttribute('aria-pressed', 'true')
+  for (const video of await videos.all()) {
+    await expect(video).toHaveJSProperty('currentTime', 2.5)
+    await expect(video).toHaveJSProperty('paused', true)
+  }
+  await page.keyboard.press('ArrowRight')
+  await expect(videos.last()).toHaveJSProperty('currentTime', 2.6)
+  expect(saved().nodes).toEqual(before)
+  expect(submissions).toEqual([])
+})
+
+test('canvas video comparison syncs two selected clips, switches audio and opens the chosen draft without edits', async ({ page, baseURL }) => {
+  const { saved, before, submissions, launch, d, videos } = await openVideoComparison(page, baseURL!)
   await expect(d).toContainText('街角 · 第二版')
   await expect(d.getByText('单独预览历史版')).toHaveCount(0)
   await d.getByRole('button', { name: '同步播放' }).click()
@@ -1995,17 +2038,52 @@ test('image comparison respects canvas order and supports a keyboard wipe, swap 
   await page.mouse.down()
   await page.mouse.move(rect!.x + rect!.width / 4, rect!.y + rect!.height / 3)
   await page.mouse.up()
-  const anchors = await images.evaluateAll(els => els.map(el => el.style.transformOrigin))
-  expect(anchors[0]).toEqual(anchors[1])
-  expect(anchors[0]).not.toBe('50% 50%')
+  // 两张图横向随手势同步移动，纵向仍小于窗口，不应把黑边拖进来。
+  const offsets = () => images.evaluateAll(els => els.map(el => {
+    const matrix = new DOMMatrix(getComputedStyle(el).transform)
+    return [matrix.e, matrix.f]
+  }))
+  for (const [x, y] of await offsets()) {
+    expect(x).toBeCloseTo(-rect!.width / 4, 0)
+    expect(y).toBe(0)
+  }
   await dialog.getByRole('button', { name: '复位' }).click()
-  expect(await images.evaluateAll(els => els.map(el => el.style.transformOrigin))).toEqual(['50% 50%', '50% 50%'])
+  expect(await offsets()).toEqual([[0, 0], [0, 0]])
   expect(await images.evaluateAll(els => els.map(el => new DOMMatrix(getComputedStyle(el).transform).a))).toEqual([1, 1])
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   await expect(launch).toBeVisible()
   expect(saved().nodes.map(n => n.id)).toEqual(['look-B', 'keyframe'])
   expect(submissions).toEqual([])
+})
+
+test('image comparison keeps both zoomed pictures in view when panning to the edge and rotating', async ({ page, baseURL }) => {
+  await openCanvas(page, baseURL!, compareImages())
+  await page.keyboard.press('Control+a')
+  await page.getByRole('button', { name: '图片对照', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '图片对照' })
+  await dialog.getByRole('button', { name: '滑动', exact: true }).click()
+  await dialog.getByRole('button', { name: '同步放大到 4 倍' }).click()
+  const stage = dialog.locator('.sf-image-pair-stage')
+  for (const [width, height] of [[375, 667], [568, 320], [1366, 768]]) {
+    await page.setViewportSize({ width, height })
+    await expect(stage).toBeInViewport({ ratio: 0.99 })
+    const area = (await stage.boundingBox())!
+    expect(area.height).toBeGreaterThan(height / 2)
+    if (width === 375) {
+      await page.mouse.move(area.x + 0.8 * area.width, area.y + 0.1 * area.height)
+      await page.mouse.down()
+      await page.mouse.move(area.x - 3 * area.width, area.y + 4 * area.height, { steps: 4 })
+      await page.mouse.up()
+    }
+    for (const img of await stage.locator('img').all()) {
+      const bounds = (await img.boundingBox())!
+      expect(bounds.x + bounds.width).toBeCloseTo(area.x + area.width, 0)
+      expect(bounds.y).toBeCloseTo(area.y, 0)
+      expect(bounds.width).toBeGreaterThanOrEqual(area.width)
+      expect(bounds.height).toBeGreaterThanOrEqual(area.height)
+    }
+  }
 })
 
 test('image comparison fits phones and retries a single broken source in place', async ({ page, baseURL }) => {
@@ -2074,9 +2152,12 @@ test('image comparison opens from the result and switches only connected image r
   const images = dialog.locator('.sf-image-pair-pane img')
   await expect(images.last()).toHaveAttribute('alt', '街角 · 第一版')
   await dialog.getByRole('button', { name: '交换左右' }).click()
-  await selector.selectOption('look-C')
+  await selector.press('ArrowDown')
+  await expect(selector).toBeFocused()
   await expect(images.first()).toHaveAttribute('alt', '街角 · 第一版')
   await expect(images.last()).toHaveAttribute('alt', '街角 · 建筑')
+  await page.keyboard.press('ArrowUp')
+  await expect(images.last()).toHaveAttribute('alt', '定妆图 · 第二版')
   await page.setViewportSize({ width: 320, height: 660 })
   expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
   await page.keyboard.press('Escape')
@@ -3301,6 +3382,56 @@ test('a blank canvas can build and undo a connected workflow without running it'
   expect(posts).toEqual([])
 })
 
+async function openLibraryGrid(page: Page, baseURL: string) {
+  const saved = await openCanvas(page, baseURL, { nodes: [], edges: [] })
+  const all = Array.from({ length: 20 }, (_, index) => ({
+    id: 'platform-' + index, project_id: project.id, title: '雨夜站台 ' + (index + 1),
+    type: 'image', url: '/comic-styles/hong-kong-cinema.webp?look=' + index,
+  }))
+  await page.route('**/api/v1/assets?*', route => {
+    const query = new URL(route.request().url()).searchParams.get('q') || ''
+    const items = all.filter(item => item.title.includes(query))
+    return route.fulfill({ json: { items, total: items.length } })
+  })
+  const library = page.getByRole('toolbar', { name: '创作工具' }).getByRole('button', { name: '素材库', exact: true })
+  await expect(library).toBeInViewport({ ratio: 0.99 })
+  await library.click()
+  await expect(page.getByRole('option')).toHaveCount(all.length)
+  return saved
+}
+
+test('library keyboard selection survives clearing a search and adds the chosen assets in order', async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 1366, height: 768 })
+  const saved = await openLibraryGrid(page, baseURL!)
+  const search = page.getByRole('searchbox', { name: '搜索素材' })
+  const cards = page.getByRole('option')
+  await search.fill('站台 19')
+  await search.press('Enter')
+  await expect(cards).toHaveCount(1)
+  await search.press('ArrowDown')
+  await expect(cards.first()).toBeFocused()
+  await page.keyboard.press('Space')
+  await page.keyboard.press('ArrowUp')
+  await expect(search).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(search).toHaveValue('')
+  await expect(cards).toHaveCount(20)
+  await expect(cards.nth(18)).toHaveAttribute('aria-selected', 'true')
+  await search.press('ArrowDown')
+  await page.keyboard.press('ArrowRight')
+  await expect(cards.nth(1)).toBeFocused()
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('End')
+  await expect(cards.last()).toBeFocused()
+  await expect(cards.last()).toBeInViewport({ ratio: 0.99 })
+  await expect(search).toBeInViewport({ ratio: 0.99 })
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: '清空', exact: true })).toBeFocused()
+  await page.getByRole('button', { name: '添加 2 个' }).click()
+  await expect.poll(() => saved().nodes.map(item => item.data.asset_id)).toEqual(['platform-18', 'platform-1'])
+})
+
 test('the toolbar opens the library and the link switch shares the B shortcut preference', async ({ page, baseURL }) => {
   await openCanvas(page, baseURL!)
   const tools = page.getByRole('toolbar', { name: '创作工具' })
@@ -3464,6 +3595,61 @@ const localVideoModel = {
   is_default: true, is_winner: true, specs: {}, capabilities: {},
 }
 
+test('a failed video preview can reopen the original or retry the same result without rendering', async ({ page, baseURL }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const saved = await openCanvas(page, baseURL!)
+  const submissions = observeSubmissions(page)
+  const previous = saved().nodes
+  const pending: import('@playwright/test').Route[] = []
+  const loaded = { contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: silentTrack(6) }
+  let requests = 0
+  let originals = 0
+  await page.route('**/preview/video/night-walk.mp4', route => {
+    if (++requests === 1) return route.fulfill({ status: 503 })
+    pending.push(route)
+  })
+  await page.route('**/static/night-walk.mp4', route => {
+    originals++
+    return route.fulfill(loaded)
+  })
+  await page.goto(workspace + '?node=motion')
+  const card = node(page, 'motion')
+  const retry = card.getByRole('button', { name: '重试加载视频预览' })
+  await expect(retry).toBeVisible({ timeout: 3500 })
+  await expect(card.getByText('预览加载失败')).toBeVisible()
+  await expect(card.getByRole('slider', { name: '视频进度' })).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath('preview-offline-1440.png'), animations: 'disabled' })
+  expect(originals).toBe(0)
+  await card.getByRole('button', { name: '查看原片' }).click()
+  const original = page.getByRole('dialog', { name: '街角重逢' })
+  await expect(original.locator('video[src]').first()).toHaveAttribute('src', /\/static\/night-walk.mp4/)
+  await expect.poll(() => originals).toBeGreaterThan(0)
+  await original.getByRole('button', { name: '关闭预览' }).click()
+  expect(requests).toBe(1)
+  for (const [width, height] of [[375, 667], [667, 375], [320, 568], [568, 320]]) {
+    await page.setViewportSize({ width, height })
+    await expect(retry).toBeInViewport({ ratio: 0.99, timeout: 1800 })
+    await retry.click({ trial: true, timeout: 2000 })
+    await expect.poll(() => card.locator('.sf-node-video-time').evaluate(e => e.scrollWidth - e.clientWidth)).toBeLessThanOrEqual(1)
+  }
+  await retry.click()
+  await expect.poll(() => pending.length).toBe(1)
+  await expect(card.getByRole('status').filter({ hasText: '加载视频中' })).toBeVisible()
+  await pending[0].fulfill(loaded)
+  await expect(card.locator('video')).toHaveJSProperty('paused', false)
+  await expect(card.getByRole('button', { name: '暂停视频' })).toBeVisible()
+  await expect(retry).toHaveCount(0)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const track = card.getByRole('slider', { name: '视频进度' })
+  await expect(track).toHaveAttribute('aria-valuemax', '6')
+  await track.press('Home')
+  await track.press('Shift+ArrowRight')
+  await expect(track).toHaveAttribute('aria-valuenow', '1')
+  expect(requests).toBe(2)
+  expect(submissions).toEqual([])
+  expect(saved().nodes).toEqual(previous)
+})
+
 test('portrait player clears the canvas tools and keeps an inspected frame paused', async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 1536, height: 1024 })
   await openCanvas(page, baseURL!, {
@@ -3496,6 +3682,33 @@ test('portrait player clears the canvas tools and keeps an inspected frame pause
 
 test.describe('touch video controls', () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 768 } })
+
+  test('a second preview failure stays tappable on a phone without loading the original', async ({ page, baseURL }) => {
+    await openCanvas(page, baseURL!)
+    const submissions = observeSubmissions(page)
+    let reads = 0
+    let originals = 0
+    await page.route('**/preview/video/night-walk.mp4', r => {
+      reads++
+      return r.fulfill({ status: 503 })
+    })
+    await page.route('**/static/night-walk.mp4', r => { originals++; return r.fulfill({ status: 204 }) })
+    await page.goto(workspace + '?node=motion')
+    const video = node(page, 'motion')
+    const retry = video.getByRole('button', { name: '重试加载视频预览' })
+    await expect(retry).toBeVisible()
+    await page.setViewportSize({ width: 375, height: 667 })
+    await expect(video.getByText('预览加载失败')).toBeInViewport({ ratio: 0.99 })
+    await retry.tap()
+    await expect.poll(() => reads).toBe(2)
+    await expect(retry).toBeVisible()
+    await page.setViewportSize({ width: 320, height: 568 })
+    await retry.tap({ trial: true })
+    expect((await retry.boundingBox())!.height).toBeGreaterThanOrEqual(36)
+    await expect(video.getByRole('textbox', { name: '视频提示词' })).toBeEditable()
+    expect(originals).toBe(0)
+    expect(submissions).toEqual([])
+  })
 
   test('a tap selects the video, seeking stays paused and capture remains reachable after rotation', async ({ page, baseURL }) => {
     await openCanvas(page, baseURL!, {
@@ -3853,6 +4066,581 @@ test('a reference mismatch can be cancelled before a video run or explicitly acc
   await expect.poll(() => starts).toEqual([saved().revision])
 })
 
+test('a single generation waits for extra upstream work but skips the dialog for reused inputs', async ({ page, baseURL }, testInfo) => {
+  const saved = await openCanvas(page, baseURL!)
+  await page.route('**/api/v1/models/available*', r => r.fulfill({ json: { models: [localVideoModel] } }))
+  const starts: number[] = []
+  let reuse = false
+  await page.route('**/canvas/preview', r => r.fulfill({ json: { revision: saved().revision, preview: {
+    target_node_id: 'motion', target_node_ids: ['motion'], reuse_count: reuse ? 1 : 0, rerun_count: reuse ? 1 : 2,
+    estimated_seconds: 90, entries: [
+      { node_id: 'story', node_type: 'prompt', action: 'pass' },
+      { node_id: 'keyframe', node_type: 'image_generation', action: reuse ? 'reuse' : 'run' },
+      { node_id: 'motion', node_type: 'video_generation', action: 'run' },
+    ],
+  } } }))
+  await page.route('**/canvas/runs', r => {
+    starts.push(r.request().postDataJSON().revision)
+    return r.fulfill({ status: 422, json: { detail: '只测试提交参数' } })
+  })
+  const video = node(page, 'motion')
+  await video.click()
+  const generate = video.getByRole('button', { name: '生成视频', exact: true })
+  const ask = page.getByRole('dialog', { name: /生成.*街角重逢/ })
+  await generate.click()
+  await expect(ask).toContainText('便利店 · 夜景', { timeout: 3000 })
+  await expect(ask).toContainText('1 个上游节点')
+  await expect(ask).not.toContainText('分镜脚本')
+  await expect(ask.getByRole('button', { name: '取消' })).toBeFocused()
+  await page.screenshot({ path: testInfo.outputPath('canvas-upstream.png'), animations: 'disabled' })
+  await page.keyboard.press('Escape')
+  await expect(ask).toHaveCount(0)
+  expect(starts).toEqual([])
+  await generate.click()
+  await ask.getByRole('button', { name: '生成 2 个任务' }).click()
+  await expect.poll(() => starts).toEqual([saved().revision])
+  reuse = true
+  await generate.click()
+  await expect.poll(() => starts.length).toBe(2)
+  await expect(ask).toHaveCount(0)
+})
+
+test('failed video details expose the complete reason and keep retry usable on a short screen', async ({ page, baseURL }) => {
+  const error = '视频生成失败。' + '当前选择的参考图数量超过此模型允许的上限。'.repeat(10)
+  const reason = '当前模型只能使用两张参考图。'
+  const next = '请先删除多余的图片，或切换到支持更多参考图的视频模型。'
+  const taskId = 'render-city-0926'
+  const original = { ...graph.nodes[2], data: { label: '街角重逢', prompt: '停在街角。', params: { ratio: '16:9' },
+    status: 'failed', run_state: { status: 'failed', error, task_id: taskId } } }
+  const saved = await openCanvas(page, baseURL!, { nodes: [original], edges: [] }, '?node=motion')
+  await page.route('**/api/v1/tasks/' + taskId, route => route.fulfill({ json: {
+    task: { id: taskId, status: 'failed', result: { failure: { reason, next_step: next } } },
+  } }))
+  await page.reload()
+  const submissions = observeSubmissions(page)
+  const card = node(page, 'motion')
+  const more = card.getByRole('button', { name: '查看失败详情' })
+  const retry = card.getByRole('button', { name: '重试', exact: true })
+  await expect(card.getByRole('alert')).toContainText(reason)
+  for (const [width, height] of [[320, 568], [812, 375], [568, 320]]) {
+    await page.setViewportSize({ width, height })
+    await expect(retry).toBeInViewport({ ratio: 0.99 })
+    await retry.click({ trial: true, timeout: 2500 })
+    await more.click({ trial: true, timeout: 2500 })
+  }
+  await more.press('Enter')
+  const dialog = page.getByRole('dialog', { name: '生成失败详情' })
+  await expect(dialog).toContainText(next)
+  await expect(dialog).toContainText(taskId)
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+    configurable: true, value: { writeText: async (text: string) => sessionStorage.setItem('copied', text) },
+  }))
+  await dialog.getByRole('button', { name: '复制任务编号' }).click()
+  expect(await page.evaluate(() => sessionStorage.getItem('copied'))).toBe(taskId)
+  await dialog.getByText('原始报错').click()
+  await expect(dialog.getByText(error, { exact: true })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: '返回画布' })).toBeInViewport({ ratio: 0.99 })
+  await page.keyboard.press('Escape')
+  await expect(more).toBeFocused()
+  expect(saved().nodes[0]).toEqual(original)
+  expect(submissions).toEqual([])
+})
+
+test('a failed rerun labels the previous picture and still confirms before retrying', async ({ page, baseURL }) => {
+  const picture = graph.nodes[1]
+  const original = { ...picture, data: { ...picture.data, status: 'failed', run_state: { status: 'failed', error: '重出失败' } } }
+  const saved = await openCanvas(page, baseURL!, { nodes: [original], edges: [] }, '?node=keyframe')
+  const submissions = observeSubmissions(page)
+  await page.route('**/api/v1/models/available*', r => r.fulfill({ json: {
+    models: [{ ...localVideoModel, name: '本机出图' }],
+  } }))
+  const force: boolean[] = []
+  await page.route('**/canvas/preview', r => {
+    force.push(r.request().postDataJSON().force_target)
+    return r.fulfill({ json: { revision: saved().revision, preview: {
+      target_node_id: 'keyframe', reuse_count: 0, rerun_count: 1,
+      entries: [{ node_id: 'keyframe', node_type: 'image_generation', action: 'run' }],
+    } } })
+  })
+  await page.reload()
+  await page.setViewportSize({ width: 320, height: 568 })
+  const card = node(page, 'keyframe')
+  await expect(card.getByRole('alert')).toContainText('旧结果')
+  const more = card.getByRole('button', { name: '查看失败详情' })
+  const replace = card.getByRole('button', { name: '替换图片', exact: true })
+  await expect.poll(async () => {
+    const box = await replace.boundingBox()
+    return box && (await more.boundingBox())!.y > box.y + box.height
+  }).toBe(true)
+  await more.click()
+  const dialog = page.getByRole('dialog', { name: '生成失败详情' })
+  await expect(dialog).toContainText('仍显示之前的结果')
+  expect(submissions).toEqual([])
+  await dialog.getByRole('button', { name: '重试', exact: true }).click()
+  const confirm = page.getByRole('dialog', { name: /重试.*便利店/ })
+  await expect(confirm).toContainText('费用')
+  await page.keyboard.press('Escape')
+  await card.getByRole('button', { name: '重新生成图片', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: /重新生成.*便利店/ })).toContainText('费用')
+  await page.keyboard.press('Escape')
+  await expect(card.locator('.sf-node-preview img').first()).toBeVisible()
+  expect(force).toEqual([true, true])
+  expect(submissions).toEqual([expect.stringMatching(/canvas\/preview$/), expect.stringMatching(/canvas\/preview$/)])
+  expect(saved().nodes[0].data.preview_url).toBe(picture.data.preview_url)
+})
+
+test('a retry and its upstream costs and reference warnings need just one confirmation on a small screen', async ({ page, baseURL }, testInfo) => {
+  const saved = await openCanvas(page, baseURL!, { nodes: graph.nodes.map(n => n.id === 'motion'
+    ? { ...n, data: { label: '街角重逢', status: 'failed', run_state: { status: 'failed', error: '视频生成失败' } } }
+    : n.id === 'keyframe' ? { ...n, data: { ...n.data, label: '首帧-' + 'abcdefgh'.repeat(15) } } : n) })
+  const starts: unknown[] = []
+  const previews: unknown[] = []
+  await page.route('**/canvas/preview', r => {
+    previews.push(r.request().postDataJSON())
+    return r.fulfill({ json: { revision: saved().revision, preview: {
+      target_node_id: 'motion', reuse_count: 0, rerun_count: 2, reference_warnings: ['请核对上镜尾帧'],
+      entries: [
+        { node_id: 'keyframe', node_type: 'image_generation', action: 'run' },
+        { node_id: 'motion', node_type: 'video_generation', action: 'run' },
+      ],
+    } } })
+  })
+  await page.route('**/canvas/runs', r => {
+    starts.push(r.request().postDataJSON())
+    return r.fulfill({ status: 422, json: { detail: '只测试提交参数' } })
+  })
+  await node(page, 'motion').getByRole('button', { name: '重试', exact: true }).click()
+  const ask = page.getByRole('dialog', { name: /重试.*街角重逢/ })
+  await expect(ask).toContainText('请核对上镜尾帧', { timeout: 3000 })
+  await expect(ask).toContainText('首帧-')
+  await expect(ask).toContainText('费用')
+  await expect(ask.getByRole('button', { name: '先去核对' })).toBeFocused()
+  expect(starts).toEqual([])
+  const confirm = ask.getByRole('button', { name: '确定重试' })
+  for (const [width, height] of [[320, 568], [568, 320]]) {
+    await page.setViewportSize({ width, height })
+    await expect(confirm).toBeInViewport({ ratio: 1 })
+    expect(await ask.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    await expect(ask.getByText('请核对上镜尾帧')).toBeInViewport()
+    await page.screenshot({ path: testInfo.outputPath('canvas-retry-' + width + '.png'), animations: 'disabled' })
+  }
+  await confirm.click()
+  await expect.poll(() => starts.length).toBe(1)
+  expect(previews).toEqual([expect.objectContaining({ target_node_id: 'motion', force_target: true })])
+  expect(starts).toEqual([expect.objectContaining({ target_node_id: 'motion', force_target: true, revision: saved().revision })])
+})
+
+test('batch confirmation distinguishes additional upstream work from selected nodes', async ({ page, baseURL }) => {
+  const saved = await openCanvas(page, baseURL!, { nodes: [
+    { ...graph.nodes[0], type: 'image_generation', data: { label: '人物参考' } }, ...graph.nodes.slice(1),
+  ] })
+  await page.route('**/canvas/preview', r => r.fulfill({ json: { revision: saved().revision, preview: {
+    ...r.request().postDataJSON(), reuse_count: 0, rerun_count: 3, entries: saved().nodes.map(n => ({
+      node_id: n.id, node_type: n.type, action: 'run',
+    })),
+  } } }))
+  const starts: string[][] = []
+  await page.route('**/canvas/runs', r => {
+    starts.push(r.request().postDataJSON().target_node_ids)
+    return r.fulfill({ status: 422, json: { detail: '只测试批量参数' } })
+  })
+  await node(page, 'motion').click()
+  await node(page, 'keyframe').click({ modifiers: ['Shift'], position: { x: 55, y: 56 } })
+  await page.getByRole('button', { name: /批量生成/ }).click()
+  const ask = page.getByRole('dialog', { name: '批量生成 2 个节点？' })
+  await expect(ask.getByRole('listitem')).toHaveText(['图像人物参考'])
+  await expect(ask).toContainText('1 个上游节点')
+  expect(starts).toEqual([])
+  await ask.getByRole('button', { name: '生成 3 个任务' }).click()
+  await expect.poll(() => starts).toEqual([['motion', 'keyframe']])
+})
+
+test('the project asset editor and stale badge both confirm before replacing the shared image', async ({ page, baseURL }, testInfo) => {
+  await openCanvas(page, baseURL!, { nodes: [], edges: [] })
+  await page.route('**/api/v1/projects/canvas-night/assets', r => r.fulfill({ json: { items: [{
+    id: 'shop', name: '便利店', kind: 'scene', status: 'pending', image_url: '/comic-styles/hong-kong-cinema.webp',
+    prompt: '暖色灯光', sort_order: 0,
+  }] } }))
+  await page.route('**/api/v1/models/available*', r => r.fulfill({ json: { models: [{ ...localVideoModel, name: '本机图像' }] } }))
+  const starts: string[] = []
+  await page.route('**/assets/shop/generate*', r => {
+    starts.push(r.request().method())
+    return r.fulfill({ status: 422, json: { detail: '只测试素材生成确认' } })
+  })
+  await page.reload()
+  const asset = node(page, 'asset:shop')
+  const ask = page.getByRole('dialog', { name: '重新生成「便利店」的图片？' })
+  const badge = asset.getByRole('button', { name: /提示词已更新/ })
+  await badge.click({ timeout: 4500 })
+  await expect(ask).toContainText('提示词已更新')
+  await page.keyboard.press('Escape')
+  await asset.getByRole('img').click()
+  const replace = asset.getByRole('button', { name: '替换图片' })
+  await expect(replace).toHaveCSS('opacity', '1')
+  const staleBox = (await badge.boundingBox())!
+  const uploadBox = (await replace.boundingBox())!
+  expect(staleBox.y).toBeGreaterThan(uploadBox.y + uploadBox.height)
+  await page.screenshot({ path: testInfo.outputPath('canvas-stale-asset.png'), animations: 'disabled' })
+  await asset.getByRole('button', { name: '重新生成图片', exact: true }).click({ timeout: 4500 })
+  await expect(ask).toContainText('替换')
+  expect(starts).toEqual([])
+  await ask.getByRole('button', { name: '重新生成', exact: true }).click()
+  await expect.poll(() => starts).toEqual(['POST'])
+})
+
+for (const mode of ['automatic', 'custom', 'delayed'] as const) {
+  test('asset prompt undo and redo update the workshop before generating (' + mode + ')', async ({ page, baseURL }) => {
+    await openCanvas(page, baseURL!, { nodes: [], edges: [] })
+    const automatic = '便利店，暖色顶灯。'
+    const initial = mode === 'custom' ? '街角的便利店。' : automatic
+    const edited = '下雨的便利店，冷色灯管。'
+    const asset = { id: 'shop', name: '便利店', kind: 'scene', status: 'pending', sort_order: 0,
+      prompt: initial, prompt_customized: mode === 'custom', description: '暖色顶灯' }
+    const patches: Record<string, unknown>[] = []
+    const submissions: string[] = []
+    let resume!: () => void
+    const paused = new Promise<void>(resolve => { resume = resolve })
+    await page.route('**/api/v1/projects/canvas-night/assets', r => r.fulfill({ json: { items: [asset] } }))
+    await page.route('**/api/v1/projects/canvas-night/assets/shop', async r => {
+      const patch = r.request().postDataJSON()
+      patches.push(patch)
+      if (mode === 'delayed' && patches.length === 1) await paused
+      asset.prompt = patch.prompt || automatic
+      asset.prompt_customized = Boolean(patch.prompt)
+      await r.fulfill({ json: { asset } })
+    })
+    await page.route('**/api/v1/models/available*', r => r.fulfill({ json: { models: [{ ...localVideoModel, name: '本机图像' }] } }))
+    await page.route('**/assets/shop/generate*', r => {
+      submissions.push(asset.prompt)
+      return r.fulfill({ status: 422, json: { detail: '仅核对本次使用的提示词' } })
+    })
+    await page.reload()
+    const card = node(page, 'asset:shop')
+    await card.click({ position: { x: 45, y: 46 } })
+    const input = card.getByRole('textbox', { name: '素材提示词' })
+    await input.fill(edited)
+    await input.blur()
+    await expect.poll(() => patches).toEqual([{ prompt: edited }])
+    await page.getByRole('button', { name: '撤销', exact: true }).click()
+    await expect(input).toHaveText(initial)
+    resume()
+    await expect.poll(() => patches.length, { timeout: 3000 }).toBe(2)
+    expect(patches[1]).toEqual({ prompt: mode === 'custom' ? initial : '' })
+    await expect(input).toHaveText(initial)
+    await page.getByRole('button', { name: '重做', exact: true }).click()
+    await expect(input).toHaveText(edited)
+    await card.getByRole('button', { name: '生成图片', exact: true }).click()
+    await expect.poll(() => submissions).toEqual([edited])
+    expect(patches[2]).toEqual({ prompt: edited })
+    await page.keyboard.press('Control+s')
+    await expect(page.getByText('画布已保存', { exact: true })).toBeVisible()
+    await page.reload()
+    await card.click({ position: { x: 45, y: 46 } })
+    await expect(input).toHaveText(edited)
+  })
+}
+
+test('a saved layout cannot hide an unsynced workshop prompt or submit the old one', async ({ page, baseURL }) => {
+  const saved = await openCanvas(page, baseURL!, { nodes: [], edges: [] })
+  const asset = { id: 'shop', name: '便利店', kind: 'scene', status: 'pending', sort_order: 0, prompt: '傍晚' }
+  const edited = '清晨的暖色灯光'
+  let offline = true
+  const submissions: string[] = []
+  await page.route('**/api/v1/projects/canvas-night/assets', r => r.fulfill({ json: { items: [asset] } }))
+  await page.route('**/api/v1/projects/canvas-night/assets/shop', r => {
+    if (offline) return r.fulfill({ status: 503, json: { detail: '工坊暂不可用' } })
+    asset.prompt = r.request().postDataJSON().prompt
+    return r.fulfill({ json: { asset } })
+  })
+  await page.route('**/assets/shop/generate*', r => {
+    submissions.push(asset.prompt)
+    return r.fulfill({ status: 422, json: { detail: '仅检查提交的素材稿' } })
+  })
+  await page.reload()
+  const card = node(page, 'asset:shop')
+  await card.click({ position: { x: 45, y: 46 } })
+  const input = card.getByRole('textbox', { name: '素材提示词' })
+  await input.fill(edited)
+  await input.blur()
+  await expect.poll(() => saved().nodes.find(n => n.id === 'asset:shop')?.data.prompt).toBe(edited)
+  const error = page.getByRole('alert').filter({ hasText: '素材未同步' })
+  await expect(error).toBeVisible({ timeout: 3500 })
+  const generate = card.getByRole('button', { name: '生成场景图' })
+  await generate.click()
+  await expect(page.getByText(/工坊暂不可用/).first()).toBeVisible()
+  expect(submissions).toEqual([])
+  await page.setViewportSize({ width: 360, height: 640 })
+  const retry = error.getByRole('button', { name: '重试保存' })
+  await expect(retry).toBeInViewport({ ratio: 1 })
+  offline = false
+  await retry.click()
+  await expect(error).toHaveCount(0)
+  await expect.poll(() => asset.prompt).toBe(edited)
+  await expect(input).toHaveText(edited)
+})
+
+for (const refresh of ['ready', 'offline'] as const) {
+  test('a finished asset task refreshes only its image and never turns a read error into another render (' + refresh + ')', async ({ page, baseURL }) => {
+    await openCanvas(page, baseURL!, { nodes: [], edges: [] })
+    const image = '/comic-styles/hong-kong-cinema.webp'
+    const asset = { id: 'shop', name: '便利店', kind: 'scene', status: 'pending', sort_order: 0, prompt: '傍晚' }
+    const next = '夜晚，霓虹初亮'
+    let finish!: () => void
+    const waiting = new Promise<void>(resolve => { finish = resolve })
+    let completed = false
+    let starts = 0
+    await page.route('**/api/v1/projects/canvas-night/assets', r => {
+      if (completed && refresh === 'offline') return r.fulfill({ status: 503, json: { detail: '获取素材失败' } })
+      return r.fulfill({ json: { items: [completed ? { ...asset, status: 'ready', image_url: image } : asset] } })
+    })
+    await page.route('**/api/v1/projects/canvas-night/assets/shop', r => r.fulfill({
+      json: { asset: { ...asset, ...r.request().postDataJSON() } },
+    }))
+    await page.route('**/assets/shop/generate*', r => {
+      starts++
+      return r.fulfill({ json: { task: { id: 'render-shop' } } })
+    })
+    await page.route('**/tasks/render-shop', async r => {
+      await waiting
+      completed = true
+      await r.fulfill({ json: { task: { id: 'render-shop', status: 'succeeded', progress: 100 } } })
+    })
+    await page.reload()
+    const card = node(page, 'asset:shop')
+    await card.click({ position: { x: 45, y: 46 } })
+    await card.getByRole('button', { name: '生成场景图' }).click()
+    await expect.poll(() => starts).toBe(1)
+    const input = card.getByRole('textbox', { name: '素材提示词' })
+    const edited = page.waitForResponse(r => r.request().method() === 'PATCH' && r.url().endsWith('/assets/shop'))
+    await input.fill(next)
+    await input.blur()
+    await edited
+    finish()
+    if (refresh === 'ready') {
+      await expect(card.locator('.sf-node-preview img')).toBeVisible({ timeout: 3500 })
+      await expect(input).toHaveText(next)
+    } else {
+      await expect(page.getByText(/生成已完成.*刷新/)).toBeVisible({ timeout: 3500 })
+      await expect(card.getByRole('button', { name: '重试', exact: true })).toHaveCount(0)
+    }
+    expect(starts).toBe(1)
+  })
+}
+
+test('a temporary outage preserves the original asset task progress and reconnects without resubmitting', async ({ page, baseURL }, testInfo) => {
+  await openCanvas(page, baseURL!, { nodes: [], edges: [] })
+  await page.setViewportSize({ width: 375, height: 667 })
+  let starts = 0
+  let polls = 0
+  let offline = true
+  const asset = { id: 'shop', name: '便利店', kind: 'scene', status: 'pending', sort_order: 0, prompt: '傍晚' }
+  await page.route('**/api/v1/projects/canvas-night/assets', r => r.fulfill({ json: { items: [asset] } }))
+  await page.route('**/assets/shop/generate*', r => {
+    starts++
+    return r.fulfill({ json: { task: { id: 'shop-job' } } })
+  })
+  await page.route('**/tasks/shop-job', r => {
+    if (polls++ && offline) return r.fulfill({ status: 500, json: { detail: '暂时无法查询任务' } })
+    return r.fulfill({ json: { task: { id: 'shop-job', status: 'running', progress: offline ? 36 : 78 } } })
+  })
+  const stops: string[] = []
+  await page.route('**/tasks/shop-job/cancel', r => {
+    stops.push(r.request().method())
+    return r.fulfill({ json: { task: { id: 'shop-job', status: 'canceled' } } })
+  })
+  await page.reload()
+  const card = node(page, 'asset:shop')
+  await card.hover()
+  await card.getByRole('button', { name: '生成场景图' }).click()
+  await expect(card.getByText('36%')).toBeVisible()
+  await expect(card.getByText(/正在重连/)).toBeVisible({ timeout: 4500 })
+  await expect(card.getByText('36%')).toBeVisible()
+  await expect(card.getByRole('button', { name: '重试', exact: true })).toHaveCount(0)
+  const stop = card.getByRole('button', { name: '停止生成' })
+  await expect(stop).toBeInViewport({ ratio: 0.99 })
+  expect((await stop.boundingBox())?.height).toBeGreaterThanOrEqual(36)
+  await page.screenshot({ path: testInfo.outputPath('canvas-reconnecting-375.png'), animations: 'disabled' })
+  offline = false
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(card.getByText('78%')).toBeVisible({ timeout: 2200 })
+  await stop.click()
+  await expect(stop).toHaveCount(0)
+  expect(starts).toBe(1)
+  expect(stops).toEqual(['POST'])
+})
+
+for (const kind of ['asset', 'clip', 'mismatch', 'switched'] as const) {
+  test('canvas reload follows only its own submitted task and cancellation stays scoped (' + kind + ')', async ({ page, baseURL }) => {
+    const clip = kind === 'clip'
+    const nodeId = clip ? 'workspace-video:take' : 'asset:shop'
+    const other = { ...project, id: 'canvas-day', title: '清晨' }
+    if (kind === 'switched') await page.addInitScript(tab => localStorage.setItem('sh.canvasTabs', JSON.stringify([tab])), other)
+    await openCanvas(page, baseURL!, { nodes: clip ? [{
+      id: nodeId, type: 'video_generation', position: { x: 300, y: 100 }, data: {
+        workspace_id: 'take', workspace_episode_id: 'e', workspace_fragment_ids: ['one', 'two'],
+        label: '夜行', prompt: '雨夜街道', status: 'failed', run_state: { status: 'failed', error: '上次生成失败' },
+      },
+    }] : [], edges: [] })
+    let starts = 0
+    let reads = 0
+    let reloaded = false
+    let clipRequest: Record<string, unknown> = {}
+    const stops: string[] = []
+    const pending: import('@playwright/test').Route[] = []
+    const asset = { id: 'shop', name: '便利店', kind: 'scene', status: 'pending', sort_order: 0, prompt: '傍晚' }
+    if (!clip) await page.route('**/api/v1/projects/canvas-night/assets', r => r.fulfill({ json: { items: [asset] } }))
+    await page.route(clip ? '**/episodes/e/render' : '**/assets/shop/generate*', r => {
+      starts++
+      if (clip) clipRequest = r.request().postDataJSON()
+      if (kind === 'switched') return void pending.push(r)
+      return r.fulfill({ json: { task: { id: 'existing' } } })
+    })
+    await page.route('**/tasks/existing', r => {
+      reads++
+      return r.fulfill({ json: { task: {
+        id: 'existing', domain: 'comic', task_type: clip ? (clipRequest.reset ? 'render_fragment' : 'render_episode') : 'extract_assets',
+        status: reloaded && kind === 'asset' ? 'requeued' : 'running', progress: reloaded ? 64 : 28,
+        payload: { project_id: project.id, ...(clip ? { episode_id: 'e', ...clipRequest }
+          : { asset_ids: [kind === 'mismatch' && reloaded ? 'some-other-asset' : 'shop'] }) },
+      } } })
+    })
+    await page.route('**/tasks/existing/cancel', r => {
+      stops.push(r.request().method())
+      return r.fulfill({ json: { task: { id: 'existing', status: 'canceled' } } })
+    })
+    await page.reload()
+    const card = node(page, nodeId)
+    await card.hover()
+    await card.getByRole('button', { name: clip ? '重试' : '生成场景图', exact: true }).click()
+    if (clip) await page.getByRole('button', { name: '重新生成', exact: true }).click()
+    if (kind === 'switched') {
+      await page.route('**/api/v1/projects/canvas-day', r => r.fulfill({ json: { project: other } }))
+      await page.route('**/api/v1/projects/canvas-day/canvas', r => r.fulfill({ json: {
+        canvas: { ...graph, project: other, nodes: [], edges: [] },
+      } }))
+      await expect.poll(() => pending.length).toBe(1)
+      await page.getByRole('button', { name: other.title, exact: true }).click()
+      await expect(page).toHaveURL(/canvas-day\/canvas/)
+      await pending[0].fulfill({ json: { task: { id: 'existing' } } })
+      await expect(card).toHaveCount(0)
+      reloaded = true
+      await page.getByRole('button', { name: project.title, exact: true }).click()
+    } else {
+      await expect(card.getByText('28%')).toBeVisible()
+      if (clip) expect(clipRequest).toMatchObject({
+        fragment_ids: ['one', 'two'], mode: 'video', reset: true, follow_chain: false, allow_independent_start: true,
+      })
+      reloaded = true
+      await page.reload()
+    }
+    const stop = card.getByRole('button', { name: '停止生成' })
+    if (kind === 'mismatch') {
+      await expect.poll(() => reads).toBeGreaterThan(1)
+      await expect(card.getByRole('button', { name: '生成场景图' })).toBeEnabled()
+      await expect(stop).toHaveCount(0)
+      expect(stops).toEqual([])
+    } else {
+      await expect(card.getByText('64%')).toBeVisible({ timeout: 3500 })
+      await stop.click()
+      await expect(stop).toHaveCount(0)
+      expect(stops).toEqual(['POST'])
+      const before = reads
+      await page.reload()
+      await expect(card).toBeVisible()
+      await expect(stop).toHaveCount(0)
+      expect(reads).toBe(before)
+    }
+    expect(starts).toBe(1)
+  })
+}
+
+for (const change of ['prompt', 'first frame', 'model', 'resolution', 'workspace prompt', 'workspace model', 'workspace resolution', 'save error'] as const) {
+  test('retry skips stale inputs changed during a slow save and accepts the next confirmation (' + change + ')', async ({ page, baseURL }, testInfo) => {
+    const clip = change.startsWith('workspace')
+    const saved = await openCanvas(page, baseURL!, clip ? { nodes: [{
+      ...graph.nodes[2], data: { label: '夜行', prompt: '雨夜街道', workspace_id: 'take',
+        workspace_episode_id: 'e', workspace_fragment_ids: ['take'], status: 'failed',
+        run_state: { status: 'failed', error: '上次生成失败' } },
+    }], edges: [] } : {}, '?node=motion')
+    const retry_run = { id: 'failed', status: 'failed', project_id: project.id, target_node_id: 'motion',
+      nodes: [{ node_id: 'motion', node_type: 'video_generation', status: 'failed' }] }
+    if (!clip) await page.route('**/api/v1/projects/canvas-night/canvas', r => r.request().method() === 'GET'
+      ? r.fulfill({ json: { canvas: { ...saved(), retry_run } } }) : r.fallback())
+    const modelChange = change.endsWith('model')
+    const resolutionChange = change.endsWith('resolution')
+    if (modelChange || resolutionChange) {
+      await page.route('**/api/v1/models/available*', r => r.fulfill({ json: { models: [
+        localVideoModel,
+        { ...localVideoModel, name: '新选视频模型', model_str: 'local:alternate', is_default: false, is_winner: false },
+      ] } }))
+      await page.evaluate(() => localStorage.setItem('sf.modelPicker.recent.video_generation', JSON.stringify(['local:alternate'])))
+    }
+    const starts: string[] = []
+    let submitted: Record<string, unknown> = {}
+    let submittedCanvas = saved()
+    await page.route(clip ? '**/episodes/e/render' : '**/canvas/runs/failed/retry-failed', r => {
+      starts.push(r.request().method())
+      submitted = r.request().postDataJSON()
+      submittedCanvas = saved()
+      return r.fulfill({ status: 422, json: { detail: '仅核对提交次数' } })
+    })
+    await page.reload()
+    const video = node(page, 'motion')
+    const retry = clip ? video.getByRole('button', { name: '重试', exact: true })
+      : page.getByRole('button', { name: '重试失败项', exact: true }).filter({ visible: true }).first()
+    const confirm = async () => {
+      await retry.click()
+      await page.getByRole('dialog').getByRole('button', { name: clip ? '重新生成' : '确定重试', exact: true }).click()
+    }
+    await expect(retry).toBeEnabled()
+    const pending: import('@playwright/test').Route[] = []
+    await page.route('**/projects/canvas-night/canvas?lite=1', r => { pending.push(r) }, { times: 1 })
+    await confirm()
+    await expect.poll(() => pending.length).toBe(1)
+    if (!clip) {
+      const waiting = page.locator('.sh-canvas-info').getByRole('button', { name: '保存画布中…' })
+      await expect(waiting).toBeDisabled()
+      expect(await waiting.evaluate(button => button.scrollWidth <= button.clientWidth)).toBe(true)
+    }
+    const updated = '列车停稳，两人走下站台。'
+    if (change === 'first frame') {
+      await video.getByRole('button', { name: '断开首帧 便利店 · 夜景' }).press('Enter')
+      await expect(video.getByRole('button', { name: '上传首帧' })).toBeVisible()
+    } else if (modelChange) {
+      await video.getByRole('button', { name: clip ? '选择模型：跟随项目设置' : '选择模型：默认 · 本机视频' }).click()
+      await page.getByRole('option', { name: /新选视频模型/ }).first().click()
+      await expect(video.getByRole('button', { name: '选择模型：新选视频模型' })).toBeVisible()
+    } else if (resolutionChange) {
+      await video.getByRole('button', { name: /^画面比例/ }).click()
+      await video.getByRole('dialog', { name: '比例与清晰度' }).getByRole('button', { name: '1080P' }).click()
+      await video.getByRole('button', { name: '关闭生成参数' }).click()
+    } else if (change !== 'save error') {
+      await video.getByRole('textbox', { name: '视频提示词' }).fill(updated)
+    }
+    if (change === 'save error') {
+      await pending[0].fulfill({ status: 422, json: { detail: '模拟保存失败' } })
+      await expect(page.getByText(/本次未提交。保存成功后请重新确认/)).toBeVisible()
+    } else {
+      await pending[0].fallback()
+      await expect(page.getByText('画布内容已变更，本次未提交，请确认后重新生成')).toBeVisible({ timeout: 2800 })
+    }
+    expect(starts).toHaveLength(0)
+    if (change === 'prompt' || change === 'model') await page.screenshot({ path: testInfo.outputPath('retry-edited.png'), animations: 'disabled' })
+    await confirm()
+    await expect.poll(() => starts).toEqual(['POST'])
+    if (!clip) expect(submitted.revision).toBe(submittedCanvas.revision)
+    const input = submittedCanvas.nodes.find(item => item.id === 'motion')?.data
+    if (change === 'first frame') expect(submittedCanvas.edges.some(edge => edge.id === 'first-frame')).toBe(false)
+    else if (modelChange) {
+      expect(input?.model_str).toBe('local:alternate')
+      if (clip) expect(submitted.model_str).toBe('local:alternate')
+    } else if (resolutionChange) {
+      expect(input?.params?.resolution).toBe('1080p')
+      if (clip) expect(submitted.resolution).toBe('1080p')
+    } else if (change !== 'save error') expect(input?.prompt).toBe(updated)
+  })
+}
+
 test('one click previews the last prompt edit before the debounce expires', async ({ page, baseURL }) => {
   const saved = await openCanvas(page, baseURL!)
   await page.route('**/api/v1/models/available*', route => route.fulfill({ json: { models: [localVideoModel] } }))
@@ -3873,7 +4661,7 @@ test('one click previews the last prompt edit before the debounce expires', asyn
   await expect.poll(() => previews).toEqual([graph.nodes[2].data.prompt + '末帧停在路口。'])
 })
 
-for (const change of ['server', 'prompt'] as const) {
+for (const change of ['server', 'prompt', 'targets'] as const) {
   test('a delayed run preview cannot start generation after a change to the ' + change, async ({ page, baseURL }) => {
     const saved = await openCanvas(page, baseURL!)
     await page.route('**/api/v1/models/available*', route => route.fulfill({ json: { models: [localVideoModel] } }))
@@ -3896,7 +4684,10 @@ for (const change of ['server', 'prompt'] as const) {
       await input.blur()
     }
     const preview = { target_node_id: 'motion', entries: [], rerun_count: 1, reuse_count: 0 }
-    await pending[0].fulfill({ json: { revision: change === 'server' ? old + 3 : old, preview } })
+    await pending[0].fulfill({ json: {
+      revision: change === 'server' ? old + 3 : old,
+      preview: change === 'targets' ? { ...preview, target_node_ids: ['motion', 'keyframe'] } : preview,
+    } })
     await expect(page.getByText('画布内容已变更，本次未提交，请确认后重新生成')).toBeVisible()
     expect(starts).toEqual([])
     await generate.click()
@@ -4167,6 +4958,141 @@ test('prompt thumbnails keep their reference numbers when frames are connected o
   await expect(index).toHaveText('1')
   await video.getByRole('button', { name: '放大提示词编辑' }).click()
   await expect(index).toHaveText('1')
+})
+
+async function openNumberedReferences(page: Page, baseURL: string, repeated = false) {
+  const items = ['原角色', '街头背景', '手提包', '新角色'].map((title, index) => ({
+    id: 'scene-' + index, type: 'image', title, project_id: project.id,
+    url: '/comic-styles/hong-kong-cinema.webp?scene=' + index,
+  }))
+  const sources = items.slice(0, 3).map((item, index) => ({
+    id: 'source-' + index, type: 'project_asset' as const, position: { x: 650, y: index * 220 },
+    data: { label: item.title, asset_kind: 'image', asset_id: item.id, asset_url: item.url },
+  }))
+  const prompt = '参考图1人物在图2街景中拿着图3的包。'
+  const layout = [4, 9, 16].map((offset, index) => ({ assetId: items[index].id, offset }))
+  if (repeated) layout.push({ assetId: items[0].id, offset: prompt.length })
+  const saved = await openCanvas(page, baseURL, {
+    nodes: [...sources, { ...graph.nodes[2], data: {
+      label: '街角重逢', prompt, params: { ratio: '16:9', duration: 5 },
+      prompt_reference_layout_version: 2, prompt_reference_layout: layout,
+    } }],
+    edges: sources.map((item, index) => ({ id: 'ref-' + index, source: item.id, target: 'motion', role: 'reference' })),
+  }, '?node=motion')
+  await page.route('**/api/v1/assets?*', r => r.fulfill({ json: { items, total: items.length } }))
+  await page.route('**/api/v1/models/available*', r => r.fulfill({ json: { models: [localVideoModel] } }))
+  await page.reload()
+  const order = () => saved().edges.filter(edge => edge.target === 'motion' && edge.role === 'reference')
+    .map(edge => saved().nodes.find(n => n.id === edge.source)?.data.asset_id)
+  return { saved, order, prompt, video: node(page, 'motion'), picker: page.getByRole('dialog', { name: '替换参考素材' }) }
+}
+
+test('replacing a numbered prompt image keeps its slot in the saved graph and next video preflight', async ({ page, baseURL }) => {
+  const { saved, video, picker, order, prompt } = await openNumberedReferences(page, baseURL!)
+  const checks: unknown[] = []
+  await page.route('**/canvas/preview', route => {
+    checks.push({ order: order(), prompt: saved().nodes.find(n => n.id === 'motion')?.data.prompt })
+    return route.fulfill({ status: 422, json: { detail: '只核对参考图顺序' } })
+  })
+  await page.setViewportSize({ width: 375, height: 667 })
+  await video.getByRole('button', { name: '替换参考图 原角色' }).click()
+  await expect(picker.locator('b')).toContainText('参考 1 · 原角色')
+  await expect(picker.getByRole('button', { name: '街头背景' })).toHaveAccessibleDescription('参考 2')
+  await page.setViewportSize({ width: 568, height: 320 })
+  const search = picker.getByRole('textbox', { name: '搜索项目素材' })
+  await search.fill('新角色')
+  await search.press('ArrowDown')
+  const replacement = picker.getByRole('button', { name: '新角色' })
+  await expect(replacement).toBeFocused()
+  await expect(replacement).toBeInViewport({ ratio: 0.99 })
+  await page.keyboard.press('Enter')
+  await video.getByRole('button', { name: '生成视频', exact: true }).click()
+  const next = ['scene-3', 'scene-1', 'scene-2']
+  await expect.poll(() => checks).toEqual([{ order: next, prompt }])
+  expect(saved().edges.map(edge => edge.id)).toEqual(['ref-0', 'ref-1', 'ref-2'])
+  const inline = video.locator('.sf-node-inline-reference')
+  await expect(inline).toHaveText(['1新角色', '2街头背景', '3手提包'])
+  await page.keyboard.press('Control+z')
+  await expect.poll(order).toEqual(['scene-0', 'scene-1', 'scene-2'])
+  await expect(inline).toHaveText(['1原角色', '2街头背景', '3手提包'])
+  await page.keyboard.press('Control+Shift+z')
+  await expect.poll(order).toEqual(next)
+  await page.reload()
+  await expect(inline).toHaveText(['1新角色', '2街头背景', '3手提包'])
+})
+
+test('replacing one of two mentions keeps the original image connected without duplicate links', async ({ page, baseURL }) => {
+  const { video, picker, order } = await openNumberedReferences(page, baseURL!, true)
+  await video.getByRole('button', { name: '替换参考图 原角色' }).first().click()
+  await picker.getByRole('button', { name: '新角色' }).click()
+  await expect.poll(order).toEqual(['scene-0', 'scene-1', 'scene-2', 'scene-3'])
+  const inline = video.locator('.sf-node-inline-reference')
+  await expect(inline).toHaveText(['4新角色', '2街头背景', '3手提包', '1原角色'])
+  await video.getByRole('button', { name: '替换参考图 新角色' }).click()
+  await picker.getByRole('button', { name: '原角色' }).click()
+  await expect.poll(order).toEqual(['scene-0', 'scene-1', 'scene-2'])
+  await expect(inline).toHaveText(['1原角色', '2街头背景', '3手提包', '1原角色'])
+})
+
+test('the reference picker keeps the last result and search accessible across rotation and a short screen', async ({ page, baseURL }, testInfo) => {
+  await page.setViewportSize({ width: 1366, height: 768 })
+  await openCanvas(page, baseURL!, withFrameAndReference(), '?node=motion')
+  const items = Array.from({ length: 15 }, (_, index) => ({
+    id: 'scene-' + index, type: 'image', title: '站台参考 ' + (index + 1), project_id: project.id,
+    url: '/comic-styles/hong-kong-cinema.webp?scene=' + index,
+  }))
+  await page.route('**/api/v1/assets?*', r => r.fulfill({ json: { items, total: items.length } }))
+  await page.reload()
+  const video = node(page, 'motion')
+  await video.getByRole('button', { name: '放大参考图片 coat' }).hover()
+  await video.getByRole('button', { name: '引用素材 coat 到提示词' }).click()
+  await video.getByRole('button', { name: '替换参考图 coat' }).click()
+  const picker = page.getByRole('dialog', { name: '替换参考素材' })
+  const search = picker.getByRole('textbox', { name: '搜索项目素材' })
+  await expect(search).toBeFocused()
+  await expect(page.getByRole('img', { name: '预览 coat' })).toHaveCount(0)
+  await search.fill('站台')
+  const last = picker.getByRole('button', { name: '站台参考 15' })
+  await search.press('ArrowUp')
+  await expect(last).toBeFocused()
+  for (const [width, height] of [[1366, 768], [375, 667], [568, 320], [320, 568]]) {
+    await page.setViewportSize({ width, height })
+    await expect(picker).toBeInViewport({ ratio: 0.99, timeout: 2000 })
+    await expect(search).toHaveValue('站台')
+    await expect(last).toBeInViewport({ ratio: 0.99, timeout: 2000 })
+    await picker.getByRole('button', { name: '关闭参考素材选择器' }).click({ trial: true })
+    await page.screenshot({ path: testInfo.outputPath('picker-' + width + '.png'), animations: 'disabled' })
+  }
+  await page.keyboard.press('Escape')
+  await expect(picker).toHaveCount(0)
+  await expect(video.getByRole('textbox', { name: '视频提示词' })).toBeFocused()
+  await expect(video.getByRole('button', { name: '替换参考图 coat' })).toBeVisible()
+})
+
+test('switching a prompt reference to and from a frame keeps the exact first and last frame roles', async ({ page, baseURL }) => {
+  const initial = structuredClone(withFrameAndReference())
+  initial.nodes![1].data.asset_id = 'scene-0'
+  const saved = await openCanvas(page, baseURL!, initial, '?node=motion')
+  const items = ['原首帧', '新参考'].map((title, index) => ({
+    id: 'scene-' + index, type: 'image', title, project_id: project.id,
+    url: '/comic-styles/hong-kong-cinema.webp?scene=' + index,
+  }))
+  await page.route('**/api/v1/assets?*', r => r.fulfill({ json: { items, total: items.length } }))
+  await page.reload()
+  const video = node(page, 'motion')
+  await video.getByRole('button', { name: '放大参考图片 coat' }).hover()
+  await video.getByRole('button', { name: '引用素材 coat 到提示词' }).click()
+  for (const [from, to, assetId] of [['coat', '原首帧', 'scene-0'], ['原首帧', '新参考', 'scene-1']]) {
+    await video.getByRole('button', { name: '替换参考图 ' + from }).click()
+    const picker = page.getByRole('dialog', { name: '替换参考素材' })
+    await picker.getByRole('button', { name: to, exact: true }).click()
+    await expect.poll(() => saved().nodes.find(item => item.id === 'motion')?.data.prompt_reference_layout)
+      .toMatchObject([{ assetId }])
+    const target = saved().edges.filter(edge => edge.target === 'motion')
+    expect(target.find(edge => edge.id === 'first-frame')?.role).toBe('first_frame')
+    expect(target.find(edge => edge.id === 'end')?.role).toBe('tail_frame')
+    expect(target.filter(edge => edge.role === 'reference')).toHaveLength(assetId === 'scene-0' ? 0 : 1)
+  }
 })
 
 test('the asset mention menu follows the editor, keeps the selected option visible and does not cover the prompt', async ({ page, baseURL }) => {
@@ -4580,6 +5506,35 @@ test('image tools leave the upload and prompt buttons usable near the top of a t
   await image.getByRole('button', { name: '放大提示词编辑' }).click({ trial: true })
 })
 
+for (const width of [768, 844, 915]) {
+  test('landscape image editing leaves the preview and reference upload clear at ' + width, async ({ page, baseURL }, testInfo) => {
+    await page.setViewportSize({ width, height: 414 })
+    const image = node(page, 'keyframe')
+    if (width === 844) {
+      await openCanvas(page, baseURL!, { nodes: [graph.nodes[1]], edges: [], viewport: { x: -55, y: 102, zoom: 0.43 } })
+      await image.click()
+    } else {
+      await openCanvas(page, baseURL!, {}, '?node=keyframe')
+    }
+    const preview = image.locator('.sf-node-preview')
+    const tools = image.getByRole('toolbar', { name: '图片工具' })
+    const editor = image.locator('.sf-node-composer')
+    await expect(editor).toBeInViewport({ ratio: 0.99 })
+    await expect.poll(async () => {
+      const [picture, bar, prompt] = await Promise.all([preview.boundingBox(), tools.boundingBox(), editor.boundingBox()])
+      return !!(picture && bar && prompt && picture.width > 150 &&
+        picture.x + picture.width < prompt.x && bar.x + bar.width < prompt.x &&
+        bar.y + bar.height <= picture.y)
+    }).toBe(true)
+    await page.screenshot({ path: testInfo.outputPath('landscape-image-' + width + '.png'), animations: 'disabled' })
+    await image.getByRole('button', { name: '上传参考素材' }).click({ trial: true })
+    await editor.locator('.sf-node-composer-send').click({ trial: true })
+    await tools.getByRole('button', { name: '全屏预览' }).click({ trial: true })
+    await tools.getByRole('button', { name: '更多操作' }).click()
+    await expect(page.getByRole('menu', { name: '更多操作' }).getByText('编辑元素')).toBeVisible()
+  })
+}
+
 test('the enlarged prompt fits between the node rail and canvas edge on a tablet', async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 920, height: 680 })
   await openCanvas(page, baseURL!, {}, '?node=motion')
@@ -4792,6 +5747,88 @@ test('discarding canvas recovery needs confirmation and leaves the saved graph a
   await expect(draft).toHaveCount(0)
   expect(writes).toEqual([])
   expect(saved().nodes[0].data.prompt).toBe(graph.nodes[0].data.prompt)
+})
+
+for (const editor of ['fullscreen text', 'fullscreen note', 'inline note']) {
+  test('canvas recovery preserves ' + editor + ' on reload before leaving the editor', async ({ page, baseURL }) => {
+    const story = editor === 'fullscreen text'
+    const id = story ? 'story' : 'note'
+    const saved = await openCanvas(page, baseURL!, story ? {} : {
+      nodes: [{ id, type: 'note', position: { x: 120, y: 60 }, data: { label: '返修清单', note_text: '第一镜返修' } }],
+      edges: [], viewport: { x: 150, y: 130, zoom: 1 },
+    }, '?node=' + id)
+    const submissions = observeSubmissions(page)
+    const original = saved().nodes[0]
+    const writes: number[] = []
+    let offline = true
+    page.on('dialog', dialog => dialog.accept())
+    await page.route('**/api/v1/projects/canvas-night/canvas*', route => {
+      if (route.request().method() !== 'PUT') return route.fallback()
+      if (offline) return route.fulfill({ status: 503, json: { detail: '暂时无法保存' } })
+      writes.push(route.request().postDataJSON().revision)
+      return route.fallback()
+    })
+    const card = node(page, id)
+    if (editor === 'inline note') await card.locator('.sf-note-text').dblclick()
+    else await card.getByRole('button', { name: story ? '全屏显示' : '放大注释' }).click()
+    const input = editor === 'inline note' ? card.locator('textarea.sf-note-text')
+      : page.getByRole('dialog', { name: /全屏编辑/ }).getByRole('textbox')
+    const latest = (story ? '她收起伞，把信塞进他的口袋。\n'.repeat(20) : '') + '最后一镜，停在十字路口。'
+    await input.fill(latest)
+    await page.reload()
+    const draft = page.getByRole('dialog', { name: '发现未保存的画布' })
+    await expect(draft).toContainText('最后一镜，停在十字路口。')
+    expect(saved().nodes[0]).toEqual(original)
+    if (story) {
+      await page.setViewportSize({ width: 414, height: 320 })
+      const text = draft.getByLabel('草稿中改动的文字')
+      await expect(text).toBeInViewport({ ratio: 0.99 })
+      await text.press('End')
+      await expect.poll(() => text.evaluate(el => el.scrollTop)).toBeGreaterThan(0)
+      await expect(draft.getByText(/草稿仅在当前标签页暂存/)).toBeInViewport({ ratio: 0.99 })
+      await expect(draft.getByRole('button', { name: '恢复草稿' })).toBeInViewport({ ratio: 0.99 })
+    }
+    offline = false
+    await draft.getByRole('button', { name: '恢复草稿' }).click()
+    await expect.poll(() => saved().nodes[0].data[story ? 'prompt' : 'note_text']).toBe(latest)
+    expect(writes).toEqual([1])
+    expect(submissions).toEqual([])
+  })
+}
+
+test('fullscreen text skips duplicate background saves but keeps edits made while the previous save is pending', async ({ page, baseURL }) => {
+  const saved = await openCanvas(page, baseURL!, {}, '?node=story')
+  const writes: string[] = []
+  let release!: () => void
+  const hold = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/api/v1/projects/canvas-night/canvas*', async route => {
+    if (route.request().method() === 'PUT') {
+      writes.push(route.request().postDataJSON().nodes[0].data.prompt)
+      if (writes.length === 1) await hold
+    }
+    await route.fallback()
+  })
+  const switchTabs = () => page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    document.dispatchEvent(new Event('visibilitychange'))
+    Reflect.deleteProperty(document, 'visibilityState')
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await node(page, 'story').getByRole('button', { name: '全屏显示' }).click()
+  const input = page.getByRole('dialog', { name: /全屏编辑/ }).getByRole('textbox')
+  try {
+    await input.fill('她收起伞。')
+    await switchTabs()
+    await expect.poll(() => writes).toEqual(['她收起伞。'])
+    await switchTabs()
+    await input.fill('她收起伞，把信塞进口袋。')
+    await switchTabs()
+  } finally {
+    release()
+  }
+  await expect.poll(() => saved().nodes[0].data.prompt).toBe('她收起伞，把信塞进口袋。')
+  expect(writes).toEqual(['她收起伞。', '她收起伞，把信塞进口袋。'])
+  await expect(input).toHaveValue('她收起伞，把信塞进口袋。')
 })
 
 test('canvas recovery includes the last keystroke before the rich prompt debounce', async ({ page, baseURL }) => {
@@ -5070,6 +6107,31 @@ test.describe('mobile canvas', () => {
     await video.getByRole('button', { name: '断开尾帧 end' }).tap()
     await expect(video.getByRole('button', { name: '上传尾帧' })).toBeVisible()
     await expect.poll(() => saved().edges.map(edge => edge.id)).toEqual(['description', 'first-frame', 'coat'])
+  })
+
+  test('library filters, the result grid and selected items stay reachable on rotation', async ({ page, baseURL }) => {
+    await page.setViewportSize({ width: 320, height: 568 })
+    await openLibraryGrid(page, baseURL!)
+    const cards = page.getByRole('option')
+    await cards.first().tap()
+    await cards.nth(1).tap()
+    const add = page.getByRole('button', { name: '添加 2 个' })
+    for (const viewport of [{ width: 320, height: 568 }, { width: 568, height: 320 }]) {
+      await page.setViewportSize(viewport)
+      await expect(cards.nth(1)).toBeInViewport({ ratio: 0.99 })
+      await expect(page.getByRole('tab', { name: '道具' })).toBeInViewport({ ratio: 0.99 })
+      await expect(page.getByRole('group', { name: '已选素材' })).toBeInViewport({ ratio: 0.99 })
+      await expect(add).toBeInViewport({ ratio: 0.99 })
+    }
+    await cards.last().scrollIntoViewIfNeeded()
+    await expect(cards.last()).toBeInViewport({ ratio: 0.99 })
+    await expect(page.getByRole('searchbox', { name: '搜索素材' })).toBeInViewport({ ratio: 0.99 })
+    await expect(page.getByRole('tab', { name: '当前项目' })).toBeInViewport({ ratio: 0.99 })
+    await page.getByRole('tab', { name: '图片' }).tap()
+    await expect(cards.first()).toBeInViewport({ ratio: 0.99 })
+    await expect(cards.first()).toHaveAttribute('aria-selected', 'true')
+    await add.tap()
+    await expect(page.locator('[data-canvas-node-id]')).toHaveCount(2)
   })
 
   test('library selection stays removable and can be added on a small screen', async ({ page, baseURL }) => {

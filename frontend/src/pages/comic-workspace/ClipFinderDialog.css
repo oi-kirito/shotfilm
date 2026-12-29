@@ -1,0 +1,142 @@
+.sf-modal:has(.sh-finder) {
+  min-width: 0;
+  max-height: min(700px, calc(100dvh - 38px));
+}
+.sf-modal:has(.sh-finder) .sf-modal-body {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  padding: 14px 18px 0;
+}
+.sh-finder {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  gap: 10px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.sh-find-search {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border: 1px solid var(--border);
+  padding: 0 12px;
+  border-radius: 10px;
+  background: #101014;
+  color: var(--muted);
+  flex: none;
+}
+.sh-find-search:focus-within { border-color: var(--accent); color: var(--accent-2); }
+.sh-find-search input {
+  flex: 1;
+  min-width: 0;
+  height: 38px;
+  font: inherit;
+  font-size: 14px;
+  color: var(--text);
+  background: transparent;
+  outline: none;
+  border: none;
+  padding: 0;
+}
+.sh-find-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.sh-find-filters button, .sh-find-clear, .sh-find-empty button {
+  font: inherit;
+  color: var(--text-2);
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+.sh-find-filters button {
+  background: #202025;
+  border: 1px solid transparent;
+  padding: 5px 9px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.sh-find-filters button span { font-variant-numeric: tabular-nums; margin-left: 3px; opacity: .8; }
+.sh-find-filters button[aria-pressed=true] { background: #302750; border-color: #65559a; color: #e1d9ff; }
+.sh-find-filters button:hover { border-color: var(--accent); }
+.sh-find-meta { display: flex; justify-content: space-between; align-items: center; gap: 6px; color: var(--muted); }
+.sh-find-meta > :first-child { flex: none; }
+.sh-find-render {
+  flex: none; min-height: 32px; padding: 4px 10px; color: #e6dcff; background: #332957;
+  border-radius: 8px; border: 1px solid #7860b7; cursor: pointer; font: inherit;
+}
+.sh-find-render:hover:not(:disabled) { background: #453669; }
+.sh-find-render:disabled { cursor: default; opacity: .6; }
+.sh-find-copy[data-compact] { display: none; }
+.sh-finder.is-failed .sh-find-jump { padding-block: 10px; }
+.sh-find-list { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding-bottom: 8px; }
+.sh-find-row { display: flex; align-items: stretch; border-top: 1px solid var(--border-soft); }
+.sh-find-row:has([aria-current=true]) { background: rgba(140, 110, 255, .105); }
+.sh-find-row:has(:checked) { background: rgba(140, 110, 255, .16); }
+.sh-find-row:hover { background: rgba(180, 168, 228, .12); }
+.sh-find-row label, .sh-find-foot label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.sh-find-row label { padding-inline: 9px; }
+.sh-find-foot input, .sh-find-row input { accent-color: var(--accent); cursor: pointer; width: 15px; height: 15px; margin: 0; }
+.sh-find-jump {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  padding: 11px 6px;
+  font: inherit;
+  text-align: left;
+}
+.sh-find-jump:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sh-find-jump strong { font-size: 15px; font-variant-numeric: tabular-nums; min-width: 2ch; }
+.sh-find-jump[aria-current=true] strong, .sh-find-empty button { color: var(--accent-2); }
+.sh-find-caption { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.sh-find-title { display: flex; align-items: baseline; gap: 8px; }
+.sh-find-title b, .sh-find-copy { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; min-width: 0; }
+.sh-find-title b { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.sh-find-title span { margin-left: auto; flex: none; }
+.sh-find-title .is-active { color: var(--accent-2); }
+.sh-find-title .is-failed { color: #ff9a9f; }
+.sh-pv-foot button.sh-pv-failure { color: #ffaaaa; }
+.sh-find-failure { white-space: normal; overflow-wrap: anywhere; line-height: 1.55; color: #ffb1af; }
+.sh-find-failure span { display: block; margin-top: 2px; color: var(--text-2); }
+.sh-find-retry { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 5px 3px 10px; }
+.sh-find-retry button { font: inherit; background: transparent; color: var(--accent-2); border: none; padding: 4px; cursor: pointer; }
+.sh-find-title .is-ready { color: #83d6b2; }
+.sh-find-copy em { margin-right: 8px; font-style: normal; color: #ecc18c; }
+.sh-find-empty { display: grid; justify-items: center; gap: 12px; padding: 28px 0; }
+.sh-find-foot { width: 100%; display: flex; align-items: center; gap: 14px; font-size: 13px; white-space: nowrap; }
+.sh-find-clear:disabled { cursor: default; color: var(--muted); opacity: .6; }
+.sh-find-foot .sf-btn { margin-left: auto; }
+@media (max-width: 560px), (max-height: 480px) {
+  .sf-mask:has(.sh-finder) { padding: 8px; grid-template-columns: minmax(0, 1fr); }
+  .sf-modal:has(.sh-finder) { max-height: calc(100dvh - 16px); }
+  .sf-modal:has(.sh-finder) :is(.sf-modal-head, .sf-modal-foot) { padding: 10px 12px; }
+  .sf-modal:has(.sh-finder) .sf-modal-body { padding: 10px 12px 0; }
+  .sh-find-foot { font-size: 12px; gap: 9px; }
+  .sh-find-foot .sf-btn { padding-inline: 8px; font-size: 12px; min-width: 0; }
+  .sh-find-filters { gap: 4px; }
+  .sh-find-filters button { padding: 6px 7px; }
+  .sh-find-row label { padding-inline: 7px; }
+  .sh-find-jump { gap: 7px; padding-inline: 3px; }
+  .sh-find-meta { font-size: 11px; }
+}
+@media (max-height: 480px) {
+  .sh-finder { gap: 6px; }
+  .sh-find-search input { height: 29px; }
+  .sh-find-filters { flex-wrap: nowrap; overflow-x: auto; flex: none; }
+  .sh-find-empty { padding: 6px; gap: 4px; }
+  .sf-modal:has(.sh-finder) :is(.sf-modal-head, .sf-modal-foot) { padding-block: 5px; }
+  .sf-modal:has(.sh-finder) .sf-modal-body { padding-top: 6px; }
+  .sh-finder.is-failed .sh-find-jump { padding-block: 4px; }
+  .sh-finder.is-failed .sh-find-caption { gap: 2px; }
+  .sh-finder.is-failed .sh-find-list { padding-bottom: 2px; }
+  .sh-finder.is-failed .sh-find-meta { min-height: 32px; }
+  .sh-finder.is-failed .sh-find-filters button { padding-block: 4px; }
+  .sh-find-list { scrollbar-width: thin; }
+  .sh-find-meta { flex: none; }
+}

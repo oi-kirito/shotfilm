@@ -54,7 +54,9 @@ def effective_look(asset, clip, episode_index: int | None = None) -> tuple[dict 
         return None, None
     look = resolve_look(asset, look_map(clip).get(str(getattr(asset, "id", ""))))
     if look:
-        return look, None
+        # 手选可以跨集。只取与所选图绑定的规划，不能把本集默认造型的衣服写回去。
+        plans = normalize_plans(getattr(asset, "look_plans", None))
+        return look, _bound_plan(plans, look["id"], episode_index)
     plan = plan_for_episode(asset, episode_index)
     if plan:
         return resolve_look(asset, {"look": plan.get("look_id") or ""}), plan
@@ -112,11 +114,31 @@ def with_look(clip, asset_id: str, look: dict | None) -> dict | None:
     return mapping or None
 
 
+async def pinned_character_clip_ids(session, asset, *, episode_id: str | None = None) -> set[str]:
+    """分镜指定的角色独立于片段引用清单，换装时也要覆盖这些片段。"""
+    from sqlalchemy import select
+    from app.models import ProjectFragment
+
+    stmt = select(ProjectFragment.clip_id, ProjectFragment.character_asset_ids).where(
+        ProjectFragment.project_id == asset.project_id, ProjectFragment.clip_id.is_not(None),
+    )
+    if episode_id is not None:
+        stmt = stmt.where(ProjectFragment.episode_id == episode_id)
+    return {cid for cid, ids in await session.execute(stmt) if asset.id in (ids or [])}
+
+
+def visual_reference_ids(clip, members=()) -> set[str]:
+    refs = {str(x) for x in (getattr(clip, "referenced_asset_ids", None) or [])}
+    for member in members:
+        refs.update(getattr(member, "character_asset_ids", None) or ())
+    return refs
+
+
 def look_switched(cur_clip, prev_clip, assets, cur_episode: int | None = None,
-                  prev_episode: int | None = None) -> list[str]:
+                  prev_episode: int | None = None, *, shared: set[str] | None = None) -> list[str]:
     """两段都出场的角色里，用的形象不一样的那些（返回名字）。"""
-    shared = {str(x) for x in (getattr(cur_clip, "referenced_asset_ids", None) or [])} & {
-        str(x) for x in (getattr(prev_clip, "referenced_asset_ids", None) or [])}
+    if shared is None:
+        shared = visual_reference_ids(cur_clip) & visual_reference_ids(prev_clip)
     names = []
     for asset in assets or []:
         if str(getattr(asset, "id", "")) not in shared or getattr(asset, "kind", "") != "character":
@@ -190,6 +212,11 @@ def _stage_at(plans: list[dict], episode_index: int | None) -> dict | None:
     return min(plans, key=lambda p: (p.get("from_episode") or 1))
 
 
+def _bound_plan(plans: list[dict], look_id: str, episode_index: int | None) -> dict | None:
+    matches = [p for p in plans if p.get("look_id") == look_id]
+    return (_stage_at(matches, episode_index) or matches[0]) if matches else None
+
+
 def merge_plans(old, new) -> list[dict] | None:
     """重新分析时：按名字（label）保留已经出过图的绑定，其余用新的。少于两套等于没有规划。"""
     fresh = normalize_plans(new)
@@ -215,9 +242,9 @@ def voice_plan(asset, clip, episode_index: int | None = None) -> dict | None:
     if entry:
         look = resolve_look(asset, entry)
         if look:
-            matches = [p for p in plans if p.get("look_id") == look["id"]]
-            if matches:
-                return _stage_at(matches, episode_index) or matches[0]
+            plan = _bound_plan(plans, look["id"], episode_index)
+            if plan:
+                return plan
     return _stage_at(plans, episode_index)
 
 

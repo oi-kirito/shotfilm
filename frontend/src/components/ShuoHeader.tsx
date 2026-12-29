@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { FolderOpen, LayoutGrid } from 'lucide-react'
+import { CircleUserRound, FolderOpen, LayoutGrid, SlidersHorizontal } from 'lucide-react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../lib/store'
 import { ApiError, get } from '../lib/api'
@@ -263,14 +263,14 @@ export default function ShuoHeader() {
         {/* 原来旁边还有一个「+」，打开的是同一个页面，重复入口已去掉 */}
         <div className="sh-pts">
           <button type="button" title="打开设置里的「服务与模型」：渠道、API Key、ComfyUI 机器和状态" onClick={() => openSettings('models')}>
-            <span className="ic">◎</span>模型服务
+            <SlidersHorizontal size={14} aria-hidden />模型服务
           </button>
         </div>
         {/* 任务中心：点铃铛弹出面板（进行中 / 失败 / 已完成），不再跳转页面 */}
         <TaskBell feed={feed} />
-        <button type="button" className="sh-member" title={user?.nickname ? `账号 · ${user.nickname}` : '账号与资料'}
+        <button type="button" className="sh-member" aria-label="账号" title={user?.nickname ? `账号 · ${user.nickname}` : '账号与资料'}
           onClick={() => openSettings('account')}>
-          <span className="ic">⚇</span>账号
+          <CircleUserRound size={15} aria-hidden /><span>账号</span>
         </button>
       </div>
     </header>

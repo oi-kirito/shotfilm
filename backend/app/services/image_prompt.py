@@ -39,6 +39,12 @@ _SCENE_FIXTURE = re.compile(
     r"(门|窗|帘|墙|柱|梯|桌|椅|凳|台|柜|架|床|榻|灶|炉|沙发|吧台|招牌|货架|栏杆|水槽)$"
 )
 
+# 只移除句首画幅标记。标记后同一句的服装、空间、材质仍是出图依据。
+_FRAMING_PREFIX = re.compile(
+    r"(?:^|(?<=[。；;\n]))\s*\d{1,2}\s*[:：比]\s*\d{1,2}\s*[横竖]?屏?"
+    r"(?:构图|画幅|画面)\s*[，,：:。；;]?"
+)
+
 # 三视图：左侧 30% 头部特写 + 右侧 70% 三个全身（正 / 严格 90° 左视 / 后视）。
 _CHARACTER = {
     "lead": "【主体】",
@@ -178,6 +184,21 @@ def strip_scene_people(text: str, names: Iterable[str] = ()) -> str:
     return out
 
 
+def _strip_scene_props(text: str, reserved: list[str]) -> str:
+    """保留道具之前的空间描述，连同道具一起去掉同句后续的细节（如「天线弯折」）。"""
+    kept = []
+    for sentence in re.split(r"[。；;\n]", text):
+        clauses = []
+        for clause in _SCENE_CLAUSE_RE.findall(sentence):
+            if any(name in clause for name in reserved):
+                break
+            clauses.append(clause)
+        part = "".join(clauses).strip().rstrip("，,、")
+        if part:
+            kept.append(part)
+    return "。".join(kept)
+
+
 TEMPLATES = {"character": _CHARACTER, "scene": _SCENE, "prop": _PROP}
 
 # 项目风格没配负向词时的兜底清单（沿用模板里原来那套，别让约束段一条负向都没有）。
@@ -315,19 +336,21 @@ _NEGATIVE_CLASH = {
 
 def _negative_list(negative: str, kind: str, style: str = "", medium: str = "") -> str:
     """约束段末尾的负向清单：项目风格的负向词优先，没配就退回兜底那套。"""
-    text = (negative or "").strip() or DEFAULT_NEGATIVE.get(kind, DEFAULT_NEGATIVE["prop"])
-    if not (negative or "").strip() and any(
+    custom = (negative or "").strip()
+    text = custom or DEFAULT_NEGATIVE.get(kind, DEFAULT_NEGATIVE["prop"])
+    illustrated = medium in (MEDIUM_2D, MEDIUM_2D_PAINT, MEDIUM_3D) or any(
         word in style for word in ("动漫", "日漫", "国漫", "动画", "赛璐璐", "卡通", "三维", "3D", "3d", "厚涂")
-    ):
+    )
+    if not custom and illustrated:
         # 只调整默认清单；用户明确配置的负向词不擅自覆盖。
         text = "，".join(
             word for word in text.split("，") if word not in ("卡通", "动漫", "三维渲染感")
         )
-    if not (negative or "").strip() and medium in (MEDIUM_PHYSICAL, MEDIUM_3D_REAL):
+    if not custom and medium in (MEDIUM_PHYSICAL, MEDIUM_3D_REAL):
         # 打磨11：自定义的定格 / 写实三维风格没配负向词时，兜底清单里补上「不要真人照片」，去掉和媒介打架的词
         clash = ("卡通", "动漫", "三维渲染感", "塑料皮肤", "塑料质感")
         text = "，".join(["真人照片", "真人演员", *(w for w in text.split("，") if w and w not in clash)])
-    if (negative or "").strip():
+    if custom:
         # 打磨12：预设负向词里和出图模板本身打架的几条去掉 —— 港片「无菌感棚拍光线」、黑色电影「平淡光线」撞上设定板的
         # 「均匀中性棚拍光」；港片「空旷街道」撞上场景图的「无人空镜」。只影响素材出图，视频提示词不经过这里。
         clash = _NEGATIVE_CLASH.get(kind, ())
@@ -441,9 +464,10 @@ def build_asset_image_prompt(
         text = re.split(r"[；;]\s*性格[:：]", text)[0].strip().rstrip("。；; ")
     # 描述里自带的「9:16竖构图」这类画幅说明会和模板固定的 16:9 设定板打架（实测场景描述
     # 开头写着竖构图、出来的却是横图），画幅由模板统一决定，这里去掉
-    text = re.sub(r"(?:^|(?<=[。；;\n]))\s*\d{1,2}\s*[:：比]\s*\d{1,2}\s*[横竖]?(?:构图|画幅|画面)[^。；;\n]*[。；;]?", "", text).strip()
+    text = _FRAMING_PREFIX.sub("", text).strip()
     if not text:
         return ""
+    reserved_note = ""
     if kind == "scene":
         # 场景必须空镜：描述里提到人的从句直接删掉 —— 只加负面词不够，模型会照着
         # 描述把人画出来（实测「周围聚集着静止的人群剪影」→ 图里就是一排人影）。
@@ -455,11 +479,8 @@ def build_asset_image_prompt(
             if name and name in text and not _SCENE_FIXTURE.search(name)
         ]
         if reserved:
-            text = "。".join(
-                clause for clause in re.split(r"[。；;\n]", text)
-                if not any(name in clause for name in reserved)
-            ).strip()
-            text += "。【独立道具留位】不画" + "、".join(reserved) + "，保留其摆放空间；道具将在后续按独立设定图加入。"
+            text = _strip_scene_props(text, reserved) or name.strip() or "道具所在的空置空间"
+            reserved_note = "【独立道具留位】不画" + "、".join(reserved) + "，保留其摆放空间；道具将在后续按独立设定图加入。"
     _bookish = any(word in name for word in ("日记", "笔记", "账本", "本子", "册", "卷轴", "牌匾", "匾额", "书信", "古籍")) or (
         "书" in name and not any(word in name for word in ("书架", "书桌", "书柜", "书店", "书房", "书包")))
     if kind == "prop" and (_bookish or any(word in name + text for word in ("信封", "请柬", "信纸", "纸条", "邀请函"))):
@@ -467,7 +488,7 @@ def build_asset_image_prompt(
         text += "。纸面与封面保持空白，不生成汉字、字母、数字、印章文字或仿文字笔画；保留纸张颜色、折痕、封口与边角磨损。"
     if prompt_profile == "muse":
         return _muse_asset_prompt(
-            kind, text, name=name, style=style, negative=negative,
+            kind, text, name=name, style=style, negative=negative, reserved_note=reserved_note,
             style_reference=style_reference,
         )
     lead, rest = _split_lead(text)
@@ -488,6 +509,8 @@ def build_asset_image_prompt(
     lines = [f"{tpl['lead']}{subject}"]
     if rest:
         lines.append(f"{tpl['detail']}{rest}")
+    if reserved_note:
+        lines.append(reserved_note)
     style_lock = _lock_for(medium, kind)
     # 11-25 P9：写实角色出的是定妆设定板，「电影剧照」会把模型往有场景、有情绪的画面带
     if kind == "character" and medium == MEDIUM_LIVE:
@@ -505,6 +528,8 @@ def build_asset_image_prompt(
     if puppet:
         negative_text = _with_puppet_negative(negative_text)
     for head, body in tpl["blocks"]:
+        if not negative_text:
+            body = body.replace("避免{negative}。", "")
         if puppet and head == "【角色还原】":
             # 「必须保持描述中的…肤质」对人偶是往写实皮肤拉，换成人偶自己的面部材质
             body = body.replace("肤质", "人偶面部材质")
@@ -521,11 +546,13 @@ def _with_puppet_negative(text: str) -> str:
 
 def _muse_asset_prompt(
     kind: str, text: str, *, name: str, style: str, negative: str,
-    style_reference: bool,
+    style_reference: bool, reserved_note: str = "",
 ) -> str:
     """Keep the existing sheet layout so downstream portrait crops stay valid."""
     subject = f"{name}：{text}" if kind == "prop" and name else text
     lines = [f"【主体】{subject}"]
+    if reserved_note:
+        lines.append(reserved_note)
     if kind == "character":
         lines.append(
             "【构图】16:9角色设定板。左侧约30%为正面头部特写，完整显示发型与领口；"
@@ -574,7 +601,9 @@ def _muse_asset_prompt(
             "【参考图】如有随附图片，只用于保持当前主体的身份与外观，构图按上述要求。"
         )
     lines.append("【画面】仅生成图片，不添加说明文字、标签、水印或界面。")
-    muse_negative = _with_puppet_negative(negative.strip()) if muse_puppet else negative.strip()
+    muse_negative = _negative_list(negative, kind, muse_style, medium)
+    if muse_puppet:
+        muse_negative = _with_puppet_negative(muse_negative)
     if muse_negative:
         lines.append(f"【排除】{muse_negative}。")
     return "\n".join(lines)

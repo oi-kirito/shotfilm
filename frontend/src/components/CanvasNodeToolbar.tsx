@@ -205,7 +205,10 @@ export default function CanvasNodeToolbar({ nodeId, generationBusy, canGenerate,
       widths.set(element.dataset.tbKey || '', element.offsetWidth + 2)
     })
     const fixed = (widths.get('more') || 64) + (widths.get('sep') || 12) + (widths.get('fullscreen') || 36) + 14
-    const limit = Math.max(220, bounds.width - leftInset - 16)
+    // 横屏的右侧留给编辑器。工具按预览列宽折叠，避免压住上传和展开按钮。
+    const sidePanel = node.querySelector<HTMLElement>('.sf-node-composer[data-side]')
+    const rightEdge = bounds.right - 16 - (sidePanel ? sidePanel.offsetWidth + 10 : 0)
+    const limit = Math.max(fixed, rightEdge - bounds.left - leftInset)
     let total = fixed + PRIMARY_ITEMS.reduce((sum, item) => sum + (widths.get(item.key) || 70), 0)
     const nextHidden = new Set<ItemKey>()
     for (const key of COLLAPSE_ORDER) {
@@ -218,7 +221,7 @@ export default function CanvasNodeToolbar({ nodeId, generationBusy, canGenerate,
     const height = 42
     const gapAbove = 40
     const centerX = nodeRect.left + nodeRect.width / 2
-    const left = Math.max(bounds.left + leftInset, Math.min(centerX - total / 2, bounds.right - 16 - total))
+    const left = Math.max(bounds.left + leftInset, Math.min(centerX - total / 2, rightEdge - total))
     setDx(Math.round((left - (centerX - total / 2)) * inverse))
     const aboveRect = { left, right: left + total, top: nodeRect.top - gapAbove - height, bottom: nodeRect.top - gapAbove }
     // 下方有提示词面板时，翻转会挡住上传和展开按钮。节点靠上时贴住可用区域上沿。
@@ -252,6 +255,8 @@ export default function CanvasNodeToolbar({ nodeId, generationBusy, canGenerate,
     if (!shell) return
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => place())
     observer?.observe(shell)
+    const composer = rootRef.current?.closest('[data-canvas-node-id]')?.querySelector('.sf-node-composer')
+    if (composer) observer?.observe(composer)
     shell.addEventListener('sf-canvas-viewport-change', place)
     window.addEventListener('resize', place)
     return () => {

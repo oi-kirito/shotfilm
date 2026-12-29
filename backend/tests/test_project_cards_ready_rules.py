@@ -45,10 +45,10 @@ def _sql(stmt) -> str:
 @pytest.mark.asyncio
 async def test_comic_cards_ready_rules_in_sql():
     session = _Session(
-        [("p1", 5, 1, 2, 2)],
+        [("p1", 5, 1, 2, 2, 3)],
         [("p1", 1)],
         [("p1", 4, 0)],
-        [("p1", 2, 2)],
+        [("p1", 2, 2, 0)],
     )
     cards = await _comic_cards(session, [SimpleNamespace(id="p1", config_json={})])
     assert cards["p1"]["voice_ready"] == 2

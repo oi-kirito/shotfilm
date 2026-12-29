@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Check, Film, FolderOpen, Image as ImageIcon, Music, Search, Upload } from 'lucide-react'
 import Modal from './Modal'
 import { get, thumbUrl, videoUrl } from '../lib/api'
@@ -134,6 +134,8 @@ export default function CanvasAssetPicker({
   const seq = useRef(0)
   const [composing, setComposing] = useState(false)
   const searchInput = useRef<HTMLInputElement>(null)
+  const results = useRef<HTMLDivElement>(null)
+  const [focusedCard, setFocusedCard] = useState('')
   const pickedBar = useRef<HTMLDivElement>(null)
   const previousCount = useRef(0)
   const settingFilter = filter === 'character' || filter === 'scene' || filter === 'prop'
@@ -312,6 +314,32 @@ export default function CanvasAssetPicker({
 
   const filtered = Boolean(q) || Boolean(filter)
   const hasMore = !settingFilter && nextOffset > 0 && nextOffset < total
+  const tabStop = cards.some(card => card.key === focusedCard) ? focusedCard : cards[0]?.key
+
+  useEffect(() => {
+    if (results.current) results.current.scrollTop = 0
+    setFocusedCard('')
+  }, [scope, filter, q])
+
+  // 网格只有一个 Tab 停靠点，翻到下一页或旋转屏幕后按实际列数移动。
+  function navigateCards(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    const grid = event.currentTarget.parentElement
+    if (!grid || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const columns = getComputedStyle(grid).gridTemplateColumns.split(' ').length
+    if (event.key === 'ArrowUp' && index < columns) {
+      searchInput.current?.focus()
+      return
+    }
+    const next = {
+      ArrowLeft: index - 1, ArrowRight: index + 1,
+      ArrowUp: index - columns, ArrowDown: index + columns,
+      Home: 0, End: cards.length - 1,
+    }[event.key] ?? index
+    const target = grid.children[Math.max(0, Math.min(cards.length - 1, next))]
+    if (target instanceof HTMLElement) target.focus()
+  }
 
   function renderEmpty() {
     if (error) {
@@ -371,7 +399,7 @@ export default function CanvasAssetPicker({
     <Modal
       open
       title="从素材库添加"
-      sub="选好后一次放到画布中间，可以多选；添加后 Ctrl+Z 一步撤回"
+      sub="可多选，添加后 Ctrl+Z 一步撤回"
       width={940}
       onClose={onClose}
       footer={
@@ -430,7 +458,8 @@ export default function CanvasAssetPicker({
             <Search size={14} />
             <input
               ref={searchInput}
-              autoFocus
+              type="search"
+              autoFocus={!window.matchMedia?.('(pointer: coarse)').matches}
               value={query}
               maxLength={60}
               placeholder={settingFilter ? '搜索名称、别名、描述或提示词' : '搜索名称或提示词'}
@@ -442,7 +471,14 @@ export default function CanvasAssetPicker({
                 setQ(event.currentTarget.value.trim())
               }}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !composing && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                if (composing || event.nativeEvent.isComposing || event.keyCode === 229) return
+                if (event.key === 'Escape' && query) {
+                  event.preventDefault()
+                  clearSearch()
+                } else if (event.key === 'ArrowDown' && !loading && q === query.trim() && cards.length) {
+                  event.preventDefault()
+                  results.current?.querySelector<HTMLButtonElement>('[role="option"]')?.focus()
+                } else if (event.key === 'Enter') {
                   event.preventDefault()
                   setQ(query.trim())
                 }
@@ -475,7 +511,7 @@ export default function CanvasAssetPicker({
           {/* 打磨16：灰掉的原因以前只在悬停提示里 */}
           {scope === 'all' ? <span className="sh-alp-types-note">角色 / 场景 / 道具只在「当前项目」里能选</span> : null}
         </div>
-        <div className="sh-alp-body" aria-busy={loading}>
+        <div className="sh-alp-body" ref={results} aria-busy={loading}>
           {loading ? (
             <div className="sh-alp-grid" aria-hidden="true">
               {Array.from({ length: 10 }, (_, index) => <div key={index} className="sh-alp-card is-skeleton"><div className="sh-alp-thumb" /><div className="sh-alp-meta"><i /><i /></div></div>)}
@@ -484,7 +520,7 @@ export default function CanvasAssetPicker({
             <>
               {cards.length === 0 ? <div className="sh-alp-empty-sub">已加载的素材中没有可添加的图片、视频或音频。</div> : (
               <div className="sh-alp-grid" role="listbox" aria-multiselectable="true" aria-label="素材">
-                {cards.map((card) => {
+                {cards.map((card, index) => {
                   const on = Boolean(pickedKey(card))
                   const used = Boolean(card.assetId && onCanvasAssetIds.has(card.assetId))
                   const size = card.width && card.height ? `${card.width}×${card.height}` : ''
@@ -495,6 +531,9 @@ export default function CanvasAssetPicker({
                       key={card.key}
                       type="button"
                       role="option"
+                      tabIndex={card.key === tabStop ? 0 : -1}
+                      onFocus={() => setFocusedCard(card.key)}
+                      onKeyDown={event => navigateCards(event, index)}
                       aria-selected={on}
                       className={`sh-alp-card${on ? ' on' : ''}`}
                       title={`${card.name}\n${card.sourceLabel}${used ? '\n已在画布上（还可以再添加一份）' : ''}`}

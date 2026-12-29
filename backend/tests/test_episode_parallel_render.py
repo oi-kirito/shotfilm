@@ -354,6 +354,73 @@ async def test_same_scene_cut_does_not_wait_for_unfinished_predecessor(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("gap_status", ["pending", "stale", "failed", "rendering"])
+async def test_selected_only_starts_each_disjoint_range_without_the_missing_neighbour(monkeypatch, gap_status):
+    pairs = [clip(i, mode="auto") for i in range(1, 6)]
+    session = Session([c for c, _ in pairs], [f for _, f in pairs])
+    session.clips[2].video_status = gap_status
+    if gap_status != "pending":
+        session.clips[2].video_url = "/old.mp4"
+        session.clips[2].last_frame_url = "/old.jpg"
+    created = setup_scheduler(monkeypatch, session, dependencies={"c2", "c4", "c5"})
+    ctx = context(session, fragment_ids=["f2", "f4", "f5"], follow_chain=False, allow_independent_start=True)
+
+    await schedule(ctx)
+    assert [c.payload["fragment_ids"] for c in created] == [["f2"]]
+    assert created[0].payload["skip_previous_frame"] is True
+    created[0].status = "succeeded"
+    session.clips[1].video_status, session.clips[1].video_url = "ready", "/2.mp4"
+    out = await schedule(ctx)
+    assert out.status == "awaiting_poll"
+    assert [c.payload["fragment_ids"] for c in created] == [["f2"], ["f4"]]
+    assert created[1].payload["skip_previous_frame"] is True
+    assert ctx.task.result["render_scope_ids"] == ["f2", "f4", "f5"]
+
+    # 04 是 05 的已选前段。不能因允许独立起步而在 04 失败后绕过它。
+    created[1].status, created[1].error = "failed", "upstream failed"
+    out = await schedule(ctx)
+    assert out.status == "failed" and ctx.task.result["blocked_clip_ids"] == ["c5"]
+    assert len(created) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow,ready,tail,submitted", [
+    (False, False, None, False),
+    (True, True, None, False),
+    (True, True, "https://test.invalid/2.jpg", True),
+])
+async def test_selected_only_keeps_opt_in_and_ready_tail_checks(monkeypatch, allow, ready, tail, submitted):
+    pairs = [clip(1, ready=True), clip(2, ready=ready), clip(3, mode="auto")]
+    session = Session([c for c, _ in pairs], [f for _, f in pairs])
+    session.clips[1].last_frame_url = tail
+    created = setup_scheduler(monkeypatch, session, dependencies={"c3"})
+    ctx = context(session, fragment_ids=["f1", "f3"], follow_chain=False, allow_independent_start=allow)
+    await schedule(ctx)
+    if submitted:
+        assert [c.payload["fragment_ids"] for c in created] == [["f3"]]
+        assert "skip_previous_frame" not in created[0].payload
+    else:
+        assert not created and ctx.task.result["blocked_clip_ids"] == ["c3"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [
+    {"follow_chain": False},
+    {"allow_independent_start": True},
+    {"allow_independent_start": True, "follow_chain": True},
+])
+async def test_resuming_a_scope_requires_both_flags_to_start_another_range(monkeypatch, settings):
+    pairs = [clip(1, ready=True), clip(2), clip(3, mode="auto")]
+    session = Session([c for c, _ in pairs], [f for _, f in pairs])
+    created = setup_scheduler(monkeypatch, session, dependencies={"c3"})
+    ctx = context(session, fragment_ids=["f1", "f3"], **settings)
+    ctx.task.result["render_scope_ids"] = ["f1", "f3"]
+    out = await schedule(ctx)
+    assert out.status == "failed"
+    assert not created and ctx.task.result["blocked_clip_ids"] == ["c3"]
+
+
+@pytest.mark.asyncio
 async def test_modified_selection_keeps_intervening_shots_in_serial_scope(monkeypatch):
     pairs = [clip(i) for i in range(1, 4)]
     session = Session([p[0] for p in pairs], [p[1] for p in pairs])

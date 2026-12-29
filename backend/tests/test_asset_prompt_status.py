@@ -262,7 +262,8 @@ async def test_replacing_image_invalidates_dependent_frames_only_on_change(
     asset = _asset()
     invalidated = []
 
-    async def invalidate(session, item):
+    async def invalidate(session, item, *, previous):
+        assert previous.image_url == "/static/done.png"
         invalidated.append(item.id)
 
     monkeypatch.setattr(projects, "invalidate_asset_visuals", invalidate)

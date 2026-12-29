@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { ProjectAsset } from './types'
-import { clipMentionNames, matchMentionImages, unlinkClipAsset } from './clipMentions'
+import { clipMentionIds, clipMentionNames, matchMentionImages, unlinkClipAsset } from './clipMentions'
 
 const assets = [
   { id: 'lin', name: '林老头', aliases: ['老林', '店主'] },
@@ -24,6 +24,12 @@ it('口播内容不参与图片解绑，正式名重复时避免按素材顺序�
   expect(clipMentionNames([another, ...assets]).get('林老头')).toBeNull()
   expect(clipMentionNames([...assets, another]).get('林伯')).toBe(another)
   expect(clipMentionNames([...assets, { ...another, name: '老林' }]).get('老林')?.id).toBe('other-lin')
+})
+
+it('添加时去重按实际素材判断，口播里的名字不占图位', () => {
+  expect([...clipMentionIds('@林老头土屋堂屋 @店主 <d>联系@老林</d> 阿梅[creative-asset:other]', assets)])
+    .toEqual(['room', 'other'])
+  expect([...clipMentionIds('@老林 老名字[creative-asset:lin] @林老头', assets)]).toEqual(['lin'])
 })
 
 it('移除只在参考图列表里绑定的图不改正文', () => {

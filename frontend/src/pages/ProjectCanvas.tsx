@@ -109,6 +109,7 @@ import { mergeWorkspaceProjection } from '../lib/workspaceProjection'
 import { CAPTION_SAFE_GAP, layoutWorkshop } from '../lib/workshopLayout'
 import { clipMentionNames, inSpokenLine, matchMentionImages } from '../lib/clipMentions'
 import { saveWorkspacePrompts, type WorkspacePromptBaseline } from '../lib/workspaceCanvasEdit'
+import { matchesNodeTask, readNodeTask, rememberNodeTask, waitForTaskPoll } from './ProjectCanvas.task'
 import type {
   Asset,
   CanvasAgentAction,
@@ -227,6 +228,36 @@ type PromptCandidate = {
   workflowId?: string
 }
 type RunPreview = CanvasPreview & { revision: number; inputRevision: number }
+type NodeRunAction = 'generate' | 'regenerate' | 'retry'
+
+/** 只列预检判定要实际执行、且不在本次选择里的节点。文本透传和复用素材不产生额外任务。 */
+function upstreamRunDetails(preview: CanvasPreview, nodes: FlowNode[], targets: string[]) {
+  const requested = new Set(targets)
+  const extra = (preview.entries || []).filter(entry => entry.action === 'run' && !requested.has(entry.node_id))
+  const count = extra.length || Math.max(0, preview.rerun_count - requested.size)
+  if (!count) return null
+  const labels = new Map(nodes.map(node => [node.id, displayNodeLabel(node.data.label)]))
+  return (
+    <div className="sf-run-upstream">
+      <strong>还会生成 {count} 个上游节点</strong>
+      <span>
+        本次共 {preview.rerun_count} 个任务
+        {preview.reuse_count > 0 && ` · 复用 ${preview.reuse_count} 个`}
+        {preview.estimated_seconds > 0 && ` · 预计 ${formatRunEstimate(preview.estimated_seconds)}`}
+      </span>
+      {extra.length > 0 && (
+        <ul aria-label="额外生成的上游节点">
+          {extra.map(entry => (
+            <li key={entry.node_id}>
+              <span>{MENU_LABEL[entry.node_type] || TYPE_LABEL[entry.node_type]}</span>
+              <span>{labels.get(entry.node_id) || entry.node_id}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
 
 function referenceWarning(preview: CanvasPreview, onReview?: () => void) {
   const warnings = preview.reference_warnings
@@ -556,6 +587,10 @@ type ProjectAssetSavePatch = {
   prompt?: string
   audio_text?: string
 }
+
+// 素材文本另存到所属工坊。只给本页实际编辑过的字段记版本，移动节点、刷新工坊和换图不回写旧值。
+type AssetEdit = { name?: symbol; description?: symbol; prompt?: symbol; customized?: boolean }
+type HistoryPoint = { snapshot: string; assetEdits: Map<string, AssetEdit> }
 
 const PROMPT_REFERENCE_LAYOUT_VERSION = 2
 const LEGACY_MEDIA_REFERENCE_RE =
@@ -974,6 +1009,7 @@ type CanvasEditorActions = {
   pendingPrompts: Set<() => void>
   optimizingId: string | null
   generationBusy: boolean
+  savingRetry: boolean
   candidate: PromptCandidate | null
   selectedNodeId: string | null
   upstream: ConnectedNode[]
@@ -1003,12 +1039,12 @@ type CanvasEditorActions = {
   discardCandidate: () => void
   selectNode: (id: string) => void
   focusNode: (id: string) => void
-  connectAsset: (assetId: string, targetId: string) => void
+  connectAsset: (assetId: string, targetId: string, replaceEdgeId?: string) => void
   removeReference: (edgeId: string, assetTitle?: string) => void
   removeNode: (id: string) => void
   expandNode: (id: string) => void
   openMedia: (src: string, title: string, kind: 'image' | 'video') => void
-  requestNodeGeneration: (id: string, regenerate?: boolean) => void
+  requestNodeGeneration: (id: string, action?: NodeRunAction) => void
   cancelNodeGeneration: (id: string) => void
   captureVideoFrame: (
     videoNodeId: string,
@@ -1321,6 +1357,7 @@ function projectAssetRunStatus(status?: string | null, hasImage = false): string
 function workspaceRunStatus(status: string | null | undefined, pendingAs: 'idle' | 'queued'): string | undefined {
   if (!status) return undefined
   if (status === 'pending') return pendingAs
+  if (status === 'requeued') return 'queued'
   if (status === 'rendering' || status === 'leased' || status === 'awaiting_poll') return 'running'
   if (status === 'failed_hard') return 'failed'
   if (status === 'ready' || status === 'stale' || status === 'framed') return 'idle'
@@ -1381,25 +1418,34 @@ function compareImage(node?: FlowNode): CompareImage[] {
 
 const TERMINAL_TASK_STATUS = new Set(['succeeded', 'failed', 'canceled'])
 
-async function waitForTask(taskId: string, onProgress?: (task: Task) => void, signal?: AbortSignal) {
+async function waitForTask(
+  taskId: string, onProgress?: (task: Task) => void, signal?: AbortSignal, onDisconnect?: () => void,
+) {
+  let failures = 0
   for (let attempt = 0; attempt < 1200; attempt += 1) {
-    const out = await api<{ task: Task }>(`/tasks/${taskId}`, { signal })
+    let out: { task: Task }
+    try {
+      out = await api(`/tasks/${taskId}`, { signal, retries: onDisconnect ? 0 : undefined })
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (!onDisconnect || !(error instanceof ApiError) ||
+        !(error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500)) throw error
+      // 只重读已提交的任务，绝不重发生成请求。回到前台或网络恢复时立即再查。
+      if (!failures) onDisconnect()
+      await waitForTaskPoll(Math.min(15000, 2000 * 2 ** Math.min(failures++, 3)), signal, true)
+      signal?.throwIfAborted()
+      continue
+    }
     signal?.throwIfAborted()
+    failures = 0
     const task = out.task
     onProgress?.(task)
+    signal?.throwIfAborted()
     if (task.status === 'succeeded') return task
     if (TERMINAL_TASK_STATUS.has(task.status)) {
       throw new Error(task.error || (task.status === 'canceled' ? '任务已取消' : '任务失败'))
     }
-    await new Promise<void>((resolve) => {
-      const finish = () => {
-        window.clearTimeout(timer)
-        signal?.removeEventListener('abort', finish)
-        resolve()
-      }
-      const timer = window.setTimeout(finish, 1500)
-      signal?.addEventListener('abort', finish)
-    })
+    await waitForTaskPoll(1500, signal)
     signal?.throwIfAborted()
   }
   throw new Error('任务等待超时，请到任务记录里查看进度')
@@ -2511,9 +2557,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     placementIndex: number
     assetId: string
     hoverAssetId: string
-    left: number
-    top: number
-    width: number
+    trigger: HTMLElement
     query: string
   } | null>(null)
   const [inlineReferencePreview, setInlineReferencePreview] = useState<ReturnType<typeof referencePreview> | null>(null)
@@ -2561,14 +2605,19 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
   const referenceTrayAssets = frameSlots.length
     ? [...references, ...frameSlots.flatMap(slot => slot.asset ? [slot.asset] : [])]
     : referenceAssets
+  const pickerSource = referencePicker && referenceTrayAssets.find(asset => asset.id === referencePicker.assetId)
+  const pickerLabels = referencePicker && new Map(references.map((asset, index) => [asset.id, '参考 ' + (index + 1)]))
+  if (pickerLabels) {
+    for (const slot of frameSlots) {
+      if (slot.asset) pickerLabels.set(slot.asset.id, railRoleLabels[slot.role])
+    }
+  }
   const referenceSignature = useMemo(() => referenceTrayAssets
     .map((asset) => `${asset.id}:${asset.url || asset.thumbnail_url || ''}`)
     .join('|') + (mentionImages.length ? JSON.stringify(mentionImages) : ''), [referenceTrayAssets, mentionImages])
   const referenceLayoutSignature = JSON.stringify(referenceLayout)
-  const referencePickerRefState = useRef(referencePicker)
   const referenceLayoutRefState = useRef(referenceLayout)
   const pendingStoredLayoutRef = useRef('')
-  referencePickerRefState.current = referencePicker
   referenceLayoutRefState.current = referenceLayout
   const storedReferenceLayout = JSON.stringify(readPromptReferenceLayout(data))
   const mentionOpen = Boolean(mention)
@@ -2685,8 +2734,54 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     }
   }, [mentionOpen])
 
+  const pickerTrigger = referencePicker?.trigger
+  useLayoutEffect(() => {
+    const panel = referencePickerRef.current
+    const field = richRef.current
+    if (!pickerTrigger || !panel || !field) return
+    const canvas = field.closest('.beef-canvas')
+    const viewport = window.visualViewport
+    // 焦点进入搜索框时软键盘会改变可见区域，重新摆位时保留查询和列表滚动。
+    const position = () => {
+      const anchor = (pickerTrigger.isConnected ? pickerTrigger : field).getBoundingClientRect()
+      const x = (viewport?.offsetLeft ?? 0) + 10
+      const y = (viewport?.offsetTop ?? 0) + 10
+      const width = Math.max(1, (viewport?.width ?? window.innerWidth) - 20)
+      const height = Math.max(1, (viewport?.height ?? window.innerHeight) - 20)
+      const panelWidth = Math.min(336, width)
+      const above = anchor.top - y - 8
+      const below = y + height - anchor.bottom - 8
+      const room = Math.max(above, below)
+      const beside = room < 220 && anchor.left - x >= panelWidth + 8
+      const left = beside ? anchor.left - panelWidth - 8 : anchor.left
+      panel.style.width = panelWidth + 'px'
+      panel.style.maxHeight = Math.min(340, height, beside ? height : Math.max(196, room)) + 'px'
+      const actualHeight = panel.offsetHeight
+      const top = beside ? anchor.top - actualHeight / 2 : above > below ? anchor.top - 8 - actualHeight : anchor.bottom + 8
+      panel.style.left = Math.max(x, Math.min(left, x + width - panelWidth)) + 'px'
+      panel.style.top = Math.max(y, Math.min(top, y + height - actualHeight)) + 'px'
+      panel.querySelector<HTMLElement>('.sf-node-ref-picker-list button:focus')?.scrollIntoView({ block: 'nearest' })
+    }
+    position()
+    const observer = new ResizeObserver(position)
+    observer.observe(panel)
+    observer.observe(field)
+    if (canvas) observer.observe(canvas)
+    canvas?.addEventListener('sf-canvas-viewport-change', position)
+    window.addEventListener('resize', position)
+    viewport?.addEventListener('resize', position)
+    viewport?.addEventListener('scroll', position)
+    return () => {
+      observer.disconnect()
+      canvas?.removeEventListener('sf-canvas-viewport-change', position)
+      window.removeEventListener('resize', position)
+      viewport?.removeEventListener('resize', position)
+      viewport?.removeEventListener('scroll', position)
+    }
+  }, [pickerTrigger])
+
   useEffect(() => {
-    if (!referencePicker) return
+    if (!pickerTrigger) return
     function closePicker(event: PointerEvent) {
       const target = event.target
       if (!(target instanceof Node)) return
@@ -2695,7 +2790,11 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
       setReferencePicker(null)
     }
     function closePickerOnEscape(event: KeyboardEvent) {
-      if (event.key === 'Escape') setReferencePicker(null)
+      if (event.key !== 'Escape' || event.isComposing) return
+      event.preventDefault()
+      event.stopPropagation()
+      setReferencePicker(null)
+      richRef.current?.focus({ preventScroll: true })
     }
     document.addEventListener('pointerdown', closePicker)
     document.addEventListener('keydown', closePickerOnEscape)
@@ -2703,7 +2802,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
       document.removeEventListener('pointerdown', closePicker)
       document.removeEventListener('keydown', closePickerOnEscape)
     }
-  }, [referencePicker])
+  }, [pickerTrigger])
 
   useEffect(() => {
     setReferencePicker(null)
@@ -2783,12 +2882,13 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
   ])
 
   useEffect(() => {
-    if (!referenceAssets.length) return
+    // 撤销或重做会同时切换连线和正文。等本地排版追上存档，避免拿上一版过滤后写回。
+    if (!referenceAssets.length || storedReferenceLayout !== referenceLayoutSignature) return
     const linkedIds = new Set(referenceAssets.map((asset) => asset.id))
     const next = referenceLayout.filter((item) => linkedIds.has(item.assetId))
-    if (JSON.stringify(next) === JSON.stringify(referenceLayout)) return
+    if (next.length === referenceLayout.length) return
     updateReferenceLayout(next)
-  }, [referenceLayout, referenceSignature])
+  }, [referenceLayout, referenceSignature, storedReferenceLayout, referenceLayoutSignature])
 
   useEffect(() => {
     if (externalRevisionRef.current === editor.promptRevision) return
@@ -3096,7 +3196,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     }
     forceRichRender.current = true
     updateDraft(next, true)
-    if (!alreadyConnected) editor.connectAsset(asset.id, id)
+    if (!alreadyConnected && !editor.referenceEdgesByNode.get(id)?.has(asset.id)) editor.connectAsset(asset.id, id)
     setMention(null)
   }
 
@@ -3109,43 +3209,40 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
     placementIndex: number,
     assetId: string,
   ) {
-    const rect = trigger.getBoundingClientRect()
-    const width = Math.min(320, Math.max(220, window.innerWidth - 24))
+    setInlineReferencePreview(null)
     setReferencePicker({
       placementIndex,
       assetId,
       hoverAssetId: '',
-      left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
-      top: Math.max(12, Math.min(rect.bottom + 8, window.innerHeight - 260)),
-      width,
+      trigger,
       query: '',
     })
   }
 
   function replacePickerReference(asset: Asset) {
-    const picker = referencePickerRefState.current
+    const picker = referencePicker
     if (!picker) return
     const layout = referenceLayoutRefState.current
     const current = layout[picker.placementIndex]
-    if (!current) {
+    if (!current || current.assetId !== picker.assetId || readOnly) {
       setReferencePicker(null)
       return
     }
     if (current.assetId !== asset.id) {
-      const edgeId =
-        editor.referenceEdgesByNode.get(id)?.get(picker.assetId) || ''
-      if (edgeId) editor.removeReference(edgeId)
-      editor.connectAsset(asset.id, id)
+      // 替换正文里的一处引用，不改变已经指定的首尾帧，也不移除其他位置仍在使用的素材。
+      const links = editor.referenceEdgesByNode.get(id)
+      const edgeId = links?.get(picker.assetId)
+      const oldLink = editor.upstream.find(item => item.edgeId === edgeId)
+      const stillUsed = layout.some((item, index) => index !== picker.placementIndex && item.assetId === current.assetId)
+      const replaceEdgeId = oldLink && !oldLink.fromPrevious && (!oldLink.role || oldLink.role === 'reference') && !stillUsed
+        ? oldLink.edgeId : undefined
+      if (!links?.has(asset.id)) editor.connectAsset(asset.id, id, replaceEdgeId)
+      else if (replaceEdgeId) editor.removeReference(replaceEdgeId)
       forceRichRender.current = true
       const nextLayout = layout.map((item, index) =>
         index === picker.placementIndex ? { ...item, assetId: asset.id } : item,
       )
-      referenceLayoutRefState.current = nextLayout
-      referencePickerRefState.current = { ...picker, assetId: asset.id }
       updateReferenceLayout(nextLayout)
-      setReferencePicker((active) =>
-        active ? { ...active, assetId: asset.id } : active,
-      )
     }
     setReferencePicker(null)
   }
@@ -3706,6 +3803,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
   }
 
   function previewInlineReference(event: ReactPointerEvent<HTMLDivElement>) {
+    if (referencePicker) return
     const button = (event.target as HTMLElement).closest<HTMLElement>(
       '[data-prompt-ref-action="open"], .sf-node-clip-mention',
     )
@@ -4041,17 +4139,25 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
             <div
               ref={referencePickerRef}
               className="sf-node-ref-picker"
-              style={{
-                left: referencePicker.left,
-                top: referencePicker.top,
-                width: referencePicker.width,
-              }}
               role="dialog"
               aria-label="替换参考素材"
               onPointerDown={(event) => event.stopPropagation()}
+              onKeyDown={event => {
+                if (event.nativeEvent.isComposing || !['ArrowDown', 'ArrowUp'].includes(event.key)) return
+                const options = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('.sf-node-ref-picker-list button')]
+                if (!options.length) return
+                event.preventDefault()
+                event.stopPropagation()
+                const index = options.indexOf(event.target as HTMLButtonElement)
+                const next = event.key === 'ArrowDown' ? index + 1 : index < 0 ? options.length - 1 : index - 1
+                if (next < 0 || next >= options.length) event.currentTarget.querySelector('input')?.focus()
+                else options[next].focus()
+              }}
             >
               <div className="sf-node-ref-picker-head">
-                <b>替换参考素材</b>
+                <b title={pickerSource?.title || undefined}>
+                  {pickerSource ? ['替换引用', pickerLabels?.get(pickerSource.id), pickerSource.title].filter(Boolean).join(' · ') : '替换参考素材'}
+                </b>
                 <button
                   type="button"
                   aria-label="关闭参考素材选择器"
@@ -4064,7 +4170,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
                 autoFocus
                 value={referencePicker.query}
                 aria-label="搜索项目素材"
-                placeholder="搜索图片或音频"
+                placeholder="搜索图片、视频或音频"
                 onChange={(event) =>
                   setReferencePicker((current) =>
                     current ? { ...current, query: event.target.value } : current,
@@ -4085,6 +4191,8 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
                       type="button"
                       key={asset.id}
                       data-asset-id={asset.id}
+                      aria-current={asset.id === referencePicker.assetId ? 'true' : undefined}
+                      aria-description={pickerLabels?.get(asset.id)}
                       className={[
                         asset.id === referencePicker.assetId ? 'is-current' : '',
                         asset.id === referencePicker.hoverAssetId &&
@@ -4136,7 +4244,12 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
                               ? '未命名视频'
                               : '未命名图片')}
                       </span>
-                      {asset.id === referencePicker.assetId ? <IconCheck size={13} /> : null}
+                      {pickerLabels?.has(asset.id) && (
+                        <small aria-hidden="true">
+                          {asset.id === referencePicker.assetId && <IconCheck size={13} />}
+                          {pickerLabels.get(asset.id)}
+                        </small>
+                      )}
                     </button>
                   ))
                 ) : (
@@ -4421,66 +4534,74 @@ function canvasRunRetryConfirm(types: Array<string | null | undefined>, sequence
   }
 }
 
-function CanvasNodeFailure({ error, failedAt, taskId, busy, onRetry }: {
+function CanvasNodeFailure({ error, failedAt, taskId, busy, savingRetry, previous, onRetry }: {
   error: string
   failedAt?: string | null
   taskId?: string | null
   busy: boolean
+  savingRetry: boolean
+  previous: boolean
   onRetry: () => void
 }) {
-  /* 上游报错多是英文或技术信息：翻成一句中文 + 下一步，原文放在悬停提示里 */
+  const [details, setDetails] = useState(false)
+  const toast = useToast()
   const explained = error ? explainFailure(error) : null
   const fix = explained?.fix?.kind === 'settings' ? explained.fix : null
-  /* q1125b：有任务编号就读任务的 result.failure（后端写好的下一步），有就优先显示 */
-  const failure = useTaskFailure(taskId)
-  const nextLine = nextStepLine(failure?.nextStep)
+  const failure = useTaskFailure(previous && !details ? null : taskId)
+  const reason = fixEntryName(failure?.reason || explained?.text || '没有记录具体原因，可以到任务中心查看')
+  const nextLine = fixEntryName(nextStepLine(failure?.nextStep))
   const when = failureTimeText(failedAt)
-  /* 打磨17：说明最多显示 4 行，超出的部分以前看不到；悬停时先给完整说明，再给原始报错 */
-  const rawTitle = error
-    ? [explained?.text || '', `原始报错：${error}`, taskId ? `任务编号：${taskId}` : ''].filter(Boolean).join('\n')
-    : undefined
+  const waiting = savingRetry ? '正在保存画布，修改内容后需重新确认' : '已有任务正在处理，请稍后再试'
+  const retry = (
+    <button type="button" className={fix ? 'sf-btn cv-node-fail-secondary' : 'sf-btn'} disabled={busy}
+      title={busy ? waiting : '按当前设置重试'} onClick={() => { setDetails(false); onRetry() }}>
+      重试
+    </button>
+  )
+  const help = fix ? <button type="button" className="sf-btn" onClick={() => {
+    setDetails(false)
+    openSettings(fix.section)
+  }}>{fix.label}</button> : !error && !failure ? (
+    <button type="button" className="sf-btn cv-node-fail-secondary" onClick={() => {
+      setDetails(false)
+      window.dispatchEvent(new CustomEvent(TASK_CENTER_EVENT, { detail: { tab: 'failed' } }))
+    }}>查看失败原因</button>
+  ) : null
+  const more = <button type="button" className="cv-node-fail-more" aria-label="查看失败详情" aria-haspopup="dialog"
+    title={[reason, nextLine].filter(Boolean).join('\n')} onClick={() => setDetails(true)}>
+    {previous ? '生成失败 · 旧结果' : '详情'} <IconChevron size={12} />
+  </button>
   return (
-    <div className="cv-node-fail nodrag" role="alert" onPointerDown={(event) => event.stopPropagation()}>
-      <b>生成失败{when ? <small className="cv-node-fail-time">{when}</small> : null}</b>
-      <p title={rawTitle}>{explained?.text ? fixEntryName(explained.text) : '节点上没有记录原因，可以直接重试，或到任务中心查看'}</p>
-      {nextLine ? <p className="cv-node-fail-next">{fixEntryName(nextLine)}</p> : null}
-      {/* 打磨16：「重试」灰掉的原因以前只写在悬停提示里，很多浏览器不显示灰按钮的悬停提示 */}
-      {busy ? <p className="cv-node-fail-why">别的内容正在生成，等它结束后才能点「重试」</p> : null}
-      {!error ? (
-        <button
-          type="button"
-          className="cv-node-fail-secondary"
-          onClick={(event) => {
-            event.stopPropagation()
-            window.dispatchEvent(new CustomEvent(TASK_CENTER_EVENT, { detail: { tab: 'failed' } }))
-          }}
-        >
-          查看失败原因
-        </button>
-      ) : null}
-      {fix ? (
-        <button
-          type="button"
-          onClick={(event) => {
-            event.stopPropagation()
-            openSettings(fix.section)
-          }}
-        >
-          {fix.label}
-        </button>
-      ) : null}
-      <button
-        type="button"
-        className={fix ? 'cv-node-fail-secondary' : undefined}
-        disabled={busy}
-        title={busy ? '已有生成任务正在进行，完成后再试' : '用同样的设置重新生成'}
-        onClick={(event) => {
-          event.stopPropagation()
-          onRetry()
-        }}
-      >
-        重试
-      </button>
+    <div className={`cv-node-fail nodrag${previous ? ' has-previous' : ''}`} role="alert"
+      onPointerDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}
+      onDoubleClick={event => event.stopPropagation()}>
+      {previous ? more : <>
+        <div className="cv-node-fail-head"><b>生成失败{when && <small className="cv-node-fail-time">{when}</small>}</b>{more}</div>
+        <p title={reason}>{reason}</p>
+        {busy ? <p className="cv-node-fail-why" role="status">{waiting}</p> : null}
+        <div className="cv-node-fail-actions">{help}{retry}</div>
+      </>}
+      {details && createPortal(
+        <Modal open title="生成失败详情" width={510} onClose={() => setDetails(false)}
+          footer={<div className="cv-failure-actions">
+            {help}
+            {retry}
+            <button type="button" className="sf-btn primary" onClick={() => setDetails(false)}>返回画布</button>
+          </div>}>
+          <div className="cv-failure-details">
+            {previous && <strong>本次生成失败，画布仍显示之前的结果。</strong>}
+            <p>{reason}{when && <small>（{when}）</small>}</p>
+            {nextLine && <p>{nextLine}</p>}
+            {busy && <p role="status">{waiting}</p>}
+            {taskId && <div className="cv-failure-task">任务编号 <code>{taskId}</code>
+              <button type="button" className="sf-btn" aria-label="复制任务编号" onClick={async () => {
+                if (await copyTextSafe(taskId)) toast.ok('已复制任务编号')
+                else toast.warn('请选中任务编号手动复制')
+              }}>复制</button>
+            </div>}
+            {error && error !== reason && <details><summary>原始报错</summary><p>{error}</p></details>}
+          </div>
+        </Modal>, document.body)}
     </div>
   )
 }
@@ -4499,6 +4620,17 @@ const NOTE_BG_COLORS: Array<[string, string]> = [
 ]
 const NOTE_FONT_MIN = 11
 const NOTE_FONT_MAX = 40
+
+// 全屏编辑和原地注释平时等完成或失焦才写回。刷新、切到后台或移交编辑权时，
+// 让画布在生成本地快照前也能取到仍在输入框里的最后一版。
+function usePendingCanvasText(changed: boolean, commit: () => void) {
+  const { pendingPrompts } = useCanvasEditor()
+  useLayoutEffect(() => {
+    if (!changed) return
+    pendingPrompts.add(commit)
+    return () => { pendingPrompts.delete(commit) }
+  }, [changed, commit, pendingPrompts])
+}
 
 function CanvasNoteCard({ id, data, selected = false }: { id: string; data: FlowData; selected?: boolean }) {
   const editor = useCanvasEditor()
@@ -4521,6 +4653,7 @@ function CanvasNoteCard({ id, data, selected = false }: { id: string; data: Flow
   const commit = () => {
     if (draft !== text) editor.updateNode(id, { note_text: draft })
   }
+  usePendingCanvasText(editing && draft !== text, commit)
   const stop = (event: { stopPropagation: () => void }) => event.stopPropagation()
   return (
     <div
@@ -4738,6 +4871,7 @@ function TextNodeFullscreen({ title, value, inline, onSave, onClose, plain = fal
   const saveDraft = useCallback(() => {
     if (draftRef.current !== value) onSave(draftRef.current)
   }, [onSave, value])
+  usePendingCanvasText(draft !== value, saveDraft)
   const finish = useCallback(() => {
     const input = inputRef.current
     if (input && inline) {
@@ -4929,6 +5063,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   const [mediaTime, setMediaTime] = useState(0)
   const [mediaDuration, setMediaDuration] = useState(0)
   const [mediaPlaying, setMediaPlaying] = useState(false)
+  const [previewPlayback, setPreviewPlayback] = useState<'ready' | 'loading' | 'failed'>('ready')
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const [audioPlaying, setAudioPlaying] = useState(false)
   const [audioTime, setAudioTime] = useState(0)
@@ -5168,15 +5303,17 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
           }
         }
       }
-      const videoEditor = card.classList.contains('sf-node-video_generation') || Boolean(card.querySelector('.sh-video-toolbar'))
-      const side = bounds.height < 460 && bounds.width - leftInset >= (textEditor ? 448 : videoEditor ? 464 : 580)
-      if (side) composer.dataset.side = videoEditor && bounds.width <= 760 ? 'compact' : ''
+      // 横屏同时保留图片或视频预览和提示词，避免展开节点栏后编辑器盖住整张图。
+      const mediaEditor = card.matches('.sf-node-video_generation, .sf-node-image_generation') ||
+        Boolean(card.querySelector('.sh-video-toolbar, .cv-tb'))
+      const side = bounds.height < 460 && bounds.width - leftInset >= (textEditor ? 448 : mediaEditor ? 464 : 580)
+      if (side) composer.dataset.side = mediaEditor && bounds.width <= 760 ? 'compact' : ''
       else composer.removeAttribute('data-side')
-      const sideWidth = textEditor ? Math.max(272, bounds.width * 0.48) : Math.max(videoEditor ? 280 : 370, bounds.width * 0.54)
+      const sideWidth = textEditor ? Math.max(272, bounds.width * 0.48) : Math.max(mediaEditor ? 280 : 370, bounds.width * 0.54)
       const preferredWidth = side ? Math.min(480, sideWidth) : textExpanded ? 820 : 560
       composer.style.width = `${Math.max(160, Math.min(preferredWidth, right - bounds.left - leftInset))}px`
       const base = composer.getBoundingClientRect()
-      const centerX = side ? (videoEditor && inView ? right - base.width : anchor.right + 26)
+      const centerX = side ? (mediaEditor && inView ? right - base.width : anchor.right + 26)
         : anchor.left + (anchor.width - base.width) / 2
       const left = inView ? Math.max(bounds.left + leftInset, Math.min(centerX, right - base.width)) : centerX
       const below = bounds.bottom - base.height - 70
@@ -5295,7 +5432,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
       observer.disconnect()
       canvas.removeEventListener('sf-canvas-viewport-change', placeControls)
     }
-  }, [selected, videoEngaged, canvasInteracting, dragging, data.outputUrl, textExpanded])
+  }, [selected, videoEngaged, canvasInteracting, dragging, data.outputUrl, textExpanded, previewPlayback])
   const sourceVideoAsset = editor.sourceVideoAssetsByNode.get(id)
   const sourceVideoEdgeId = editor.sourceVideoEdgesByNode.get(id)
   const progress = Math.max(0, Math.min(100, Number(data.run_state?.progress) || 0))
@@ -5331,8 +5468,10 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
         : data.nodeType === 'comfyui'
           ? 'ComfyUI 结果'
           : '图片'
+  // 重出失败仍可能保留旧媒体。编辑器发送也要重新预检并确认费用。
   const hasGeneratedResult =
-    ['succeeded', 'reused'].includes(storedStatus) || (isProjectAsset && Boolean(data.previewUrl))
+    ['succeeded', 'reused'].includes(storedStatus) || (isProjectAsset && Boolean(data.previewUrl)) ||
+    (status === 'failed' && Boolean(data.previewUrl || data.outputUrl || data.audioUrl))
   const generationAction = isCharacterSwap ? (hasGeneratedResult ? '重新替换角色' : '替换角色')
     : `${hasGeneratedResult ? '重新生成' : '生成'}${generationKind}`
   const sendLabel = isLocalAsset ? '完成编辑' : generationBusy ? '生成任务进行中'
@@ -5394,8 +5533,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     supportsPromptOptimization && Boolean(sourcePrompt) && data.prompt !== sourcePrompt
   const hasCurrentMedia = Boolean(data.previewUrl || data.outputUrl || data.audioUrl)
   const hasMedia = hasCurrentMedia
-  /* 素材图「需重新生成」角标：和素材设定页同一判断（lib/assetStale.ts），点了先确认再生成 */
-  const ask = useAsk()
+  const runFailure = data.run_state?.error || data.run_state?.blocking_reason
+  const failedTaskId = data.run_state?.task_id || (runFailure ? undefined : data.last_failure?.task_id)
   const isAudioMedia =
     data.nodeType === 'audio_generation' || data.asset_kind === 'audio'
   const composerWorkflows =
@@ -5468,6 +5607,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     videoPausedByUser.current = false
     setMediaDuration(0)
     setMediaTime(0)
+    setPreviewPlayback('ready')
+    setMediaPlaying(false)
     frozenFrameRef.current = ''
     setFrozenFrame('')
     setPosterFailed(false)
@@ -5529,6 +5670,11 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   async function togglePlayback() {
     const video = videoRef.current
     if (!video || canvasInteracting || dragging) return
+    // 媒体元素进入错误状态后直接 play() 不会重新取流。只重读当前预览，不重新生成。
+    if (video.error) {
+      setPreviewPlayback('loading')
+      video.load()
+    }
     videoPausedByUser.current = !video.paused
     if (video.paused) {
       if (video.ended) {
@@ -5602,6 +5748,10 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
       setVideoEngaged(true)
       videoPausedByUser.current = false
       video.muted = muted
+      if (video.error) {
+        void togglePlayback()
+        return
+      }
       if (video.paused) {
         window.dispatchEvent(
           new CustomEvent(CANVAS_VIDEO_PLAY_EVENT, { detail: id }),
@@ -6432,14 +6582,9 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
               disabled={generationBusy}
               onPointerDown={(event) => event.stopPropagation()}
               onDoubleClick={(event) => event.stopPropagation()}
-              onClick={async (event) => {
+              onClick={(event) => {
                 event.stopPropagation()
-                const ok = await ask.confirm({
-                  title: `重新生成「${data.label || '素材'}」的图片？`,
-                  body: `${data.asset_stale}。会按当前描述重新出一张，替换现在这张。`,
-                  okText: '重新生成',
-                })
-                if (ok) editor.requestNodeGeneration(id, true)
+                editor.requestNodeGeneration(id, 'regenerate')
               }}
             >
               需重新生成
@@ -6473,6 +6618,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
           {selected || videoEngaged || posterFailed ? (
             <>
               <video
+                key={data.outputUrl}
                 ref={videoRef}
                 src={videoUrl(data.outputUrl)}
                 poster={thumbUrl(data.outputUrl, 720)}
@@ -6480,7 +6626,16 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                 playsInline
                 preload="metadata"
                 onClick={clickVideo}
-                onPlay={() => setMediaPlaying(true)}
+                onPlay={event => {
+                  setMediaPlaying(true)
+                  if (event.currentTarget.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) setPreviewPlayback('loading')
+                }}
+                onCanPlay={() => setPreviewPlayback('ready')}
+                onError={event => {
+                  if (!event.currentTarget.error || event.currentTarget.error.code === 1) return
+                  setMediaPlaying(false)
+                  setPreviewPlayback('failed')
+                }}
                 onPause={() => setMediaPlaying(false)}
                 onEnded={() => {
                   setMediaPlaying(false)
@@ -6491,6 +6646,24 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   setMediaDuration(event.currentTarget.duration || 0)
                 }
               />
+              {previewPlayback !== 'ready' ? (
+                <div className="sf-node-video-time sf-node-preview-notice nodrag" onPointerDown={event => event.stopPropagation()}>
+                  {previewPlayback === 'failed' ? <>
+                    <strong role="status">预览加载失败</strong>
+                    <button type="button" aria-label="重试加载视频预览" title="重新加载已有视频，不会重新生成"
+                      onClick={event => { event.stopPropagation(); void togglePlayback() }}>
+                      <IconRefresh size={14} />
+                      <b>重载预览</b>
+                    </button>
+                    {videoUrl(data.outputUrl) !== mediaUrl(data.outputUrl) && (
+                      <button type="button" className="sf-node-original-video" onClick={event => {
+                        event.stopPropagation()
+                        editor.openMedia(mediaUrl(data.outputUrl), data.label || '视频预览', 'video')
+                      }}>查看原片</button>
+                    )}
+                  </> : <strong role="status" className="is-loading">加载视频中</strong>}
+                </div>
+              ) : (
               <div className="sf-node-video-time nodrag">
                 <button
                   type="button"
@@ -6631,6 +6804,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   </div>
                 </div>
               </div>
+              )}
               {frozenFrame && (canvasInteracting || dragging) ? (
                 <img
                   className="sf-node-video-freeze"
@@ -6772,7 +6946,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
           className={`sf-node-placeholder nowheel${status === 'running' ? ' running' : ''}`}
           style={{ aspectRatio: mediaRatio }}
         >
-          {!dynamic && !waitingForRun && (data.nodeType === 'video_generation' && status === 'idle'
+          {!dynamic && !waitingForRun && status !== 'failed' && (data.nodeType === 'video_generation' && status === 'idle'
             && !isWorkspaceProjection && !hasUpstreamText && promptSource.trim() && !promptSource.includes('<d>')
             ? <CanvasVideoDraft data={data} />
             : (
@@ -6782,7 +6956,6 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   : nodeIcon(data.nodeType, 22)}</span>
                 {data.nodeType === 'image_generation' || data.nodeType === 'video_generation' ? (
                   status === 'pending' || status === 'queued' ? <em>{statusText(status)}</em>
-                    : status === 'failed' ? null
                     : <em className="cv-empty-hint">{hasUpstreamText
                       ? data.nodeType === 'image_generation' ? '已引用上游文本，可直接生成图片' : '已引用上游文本，可直接生成视频'
                       : data.nodeType === 'video_generation' && String(data.prompt || '').trim()
@@ -6794,13 +6967,13 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                 ) : <>
                 {/* 素材节点有「生成形象图 / 场景图 / 素材图」按钮时，标题和「待生成图片」说的是同一件事，只留按钮 */}
                 {/* 11-25：没图的素材节点按类型显示图标 + 名字 + 「角色素材 · 未生成」，生成按钮只在悬停 / 选中时出现（.cv-asset-empty） */}
-                {data.nodeType === 'project_asset' && data.project_asset_id && status !== 'failed' && !RUN_ACTIVE.has(status) && status !== 'pending' && status !== 'queued' ? (
+                {data.nodeType === 'project_asset' && data.project_asset_id && !RUN_ACTIVE.has(status) && status !== 'pending' && status !== 'queued' ? (
                   <span className="cv-asset-empty-meta">
                     <b>{data.label || '未命名素材'}</b>
                     <em>{data.asset_kind === 'character' ? '角色' : data.asset_kind === 'scene' ? '场景' : '道具'}素材 · 未生成</em>
                   </span>
                 ) : null}
-                {data.nodeType === 'project_asset' && data.project_asset_id && status !== 'failed' && !RUN_ACTIVE.has(status) && status !== 'pending' && status !== 'queued' ? null : <>
+                {data.nodeType === 'project_asset' && data.project_asset_id && !RUN_ACTIVE.has(status) && status !== 'pending' && status !== 'queued' ? null : <>
                 <b>
                   {data.nodeType === 'audio_generation'
                         ? '生成音频'
@@ -6818,7 +6991,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                       : nodeSummary(data)}
                 </em>
                 </>}
-                {data.nodeType === 'project_asset' && data.project_asset_id && status !== 'failed' && !RUN_ACTIVE.has(status) ? (
+                {data.nodeType === 'project_asset' && data.project_asset_id && !RUN_ACTIVE.has(status) ? (
                   <button
                     type="button"
                     className="cv-gen-portrait nodrag"
@@ -6841,34 +7014,27 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                 </>}
             </div>
           ))}
-          {status === 'failed' && !dynamic ? (
-            <CanvasNodeFailure
-              error={String(data.run_state?.error || data.run_state?.blocking_reason || data.last_failure?.error || '')}
-              failedAt={data.run_state?.error || data.run_state?.blocking_reason ? null : data.last_failure?.failed_at}
-              taskId={data.run_state?.error ? data.run_state?.task_id : data.last_failure?.task_id || data.run_state?.task_id}
-              busy={generationBusy}
-              onRetry={() => {
-                /* 「描述图片」这类文本任务照旧直接重试 */
-                if ((data.toolbar_job as { tool?: string } | undefined)?.tool === 'describe') {
-                  emitNodeAction({ id, action: 'retry-describe' })
-                  return
-                }
-                /* G2：出图 / 出视频这类花钱的先确认；工作台同步来的视频节点在 requestNodeGeneration 里本来就会确认，不重复问 */
-                const confirm = data.workspace_id
-                  ? null
-                  : canvasNodeRetryConfirm(data.nodeType, String(data.label || TYPE_LABEL[data.nodeType] || ''))
-                if (!confirm) {
-                  editor.requestNodeGeneration(id)
-                  return
-                }
-                void ask.confirm(confirm).then((yes) => {
-                  if (yes) editor.requestNodeGeneration(id)
-                })
-              }}
-            />
-          ) : null}
         </div>
       )}
+      {/* 占位图会裁掉缩放后的操作按钮。失败提示独立于占位图，保留旧媒体时只显示一个入口。 */}
+      {!isGroup && mediaNode && status === 'failed' && !dynamic ? (
+        <CanvasNodeFailure
+          key={failedTaskId}
+          previous={hasMedia}
+          error={String(runFailure || data.last_failure?.error || '')}
+          failedAt={runFailure ? null : data.last_failure?.failed_at}
+          taskId={failedTaskId}
+          busy={generationBusy}
+          savingRetry={editor.savingRetry}
+          onRetry={() => {
+            if ((data.toolbar_job as { tool?: string } | undefined)?.tool === 'describe') {
+              emitNodeAction({ id, action: 'retry-describe' })
+              return
+            }
+            editor.requestNodeGeneration(id, 'retry')
+          }}
+        />
+      ) : null}
       {!isGroup && (hasMedia || mediaNode) && (dynamic || waitingForRun) ? (
         <div className="sf-node-generation-overlay nodrag">
           <div className="sf-node-generation-status" role="status">
@@ -7377,7 +7543,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                       if (modelAction === 'configure') return openSettings('models')
                       if (modelAction === 'retry') return void window.dispatchEvent(new Event(REFRESH_MODELS_EVENT))
                       if (modelAction === 'choose') return modelPickerRef.current?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')?.click()
-                      editor.requestNodeGeneration(id, hasGeneratedResult)
+                      editor.requestNodeGeneration(id, hasGeneratedResult ? 'regenerate' : 'generate')
                     }}
                   >
                     {isLocalAsset ? <IconCheck size={16} /> : generationBlocked ? <span className="sf-spin" />
@@ -10017,6 +10183,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   const { id = '' } = useParams<{ id: string }>()
   const { user } = useAuth()
   const draftKey = user?.id && id ? 'sf_canvas_unsaved:' + user.id + ':' + id : ''
+  const taskKey = user?.id && id ? 'sf_canvas_task:' + user.id + ':' + id : ''
   const [localDraft, setLocalDraft] = useState(() => readCanvasDraft(draftKey))
   const [draftOpen, setDraftOpen] = useState(true)
   const backedUp = useRef<ReturnType<typeof readCanvasDraft>>(null)
@@ -10089,7 +10256,10 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   }, [nodes])
   const [savedAt, setSavedAt] = useState<string | null>(null)
   const [savedCanvasSnapshot, setSavedCanvasSnapshot] = useState('')
-  const [saveError, setSaveError] = useState('')
+  const [canvasSaveError, setSaveError] = useState('')
+  const [assetSync, setAssetSync] = useState(() => new Map<string, 'pending' | 'failed'>())
+  const unsynced = [...assetSync.values()].filter(state => state === 'failed').length
+  const saveError = canvasSaveError || (unsynced ? `${unsynced} 个素材未同步到工坊，请勿刷新` : '')
   const conflictRef = useRef<ApiError | null>(null)
   const [savingBeforeLeave, setSavingBeforeLeave] = useState(false)
   const [addMenu, setAddMenu] = useState<{
@@ -10116,6 +10286,9 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   } | null>(null)
   const [previewing, setPreviewing] = useState(false)
   const [running, setRunning] = useState(false)
+  const [savingRetry, setSavingRetry] = useState(false)
+  const retryDisabled = previewing || running || savingRetry
+  const retryLabel = savingRetry ? '保存画布中…' : '重试失败项'
   const [run, setRun] = useState<CanvasRun | null>(null)
   const [runPreview, setRunPreview] = useState<RunPreview | null>(null)
   const [previewAll, setPreviewAll] = useState(false)
@@ -10224,8 +10397,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   const saveQueueRef = useRef<Promise<void> | null>(null)
   const workspacePromptBaselines = useRef(new Map<string, WorkspacePromptBaseline>())
   const savedSnapshot = useRef('')
-  const historySnapshotRef = useRef('')
-  const historyBaseRef = useRef<string | null>(null)
+  const historySnapshotRef = useRef<HistoryPoint | null>(null)
+  const historyBaseRef = useRef<HistoryPoint | null>(null)
   const historyTimer = useRef<number | null>(null)
   const agentHistoryProjectRef = useRef(id)
   /* 11-24 打磨 2：保存失败自动重试、同一轮失败只提示一次；停止后迟到的轮询结果不再把状态改回「运行中」 */
@@ -10371,7 +10544,15 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       // 历史只是辅助上下文，存储失败不影响画布操作。
     }
   }, [agentMessages, id])
-  const historyRef = useRef<{ past: string[]; future: string[] }>({ past: [], future: [] })
+  const historyRef = useRef<{ past: HistoryPoint[]; future: HistoryPoint[] }>({ past: [], future: [] })
+  const assetEdits = useRef(new Map<string, AssetEdit>())
+  function historyPoint(snapshot: string, graphNodes = liveGraphRef.current.nodes): HistoryPoint {
+    const edits = new Map<string, AssetEdit>()
+    for (const { id, data } of graphNodes) {
+      if (data.project_asset_id) edits.set(id, { ...assetEdits.current.get(id), customized: data.prompt_customized })
+    }
+    return { snapshot, assetEdits: edits }
+  }
   /* 打磨 12：节点的运行状态（生成中 / 失败 / 生成结果 asset_ids）不进撤销历史。撤销 / 重做时按 id 带回最新的，
      删掉又撤销回来的节点用这里记着的最后一次状态（以前撤销一次，所有生成结果和「生成中」都从画布上消失，要刷新才回来） */
   const runtimeStateRef = useRef(new Map<string, Pick<FlowData, 'status' | 'run_state' | 'last_failure'>>())
@@ -10381,8 +10562,9 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   const addingProjectAsset = useRef(false)
   const startingRunRef = useRef(false)
   const nodeTaskRef = useRef<{
-    projectId: string; nodeId: string; taskId: string; stopping: boolean; controller: AbortController
+    projectId: string; nodeId: string; taskId: string; stopping: boolean; restoring: boolean; controller: AbortController
   } | null>(null)
+  const restoredTaskKey = useRef('')
   const fitOnLoad = useRef(false)
   const applyingHistoryRef = useRef(false)
   const viewportRef = useRef<Viewport>(viewport)
@@ -10921,7 +11103,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     savedSnapshot.current = savedSnapshotValue
     setSavedCanvasSnapshot(savedSnapshotValue)
     if (!preserveView || replaceGraph) {
-      historySnapshotRef.current = nextSnapshot
+      assetEdits.current.clear()
+      historySnapshotRef.current = historyPoint(nextSnapshot, nextNodes)
       historyBaseRef.current = null
       historyRef.current = { past: [], future: [] }
       applyingHistoryRef.current = false
@@ -10988,7 +11171,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   const persist = useCallback((
     sourceNodes: FlowNode[] = nodes,
     sourceEdges: Edge[] = edges,
-    confirmedRevision?: number,
+    { automatic, confirmedRevision }: { automatic?: boolean; confirmedRevision?: number } = {},
   ) => {
     if (!id || !loadedRef.current) return Promise.resolve(revisionRef.current)
     /* C3：只读 / 还在确认是不是别的窗口在编辑时不往服务器存（改动留在页面上，拿到编辑权后再存） */
@@ -11003,6 +11186,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         const graphNodes = withoutCanvasRunState(sourceNodes.map(toGraphNode))
         const graphEdges = sourceEdges.map(toGraphEdge)
         const sourceSnapshot = canvasPersistenceSnapshot(graphNodes, graphEdges)
+        // 防抖或重复切后台可能排入相同内容。等上一笔落定再比较，失败或有新稿仍继续写。
+        if (automatic && sourceSnapshot === savedSnapshot.current) return revisionRef.current
         const cleanGraph = sanitizeGraphForSave(graphNodes, graphEdges)
         if (cleanGraph.nodes.length > CANVAS_SAVE_NODE_LIMIT || cleanGraph.edges.length > CANVAS_SAVE_EDGE_LIMIT) {
           /* 打磨 12：超过后端上限时不发请求（发了也是 422、一直重试），直接说清楚怎么办 */
@@ -11066,6 +11251,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     unmountedRef.current = false
     return () => {
       unmountedRef.current = true
+      // 切换画布只结束本页轮询，后台任务仍可在原标签页接续。
+      nodeTaskRef.current?.controller.abort()
       if (saveRetryTimer.current) window.clearTimeout(saveRetryTimer.current)
     }
   }, [])
@@ -11089,7 +11276,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     saveTimer.current = window.setTimeout(() => {
       saveTimer.current = null
       if (canvasIdRef.current !== scheduledFor) return
-      void persist().catch((error) => {
+      void persist(nodes, edges, { automatic: true }).catch((error) => {
         if (unmountedRef.current) return
         const status = error instanceof ApiError ? error.status : 0
         if (status === 409) return
@@ -11165,11 +11352,11 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       if (backedUp.current) storeCanvasDraft(draftKey, null)
       backedUp.current = null
       setBackupNotice('')
-    } else if (saveError && !showDraft) {
+    } else if (canvasSaveError && !showDraft) {
       const timer = window.setTimeout(backupDraft, 180)
       return () => window.clearTimeout(timer)
     }
-  }, [loaded, snapshot, savedCanvasSnapshot, localDraft, draftKey, presence.mode, saveError, showDraft, backupDraft])
+  }, [loaded, snapshot, savedCanvasSnapshot, localDraft, draftKey, presence.mode, canvasSaveError, showDraft, backupDraft])
   // 等正在写入的版本落定后再比较。用户可能在请求中途撤销，回到上一个已保存版本。
   const flushCanvas = useCallback(async () => {
     if (!loadedRef.current || presenceRef.current.readOnly) return true
@@ -11212,7 +11399,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       })
       if (!confirmed || unmountedRef.current || !conflictRef.current) return
       if (latest) {
-        await leaveStateRef.current.persist(undefined, undefined, latest.canvas.revision)
+        await leaveStateRef.current.persist(undefined, undefined, { confirmedRevision: latest.canvas.revision })
       } else {
         const before = leaveStateRef.current.snapshot
         await loadCanvas(true, true, () => before !== leaveStateRef.current.snapshot || unmountedRef.current)
@@ -11240,7 +11427,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       if (historyTimer.current) window.clearTimeout(historyTimer.current)
       historyTimer.current = null
       historyBaseRef.current = null
-      historySnapshotRef.current = leaveStateRef.current.snapshot
+      historySnapshotRef.current = historyPoint(leaveStateRef.current.snapshot)
       historyRef.current = { past: [], future: [] }
       setHistoryCounts({ undo: 0, redo: 0 })
     },
@@ -11295,19 +11482,21 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       if (document.visibilityState !== 'hidden' || !loadedRef.current) return
       backupDraft()
       const { snapshot: current, persist: save } = leaveStateRef.current
-      if (current !== savedSnapshot.current) void save().catch(() => undefined)
+      if (current !== savedSnapshot.current) void save(undefined, undefined, { automatic: true }).catch(() => undefined)
     }
     const warnUnsaved = (event: BeforeUnloadEvent) => {
       backupDraft()
       if (window.shotfilmDesktop || !loadedRef.current) return
       if (!presenceRef.current.canSave()) return
-      if (!saveQueueRef.current && leaveStateRef.current.snapshot === savedSnapshot.current) return
+      if (!projectAssetPending.current.size && !projectAssetSaving.current.size &&
+        !saveQueueRef.current && leaveStateRef.current.snapshot === savedSnapshot.current) return
       event.preventDefault()
       event.returnValue = ''
     }
     /* 打磨 12：网络恢复时立刻补存一次，不用等退避的 2→30 秒 */
     const retryOnOnline = () => {
       if (saveFailRef.current.count > 0) setSaveRetryTick((tick) => tick + 1)
+      if (projectAssetPending.current.size && presenceRef.current.canSave()) void leaveStateRef.current.flushAllProjectAssets()
     }
     document.addEventListener('visibilitychange', flushNow)
     window.addEventListener('pagehide', backupDraft)
@@ -11346,24 +11535,20 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
 
   useEffect(() => {
     if (!loaded) return
-    if (applyingHistoryRef.current) {
+    if (applyingHistoryRef.current || !historySnapshotRef.current) {
       applyingHistoryRef.current = false
-      historySnapshotRef.current = snapshot
+      historySnapshotRef.current = historyPoint(snapshot)
       return
     }
-    if (!historySnapshotRef.current) {
-      historySnapshotRef.current = snapshot
-      return
-    }
-    if (snapshot === historySnapshotRef.current) return
+    if (snapshot === historySnapshotRef.current.snapshot) return
     if (historyBaseRef.current === null) historyBaseRef.current = historySnapshotRef.current
-    historySnapshotRef.current = snapshot
+    historySnapshotRef.current = historyPoint(snapshot)
     if (historyTimer.current) window.clearTimeout(historyTimer.current)
     historyTimer.current = window.setTimeout(() => {
       const base = historyBaseRef.current
       historyBaseRef.current = null
       historyTimer.current = null
-      if (!base || base === historySnapshotRef.current) return
+      if (!base || base.snapshot === historySnapshotRef.current?.snapshot) return
       const past = [...historyRef.current.past, base].slice(-HISTORY_LIMIT)
       historyRef.current = { past, future: [] }
       setHistoryCounts({ undo: past.length, redo: 0 })
@@ -11691,13 +11876,24 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
    * C2（11-25）：替换素材图 / 配音（会同步到工坊）不进画布的撤销历史。先把还没结算的改动单独记一步，
    * 再把历史里这个节点的图一起换成新图，这次变化本身也不记一步：Ctrl+Z 不会把图换回去，也就不会和工坊对不上。
    */
-  function applyWorkshopAssetOutsideHistory(nodeId: string, asset: ProjectAsset) {
+  function applyWorkshopAssetOutsideHistory(nodeId: string, asset: ProjectAsset, imageOnly = false) {
     settleHistory()
     const live = liveGraphRef.current.nodes.find((item) => item.id === nodeId)
-    if (!live) return
-    const merged = mergeProjectAssetNodeData(live, asset)
+    if (!live || live.data.project_asset_id !== asset.id) return
+    const merge = (item: FlowNode) => {
+      if (item.id !== nodeId || item.data.project_asset_id !== asset.id) return item
+      if (!imageOnly) return mergeProjectAssetNodeData(item, asset)
+      // 生成期间还可以修改下一版文案。只接收本次结果，不用迟到的工坊快照替换编辑器。
+      return { ...item, data: {
+        ...item.data, asset_id: asset.asset_id || undefined, asset_url: asset.image_url || undefined,
+        previewUrl: asset.image_url || undefined, ref_urls: asset.ref_urls,
+        status: projectAssetRunStatus(asset.status, !!asset.image_url), asset_stale: assetImageStale(asset)?.text,
+        last_failure: undefined,
+      } }
+    }
+    const merged = merge(live)
     const fields = workshopMediaFields(toGraphNode(merged).data as unknown as Record<string, unknown>)
-    const rewrite = (value: string) => rewriteHistoryNodeMedia(value, nodeId, fields)
+    const rewrite = (point: HistoryPoint) => ({ ...point, snapshot: rewriteHistoryNodeMedia(point.snapshot, nodeId, fields) })
     historyRef.current = {
       past: historyRef.current.past.map(rewrite),
       future: historyRef.current.future.map(rewrite),
@@ -11705,7 +11901,18 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     if (canvasPersistenceSnapshot([toGraphNode(live)], []) !== canvasPersistenceSnapshot([toGraphNode(merged)], [])) {
       applyingHistoryRef.current = true
     }
-    setNodes((current) => current.map((item) => (item.id === nodeId ? mergeProjectAssetNodeData(item, asset) : item)))
+    setNodes((current) => current.map(merge))
+  }
+
+  // 画布布局和工坊素材分别保存。不能让布局的成功响应清掉还在等待重试的素材。
+  function markAssetSync(nodeId: string, state?: 'pending' | 'failed') {
+    setAssetSync(current => {
+      if (current.get(nodeId) === state) return current
+      const next = new Map(current)
+      if (state) next.set(nodeId, state)
+      else next.delete(nodeId)
+      return next
+    })
   }
 
   async function flushProjectAsset(nodeId: string): Promise<boolean> {
@@ -11722,30 +11929,38 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     projectAssetPending.current.delete(nodeId)
     const node = nodes.find((item) => item.id === nodeId)
     const assetId = String(node?.data.project_asset_id || '')
-    if (!assetId) return false
+    if (!assetId) {
+      markAssetSync(nodeId)
+      return false
+    }
     const save = (async () => {
       try {
         const out = await patch<{ asset: ProjectAsset }>(
           `/projects/${String(node?.data.asset_project_id || id)}/assets/${assetId}`,
           body,
         )
-        // 下一次提交会取走 pending。先合并再映射 name → label，避免上一条响应冲掉正在输入的名字。
-        const latest = { ...out.asset, ...projectAssetPending.current.get(nodeId) }
+        // 后续编辑和撤销已经在画布上了。旧请求不能覆盖它们，尤其不能把“恢复自动稿”的空串当正文。
+        if (projectAssetPending.current.has(nodeId)) return true
+        const latest = out.asset
         setNodes(current => current.map(item =>
           item.id === nodeId && item.data.project_asset_id === assetId ? mergeProjectAssetNodeData(item, latest) : item,
         ))
         setProjectAssets(current => current.map(item => item.id === assetId ? latest : item))
+        markAssetSync(nodeId)
         return true
       } catch (error) {
+        if (!liveGraphRef.current.nodes.some(item => item.id === nodeId && item.data.project_asset_id === assetId)) return false
         toast.err((error as Error).message)
         projectAssetPending.current.set(nodeId, { ...body, ...projectAssetPending.current.get(nodeId) })
+        markAssetSync(nodeId, 'failed')
         return false
       } finally {
         projectAssetSaving.current.delete(nodeId)
       }
     })()
     projectAssetSaving.current.set(nodeId, save)
-    return save
+    // 请求期间又编辑或撤销过，发起生成前也要等最新一笔落库。
+    return await save && flushProjectAsset(nodeId)
   }
 
   async function flushAllProjectAssets() {
@@ -11766,8 +11981,19 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     updateNode(nodeId, {
       ...fields,
       ...(name !== undefined ? { label: name } : {}),
+      ...(changes.prompt !== undefined ? { prompt_customized: !!changes.prompt.trim() } : {}),
     } as Partial<FlowData>)
     if (!node.data.project_asset_id) return
+    const versions = { ...assetEdits.current.get(nodeId) }
+    for (const field of ['name', 'description', 'prompt'] as const) {
+      if (changes[field] !== undefined) versions[field] = Symbol()
+    }
+    assetEdits.current.set(nodeId, versions)
+    queueProjectAssetSave(nodeId, changes)
+  }
+
+  function queueProjectAssetSave(nodeId: string, changes: ProjectAssetSavePatch) {
+    markAssetSync(nodeId, 'pending')
     const pending = {
       ...(projectAssetPending.current.get(nodeId) || {}),
       ...changes,
@@ -12345,6 +12571,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         if (timer) window.clearTimeout(timer)
         projectAssetTimers.current.delete(removedId)
         projectAssetPending.current.delete(removedId)
+        markAssetSync(removedId)
       }
       setNodes((current) => current.filter((item) => !owned.has(item.id)))
       setEdges((current) => current.filter((edge) => !owned.has(edge.source) && !owned.has(edge.target)))
@@ -12380,6 +12607,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       if (timer) window.clearTimeout(timer)
       projectAssetTimers.current.delete(nodeId)
       projectAssetPending.current.delete(nodeId)
+      markAssetSync(nodeId)
     }
     if (projectAssetId) {
       try {
@@ -13059,7 +13287,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
      * 「整理」单独记成一步：先把整理前的画布压进撤销栈，再让历史记录跳过这次变化，
      * 不和前后的编辑合并（也不受 360ms 防抖影响），Ctrl+Z 一步撤回
      */
-    const tidyPast = [...historyRef.current.past, snapshot].slice(-HISTORY_LIMIT)
+    const tidyPast = [...historyRef.current.past, historyPoint(snapshot)].slice(-HISTORY_LIMIT)
     historyRef.current = { past: tidyPast, future: [] }
     setHistoryCounts({ undo: tidyPast.length, redo: 0 })
     applyingHistoryRef.current = true
@@ -13371,7 +13599,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     return { added, skipped, detail }
   }
 
-  function connectAsset(assetId: string, targetId: string) {
+  function connectAsset(assetId: string, targetId: string, replaceEdgeId?: string) {
     const target = nodes.find((node) => node.id === targetId)
     if (
       !target ||
@@ -13382,110 +13610,49 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       return
     }
     const asset = assets.find((item) => item.id === assetId)
-    const canvasSource = nodes.find(
-      (node) =>
-        canvasNodeFallbackAsset(node)?.id === assetId ||
-        node.data.asset_id === assetId,
+    const existing = asset ? findAssetNode(nodes, assetId) : nodes.find(
+      node => canvasNodeFallbackAsset(node)?.id === assetId || node.data.asset_id === assetId,
     )
-    const sourceKind =
-      asset?.type || (canvasSource ? canvasNodeFallbackAsset(canvasSource)?.type : '')
-    const role =
-      nodeUsesV2VWorkflow(target.data, comfyWorkflows) && sourceKind === 'video'
-        ? 'source_video'
-        : 'reference'
-    if (canvasSource && !asset) {
-      setEdges((current) => {
-        const existingEdge = current.find(
-          (edge) => edge.source === canvasSource.id && edge.target === targetId,
-        )
-        if (existingEdge) {
-          return current.map((edge) =>
-            edge.id === existingEdge.id
-              ? { ...edge, data: { ...edge.data, role } }
-              : edge,
-          ).filter(
-            (edge) =>
-              role !== 'source_video' ||
-              edge.id === existingEdge.id ||
-              !(edge.target === targetId && edge.data?.role === 'source_video'),
-          )
-        }
-        const withoutOldSource =
-          role === 'source_video'
-            ? current.filter(
-                (edge) =>
-                  !(
-                    edge.target === targetId &&
-                    edge.data?.role === 'source_video'
-                  ),
-              )
-            : current
-        return addEdge(
-          {
-            id: `e-${createId().slice(0, 8)}`,
-            source: canvasSource.id,
-            target: targetId,
-            sourceHandle: 'out',
-            targetHandle: 'in',
-            type: 'default',
-            data: { role },
-            style: { stroke: '#596576', strokeWidth: 1.35 },
-          },
-          withoutOldSource,
-        )
-      })
-      return
-    }
-    if (!asset) return
-    const existing = findAssetNode(nodes, assetId)
-    const assetNode = existing ?? mediaNodeForAsset(asset, '项目素材')
-    const assetNodeId = assetNode.id
-    if (existing) {
+    const source = existing ?? (asset && mediaNodeForAsset(asset, '项目素材'))
+    if (!source) return
+    const sourceKind = asset?.type || canvasNodeFallbackAsset(source)?.type
+    const role = nodeUsesV2VWorkflow(target.data, comfyWorkflows) && sourceKind === 'video'
+      ? 'source_video' : 'reference'
+    if (replaceEdgeId) settleHistory()
+    if (!existing) {
+      layoutMediaNodes([source], target.position, true)
+      setNodes(current => [...current, source])
+    } else if (asset) {
       updateNode(existing.id, {
         label: asset.title || '项目素材',
         asset_url: asset.url || undefined,
         previewUrl: asset.url || undefined,
       })
-    } else {
-      layoutMediaNodes([assetNode], target.position, true)
-      setNodes((current) => [...current, assetNode])
     }
-    setEdges((current) => {
-      const existingEdge = current.find(
-        (edge) => edge.source === assetNodeId && edge.target === targetId,
-      )
-      if (existingEdge) {
-        return current.map((edge) =>
-          edge.id === existingEdge.id
-            ? { ...edge, data: { ...edge.data, role } }
-            : edge,
-        ).filter(
-          (edge) =>
-            role !== 'source_video' ||
-            edge.id === existingEdge.id ||
-            !(edge.target === targetId && edge.data?.role === 'source_video'),
-        )
+    setEdges(current => {
+      // 生成按直连顺序给素材编号。原位改线，避免把新图追加到末尾、挤乱其余图号。
+      const connected = current.find(edge => edge.source === source.id && edge.target === targetId)
+      const slot = connected ?? current.find(edge => edge.id === replaceEdgeId && edge.target === targetId)
+      const remaining = current.filter(edge => edge.id === slot?.id || (
+        edge.id !== replaceEdgeId &&
+        !(role === 'source_video' && edge.target === targetId && edge.data?.role === 'source_video')
+      ))
+      if (slot) {
+        return remaining.map(edge => edge.id === slot.id
+          ? { ...edge, source: source.id, data: { ...edge.data, role } }
+          : edge)
       }
-      const withoutOldSource =
-        role === 'source_video'
-          ? current.filter(
-              (edge) =>
-                !(
-                  edge.target === targetId &&
-                  edge.data?.role === 'source_video'
-                ),
-            )
-          : current
       return addEdge(
         {
           id: `e-${createId().slice(0, 8)}`,
-          source: assetNodeId,
+          source: source.id,
           target: targetId,
+          ...(!asset && { sourceHandle: 'out', targetHandle: 'in' }),
           type: 'default',
           data: { role },
           style: { stroke: '#596576', strokeWidth: 1.35 },
         },
-        withoutOldSource,
+        remaining,
       )
     })
   }
@@ -13556,9 +13723,40 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
   }
 
-  function previewIsCurrent(preview: RunPreview) {
+  function previewIsCurrent(preview: Pick<RunPreview, 'revision' | 'inputRevision'>) {
     return preview.revision === revisionRef.current && preview.inputRevision === canvasInputRevisionRef.current
       && savedSnapshot.current === leaveStateRef.current.snapshot
+  }
+
+  // 失败项重试和工作台片段重出不经过普通节点预检，同样要核对确认时的输入。
+  function retryInputs() {
+    flushPromptEdits()
+    return { inputRevision: canvasInputRevisionRef.current, snapshot: leaveStateRef.current.snapshot }
+  }
+
+  async function saveRetryInputs(confirmed: ReturnType<typeof retryInputs>) {
+    if (unmountedRef.current || canvasIdRef.current !== id || canvasReadOnlyRef.current) return null
+    if (confirmed.snapshot !== leaveStateRef.current.snapshot || confirmed.inputRevision !== canvasInputRevisionRef.current) {
+      toast.warn(STALE_PREVIEW)
+      return null
+    }
+    const { nodes, edges } = liveGraphRef.current
+    let revision: number
+    setSavingRetry(true)
+    try {
+      revision = await persist(nodes, edges)
+    } catch (error) {
+      if (!unmountedRef.current) toast.err(`画布改动还没保存上（${canvasSaveErrorText(error)}），本次未提交。保存成功后请重新确认。`)
+      return null
+    } finally {
+      setSavingRetry(false)
+    }
+    if (unmountedRef.current || canvasIdRef.current !== id || canvasReadOnlyRef.current) return null
+    if (!previewIsCurrent({ revision, inputRevision: confirmed.inputRevision })) {
+      toast.warn(STALE_PREVIEW)
+      return null
+    }
+    return revision
   }
 
   async function requestRunPreview(
@@ -13598,7 +13796,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       if (unmountedRef.current) return null
       // 预览是只读请求。慢响应既不能倒退本地版本，也不能替用户确认另一个版本的任务。
       const prepared = { ...out.preview, revision, inputRevision }
-      if (out.revision !== revision || out.preview.target_node_id !== requestedTargetId || !previewIsCurrent(prepared)) {
+      const unexpectedTarget = !targets && prepared.target_node_ids?.some(key => key !== requestedTargetId)
+      if (out.revision !== revision || prepared.target_node_id !== requestedTargetId || unexpectedTarget || !previewIsCurrent(prepared)) {
         throw new Error(STALE_PREVIEW)
       }
       return prepared
@@ -13628,13 +13827,14 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     sourceNodes: FlowNode[] = nodes,
     sourceEdges: Edge[] = edges,
     throwOnError = false,
-    forceTarget = false,
-    videoRetry?: AskOpts,
+    action?: NodeRunAction,
   ) {
     if (canvasReadOnlyRef.current) {
       notifyReadOnly()
       return false
     }
+    // 明确重试时即使更早的成功结果可复用，也要重新执行当前节点。预检和实际提交使用相同参数。
+    const forceTarget = action === 'regenerate' || action === 'retry'
     const prepared = await requestRunPreview(
       all,
       requestedTargetId,
@@ -13645,51 +13845,177 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     )
     if (!prepared) return false
     const warning = warningOptions(prepared)
-    if (warning || videoRetry) {
+    const upstream = action && upstreamRunDetails(prepared, sourceNodes, [requestedTargetId])
+    const data = sourceNodes.find(item => item.id === requestedTargetId)?.data
+    const label = data && (displayNodeLabel(data.label) || TYPE_LABEL[data.nodeType])
+    let confirm: AskOpts | null = null
+    if (action === 'retry' && data) {
+      confirm = canvasNodeRetryConfirm(data.nodeType, label || '')
+    } else if (action === 'regenerate' && data) {
+      confirm = {
+        title: label === TYPE_LABEL[data.nodeType] && MENU_LABEL[data.nodeType]
+          ? `重新生成${MENU_LABEL[data.nodeType]}？`
+          : `重新生成「${label}」？`,
+        body: upstream ? '部分上游内容需要先生成，可能产生额外费用。' : '按当前设置重新生成，复用未变化的上游素材。生成可能产生费用。',
+        okText: '重新生成',
+      }
+    } else if (upstream) {
+      confirm = {
+        title: `生成「${label || requestedTargetId}」？`,
+        body: '部分上游内容需要先生成，可能产生额外费用。',
+        okText: `生成 ${prepared.rerun_count} 个任务`,
+      }
+    }
+    if (warning || confirm) {
       const confirmed = await ask.confirm({
         title: '出片前请核对分镜', okText: '仍按当前设置生成',
-        ...videoRetry, ...warning,
+        ...confirm, ...warning,
+        danger: Boolean(upstream || warning || confirm?.danger),
+        content: upstream ? <>{warning?.content}{upstream}</> : warning?.content,
       })
       if (!confirmed) return false
     }
     return launchRun(prepared, all, throwOnError, forceTarget)
   }
 
-  // 素材和工作台片段各自提交独立任务。仅允许停止这次提交返回的任务，旧节点上可能还存着上次的编号。
-  async function waitForNodeTask(nodeId: string, submitted: Promise<{ task: Task }>, workspace = false) {
-    const active = { projectId: id, nodeId, taskId: '', stopping: false, controller: new AbortController() }
+  // 严格区分本次提交与刷新后接续的任务，旧节点的 run_state 里可能还存着上次的编号。
+  async function waitForNodeTask(node: FlowNode, submitted: Promise<{ task: Task }> | string) {
+    const nodeId = node.id
+    const restoring = typeof submitted === 'string'
+    const active = { projectId: id, nodeId, taskId: '', stopping: false, restoring, controller: new AbortController() }
     nodeTaskRef.current = active
     const { signal } = active.controller
     const current = () => !unmountedRef.current && canvasIdRef.current === id && nodeTaskRef.current === active
+    let taskId = ''
+    let lastProgress = 0
+    let mismatch = false
     try {
-      const { task } = await submitted
-      if (!current()) return false
-      active.taskId = task.id
-      if (workspace) toast.push('已开始重新生成，完成后画布会自动刷新')
-      await waitForTask(task.id, (result) => {
+      taskId = restoring ? submitted : (await submitted).task.id
+      // 提交回执可能在切换画布后才到。只给原项目留编号，不覆盖之后提交的新任务。
+      if (!current()) {
+        if (!restoring && !readNodeTask(taskKey)) rememberNodeTask(taskKey, { nodeId, taskId })
+        return false
+      }
+      if (restoring) {
+        updateNode(nodeId, { status: 'running', run_state: { status: 'running', stage: '正在同步进度' } })
+      } else {
+        active.taskId = taskId
+        rememberNodeTask(taskKey, { nodeId, taskId })
+        if (node.data.workspace_id) toast.push('已开始重新生成，完成后画布会自动刷新')
+      }
+      await waitForTask(taskId, (result) => {
+        if (restoring && !active.taskId) {
+          if (result.id !== taskId || !matchesNodeTask(result, id, node.data)) {
+            mismatch = true
+            active.controller.abort()
+            return
+          }
+          active.taskId = taskId
+        }
         if (!current() || result.status === 'canceled') {
           active.controller.abort()
           return
         }
         const status = workspaceRunStatus(result.status, 'queued') || result.status
+        lastProgress = Number(result.progress) || 0
         updateNode(nodeId, {
           status,
-          run_state: { status, task_id: task.id, progress: Number(result.progress) || 0, stage: result.stage, error: result.error },
+          run_state: { status, task_id: taskId, progress: lastProgress, stage: result.stage, error: result.error },
         })
-      }, signal)
+      }, signal, () => {
+        if (current()) updateNode(nodeId, {
+          status: 'running',
+          run_state: { status: 'running', task_id: active.taskId || null, progress: lastProgress, stage: '进度中断，正在重连' },
+        })
+      })
       return current()
     } catch (error) {
       if (!current()) return false
+      if (mismatch || (taskId && error instanceof ApiError)) {
+        updateNode(nodeId, { status: node.data.status, run_state: node.data.run_state })
+        toast.warn('无法核对原任务，请到任务中心查看进度，避免重复生成')
+        return false
+      }
       if (!signal.aborted) throw error
       updateNode(nodeId, { status: 'canceled', run_state: { status: 'canceled', task_id: active.taskId } })
       toast.push('已停止生成')
       return false
     } finally {
+      if (current() && taskId && readNodeTask(taskKey)?.taskId === taskId) rememberNodeTask(taskKey, null)
       if (nodeTaskRef.current === active) nodeTaskRef.current = null
     }
   }
 
-  async function requestNodeGeneration(nodeId: string, regenerate = false) {
+  async function followNodeTask(node: FlowNode, submitted: Promise<{ task: Task }> | string) {
+    if (!await waitForNodeTask(node, submitted)) return
+    // 任务本身已成功，刷新画面失败不应把节点标为生成失败。
+    try {
+      if (node.data.workspace_id) {
+        await loadCanvas(true)
+        if (!unmountedRef.current) toast.ok('工作台视频已更新')
+      } else {
+        await refreshGeneratedAsset(node)
+      }
+    } catch {
+      if (!unmountedRef.current) toast.warn('生成已完成，画面暂时无法刷新。请稍后查看工作台，无需重新生成')
+    }
+  }
+
+  useEffect(() => {
+    if (!taskKey || restoredTaskKey.current === taskKey || !loaded || presence.mode !== 'owner' ||
+      running || activeRunId || startingRunRef.current) return
+    restoredTaskKey.current = taskKey
+    const saved = readNodeTask(taskKey)
+    if (!saved) return
+    const node = liveGraphRef.current.nodes.find(item => item.id === saved.nodeId)
+    if (!node || !(node.data.project_asset_id || node.data.workspace_id)) {
+      rememberNodeTask(taskKey, null)
+      return
+    }
+    startingRunRef.current = true
+    setRunning(true)
+    void followNodeTask(node, saved.taskId).catch(error => {
+      if (unmountedRef.current) return
+      updateNode(node.id, { status: 'failed', run_state: {
+        status: 'failed', task_id: saved.taskId, error: (error as Error).message,
+      } })
+      toast.err(explainFailure(error).text)
+    }).finally(() => {
+      startingRunRef.current = false
+      setRunning(false)
+    })
+  }, [taskKey, loaded, presence.mode, running, activeRunId])
+
+  async function refreshGeneratedAsset(node: FlowNode) {
+    const owner = String(node.data.asset_project_id || id)
+    const [list, pool] = await Promise.all([
+      get<ListOut<ProjectAsset>>(`/projects/${owner}/assets`),
+      get<ListOut<Asset>>('/assets', { project_id: owner, limit: 200 }).catch(() => null),
+    ])
+    if (unmountedRef.current || canvasIdRef.current !== id) return
+    const live = liveGraphRef.current.nodes.find(item => item.id === node.id)
+    if (!live || live.data.project_asset_id !== node.data.project_asset_id) return
+    const result = list.items.find(item => item.id === live.data.project_asset_id)
+    if (!result?.image_url || result.status === 'failed') {
+      toast.warn('生成任务已结束，尚未拿到新图，请到任务中心查看结果')
+      return
+    }
+    mergeAssetPool(pool?.items || [])
+    if (live.data.asset_url !== node.data.asset_url && live.data.asset_url !== result.image_url) {
+      toast.warn('生成已完成，保留你刚替换的素材图。新图可在工坊中查看')
+      return
+    }
+    const edited = node.data.prompt !== live.data.prompt || node.data.description !== live.data.description
+    const asset = edited ? { ...result, status: 'pending' } : result
+    applyWorkshopAssetOutsideHistory(node.id, asset, true)
+    if (owner === id) setProjectAssets(current => current.map(item => item.id !== asset.id ? item : {
+      ...item, image_url: asset.image_url, asset_id: asset.asset_id, ref_urls: asset.ref_urls, status: asset.status,
+    }))
+    toast.ok(edited ? '新图已显示，保留了生成期间编辑的文案' : '项目素材已更新，工作台同步可见')
+  }
+
+  async function requestNodeGeneration(nodeId: string, action: NodeRunAction = 'generate') {
+    if (canvasReadOnlyRef.current) return notifyReadOnly()
     const node = nodes.find((item) => item.id === nodeId)
     if (
       !node ||
@@ -13712,7 +14038,19 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       }
       startingRunRef.current = true
       try {
+        // 素材角标和编辑器共用确认流程，避免直接替换已有的素材图。
+        const confirm = action === 'retry'
+          ? canvasNodeRetryConfirm(node.data.nodeType, node.data.label || '素材')
+          : action === 'regenerate' ? {
+              title: `重新生成「${node.data.label || '素材'}」的图片？`,
+              body: (node.data.asset_stale ? `${node.data.asset_stale}。` : '') +
+                '新图会替换画布和工作台里的当前素材图，生成可能产生费用。',
+              okText: '重新生成',
+              danger: true,
+            } : null
+        if (confirm && !await ask.confirm(confirm)) return
         if (!await flushProjectAsset(nodeId)) return
+        if (unmountedRef.current || canvasIdRef.current !== id || canvasReadOnlyRef.current) return
         const query = new URLSearchParams()
         if (node.data.model_str) query.set('model_str', node.data.model_str)
         query.set('size', String(node.data.params?.size || '2K'))
@@ -13722,9 +14060,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         const submitted = post<{ task: Task }>(
           `/projects/${String(node.data.asset_project_id || id)}/assets/${assetId}/generate?${query}`, {},
         )
-        if (!await waitForNodeTask(nodeId, submitted)) return
-        await loadCanvas(true)
-        toast.ok('项目素材已更新，工作台同步可见')
+        await followNodeTask(node, submitted)
       } catch (error) {
         updateNode(nodeId, { status: 'failed', run_state: { status: 'failed', error: (error as Error).message } })
         toast.err(explainFailure(error).text)
@@ -13765,17 +14101,18 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       }
       startingRunRef.current = true
       try {
+        const inputs = retryInputs()
         const confirmed = await ask.confirm({
           title: `重新生成「${label}」？`,
           /* 打磨 12：只出这一段。以前没带「连续生成」参数，后端按老规矩会接着把后面接这段尾帧的片段也一起出（多花云机时间、事先没说） */
           body: '只重出这一段，旧片保留到新片完成。上一段还没出片时，本段会独立开场。' +
-            '后续使用本段尾帧的片段会标为需重出，需手动生成。费用按所选模型或云机用量计算。',
+            '后续同场或使用本段尾帧的成片可能过期，需要时可单独重出。费用按所选模型或云机用量计算。',
           okText: '重新生成',
           danger: true,
         })
-        if (!confirmed) return
-        await persist(liveGraphRef.current.nodes, liveGraphRef.current.edges)
-        const currentNode = liveGraphRef.current.nodes.find((item) => item.id === nodeId) || node
+        if (!confirmed || await saveRetryInputs(inputs) === null) return
+        const currentNode = liveGraphRef.current.nodes.find((item) => item.id === nodeId)
+        if (!currentNode) return
         setRunning(true)
         patchWorkspaceNode({
           status: 'running',
@@ -13785,7 +14122,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
           `/projects/${id}/episodes/${episodeId}/render`,
           {
             fragment_ids: fragmentIds,
-            reset: false,
+            // 工作台已有可用成片时，补缺模式会直接跳过。明确重出仍保留旧片供预览。
+            reset: true,
             mode: 'video',
             /* 和工作台时间轴同口径：上一段没出好时这一段单独起步；不连带出后面的段 */
             follow_chain: false,
@@ -13795,9 +14133,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
             ratio: String(currentNode.data.params?.ratio || '9:16'),
           },
         )
-        if (!await waitForNodeTask(nodeId, submitted, true)) return
-        await loadCanvas(true)
-        toast.ok('工作台视频已更新')
+        await followNodeTask(currentNode, submitted)
       } catch (error) {
         patchWorkspaceNode({
           status: 'failed',
@@ -13815,21 +14151,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       }
       return
     }
-    let videoRetry: AskOpts | undefined
-    if (regenerate) {
-      const label = node.data.label || TYPE_LABEL[node.data.nodeType]
-      const confirm = {
-        title: label === TYPE_LABEL[node.data.nodeType] && MENU_LABEL[node.data.nodeType]
-          ? `重新生成${MENU_LABEL[node.data.nodeType]}？`
-          : `重新生成「${label}」？`,
-        body: '只重新执行当前节点，未变化的上游素材继续复用。',
-        okText: '重新生成',
-      }
-      // 重出视频等预检后把参考图提醒并入同一次确认。
-      if (node.data.nodeType === 'video_generation') videoRetry = confirm
-      else if (!await ask.confirm(confirm)) return
-    }
-    await preparePreview(false, nodeId, nodes, edges, false, regenerate, videoRetry)
+    await preparePreview(false, nodeId, nodes, edges, false, action)
   }
 
   async function launchRun(
@@ -13926,13 +14248,14 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   }
 
   async function retryFailedRun() {
-    if (!run?.id || running || startingRunRef.current) return
+    if (!run?.id || retryDisabled || startingRunRef.current) return
     if (canvasReadOnlyRef.current) {
       notifyReadOnly()
       return
     }
     /* G2（11-25）：花钱的失败项重试前先确认一次，写明其中几个出图、几个出视频；全是不花钱的就不弹。
        按最新画布数（已经删掉的节点后端会跳过，不算进去），类型以画布上现在的为准 */
+    const inputs = retryInputs()
     const live = new Map(liveGraphRef.current.nodes.map(node => [node.id, node.data]))
     const failed = (run.nodes || []).filter(node =>
       ['failed', 'blocked'].includes(node.status) || (interruptedSequence && node.status === 'canceled'))
@@ -13948,18 +14271,10 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       if (running || startingRunRef.current || canvasReadOnlyRef.current) return
     }
     startingRunRef.current = true
-    setRunning(true)
     try {
-      /* C1（11-25）：先把画布当前内容存好，后端按最新画布找失败项重试（以前用的是运行那一刻的旧快照：
-         失败后改了提示词再重试，跑的还是旧提示词）。存不上就先不重试，免得按旧内容花钱 */
-      let revision = revisionRef.current
-      try {
-        revision = await persist()
-      } catch (error) {
-        setRunning(false)
-        toast.err(`画布改动还没保存上（${canvasSaveErrorText(error)}），先不重试，免得按旧内容生成。等左上角显示「已保存」后再点一次`)
-        return
-      }
+      const revision = await saveRetryInputs(inputs)
+      if (revision === null) return
+      setRunning(true)
       const out = await post<{
         run: CanvasRun
         deduplicated?: boolean
@@ -14041,26 +14356,31 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
     const skipped = selectedNodeIds.length - pickedTargets.length
     const warning = warningOptions(prepared)
+    const upstream = upstreamRunDetails(prepared, nodes, targets)
     const canSequence = ordered.length > 1 && prepared.sequential_supported
     let sequential = false
     const confirmed = await ask.confirm({
       title: `批量生成 ${targets.length} 个节点？`,
       ...warning,
+      danger: Boolean(upstream || warning),
       body:
-        `新提交 ${prepared.rerun_count} 个任务（含上游），复用 ${prepared.reuse_count} 个。生成会调用模型、产生费用。` +
-        '默认最多同时跑 2 个，失败只影响下游。中途可点「停止」。' +
+        (upstream ? '部分上游内容需要先生成，可能产生额外费用。' :
+          `新提交 ${prepared.rerun_count} 个任务，复用 ${prepared.reuse_count} 个。` + (prepared.rerun_count ? '生成可能产生费用。' : '')) +
+        (prepared.rerun_count ? '默认最多同时跑 2 个，失败只影响下游。中途可点「停止」。' : '') +
         (skipped > 0 ? `另有 ${skipped} 个选中的节点（文本、素材、分组、工作台同步来的片段等）不参与批量生成。` : '') +
         (invalidReasons.length ? `${invalidReasons.length} 个节点还不能生成、先跳过（${invalidReasons[0]}）。` : ''),
-      content: canSequence || prepared.sequence_error ? <>
+      content: canSequence || prepared.sequence_error || upstream ? <>
+        {warning?.content}
         {canSequence ? <label className="sf-batch-sequence">
           <input type="checkbox" onChange={e => { sequential = e.currentTarget.checked }} />
           <strong>逐镜生成，失败即停</strong>
           <span>{ordered.map(node => displayNodeLabel(node.data.label) || node.id).join(' → ')}</span>
           <small>每次只跑一个任务，修好后可从失败处继续。</small>
-        </label> : <div className="sf-run-ref-warning">无法逐镜生成，{prepared.sequence_error}</div>}
-        {warning?.content}
+        </label> : prepared.sequence_error ? <div className="sf-run-ref-warning">无法逐镜生成，{prepared.sequence_error}</div> : null}
+        {upstream}
       </> : warning?.content,
-      okText: `生成 ${targets.length} 个`,
+      okText: !prepared.rerun_count ? '复用已有结果' :
+        upstream || prepared.rerun_count !== targets.length ? `生成 ${prepared.rerun_count} 个任务` : `生成 ${targets.length} 个`,
     })
     if (!confirmed) return
     await launchRun(prepared, false, false, false, targets, sequential)
@@ -14123,7 +14443,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         return
       }
       if (!active.taskId) {
-        toast.warn('任务正在提交，请稍后再停止')
+        toast.warn(active.restoring ? '正在核对原任务，请稍后再停止' : '任务正在提交，请稍后再停止')
         return
       }
       if (active.stopping || active.controller.signal.aborted) return
@@ -14327,13 +14647,13 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
     const base = historyBaseRef.current
     historyBaseRef.current = null
-    if (!base || base === historySnapshotRef.current) return
+    if (!base || base.snapshot === historySnapshotRef.current?.snapshot) return
     const past = [...historyRef.current.past, base].slice(-HISTORY_LIMIT)
     historyRef.current = { past, future: [] }
     setHistoryCounts({ undo: past.length, redo: 0 })
   }
 
-  function restoreSnapshot(value: string) {
+  function restoreSnapshot(value: string, edits?: HistoryPoint['assetEdits']) {
     const graph = JSON.parse(value) as {
       nodes: CanvasGraphNode[]
       edges: CanvasGraphEdge[]
@@ -14369,6 +14689,17 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       if (node.data.nodeType !== 'project_asset' || !assetId) return
       const before = currentById.get(node.id)
       if (!before || String(before.data.project_asset_id || '') !== assetId) return
+      const previous = assetEdits.current.get(node.id)
+      const restored = edits?.get(node.id)
+      if (restored) {
+        const changes: ProjectAssetSavePatch = {}
+        if (restored.name !== previous?.name) changes.name = node.data.label || ''
+        if (restored.description !== previous?.description) changes.description = String(node.data.description || '')
+        // 自动稿用空串解除自定义覆盖，让后端根据最新画面设定和风格重建。
+        if (restored.prompt !== previous?.prompt) changes.prompt = restored.customized === false ? '' : node.data.prompt || ''
+        assetEdits.current.set(node.id, restored)
+        if (Object.keys(changes).length) queueProjectAssetSave(node.id, changes)
+      }
       if (
         String(before.data.asset_url || '') !== String(node.data.asset_url || '') ||
         String(before.data.audio_url || '') !== String(node.data.audio_url || '')
@@ -14386,6 +14717,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
           voice_key: before.data.voice_key,
           audio_text: before.data.audio_text,
           asset_stale: before.data.asset_stale,
+          prompt_customized: restored?.customized ?? before.data.prompt_customized,
           status: before.data.status,
         },
       }
@@ -14407,17 +14739,17 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     const previous = history.past.at(-1)
     if (!previous) return
     const past = history.past.slice(0, -1)
-    const future = [...history.future, snapshot].slice(-HISTORY_LIMIT)
+    const future = [...history.future, historyPoint(snapshot)].slice(-HISTORY_LIMIT)
     historyRef.current = { past, future }
     setHistoryCounts({ undo: past.length, redo: future.length })
-    restoreSnapshot(previous)
+    restoreSnapshot(previous.snapshot, previous.assetEdits)
   }
 
   function restoreLocalDraft() {
     if (!localDraft || !presenceRef.current.canSave() || localDraft.revision !== revisionRef.current ||
       snapshot !== savedSnapshot.current || conflictRef.current) return
     settleHistory()
-    const past = [...historyRef.current.past, snapshot].slice(-HISTORY_LIMIT)
+    const past = [...historyRef.current.past, historyPoint(snapshot)].slice(-HISTORY_LIMIT)
     historyRef.current = { past, future: [] }
     setHistoryCounts({ undo: past.length, redo: 0 })
     restoreSnapshot(localDraft.snapshot)
@@ -14431,10 +14763,10 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     const next = history.future.at(-1)
     if (!next) return
     const future = history.future.slice(0, -1)
-    const past = [...history.past, snapshot].slice(-HISTORY_LIMIT)
+    const past = [...history.past, historyPoint(snapshot)].slice(-HISTORY_LIMIT)
     historyRef.current = { past, future }
     setHistoryCounts({ undo: past.length, redo: future.length })
-    restoreSnapshot(next)
+    restoreSnapshot(next.snapshot, next.assetEdits)
   }
 
   useEffect(() => {
@@ -14652,7 +14984,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     assets,
   ])
 
-  const savingCanvas = snapshot !== savedCanvasSnapshot
+  const savingCanvas = snapshot !== savedCanvasSnapshot || assetSync.size > 0
   const saveLabel = saveError ? '保存失败' : savingCanvas ? '正在保存…' : savedAt ? '已保存' : '自动保存'
 
   /* 顶栏画布标签：把标题和保存状态告诉 shuo 顶栏 */
@@ -16480,7 +16812,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     if (changed) {
       if (!quiet) {
         settleHistory()
-        const past = [...historyRef.current.past, before].slice(-HISTORY_LIMIT)
+        const past = [...historyRef.current.past, historyPoint(before, current)].slice(-HISTORY_LIMIT)
         historyRef.current = { past, future: [] }
         setHistoryCounts({ undo: past.length, redo: 0 })
         applyingHistoryRef.current = true
@@ -16817,12 +17149,12 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         const linkHeight = mobileTools ? node.querySelector<HTMLElement>('.sf-node-connections')?.offsetHeight || 0 : 0
         const side = composer?.hasAttribute('data-side')
         const compactText = (side || (mobileTools && hasToolbar)) && composer?.classList.contains('sf-text-composer')
-        const compactVideo = composer?.dataset.side === 'compact' && mobileTools && hasToolbar
-        const topPadding = compactVideo ? 128
+        const compactMedia = composer?.dataset.side === 'compact' && mobileTools && hasToolbar
+        const topPadding = compactMedia ? 128
           : compactText ? (mobileTools ? 108 : 62)
           : hasToolbar ? (mobileTools ? 152 : 96)
           : linkHeight ? 96 + linkHeight : 64
-        const bottomPadding = compactText || compactVideo ? 64 : hasToolbar || linkHeight ? 72 : 96
+        const bottomPadding = compactText || compactMedia ? 64 : hasToolbar || linkHeight ? 72 : 96
         const leftInset = tools && tools.offsetHeight > tools.offsetWidth ? tools.offsetLeft + tools.offsetWidth + 12 : 16
         const availableWidth = Math.max(1, stageRect.width - leftInset - 16 - (side && composerRect ? composerRect.width + 26 : 0))
         const availableHeight = Math.max(1, stageRect.height - topPadding - bottomPadding)
@@ -17474,7 +17806,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     promptRevision,
     pendingPrompts,
     optimizingId,
-    generationBusy: previewing || running,
+    generationBusy: retryDisabled,
+    savingRetry,
     candidate: promptCandidate,
     selectedNodeId: selectedId,
     upstream: connections.upstream,
@@ -17908,7 +18241,16 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
                   zoomLabelRef.current.textContent = `${Math.round(next.zoom * 100)}%`
                 }
               }}
-              onNodeClick={selectNode}
+              onNodeClick={(nodeId) => {
+                selectNode(nodeId)
+                // 按下时先选中，松开且未拖动才避让右侧编辑器。保留用户手动缩小的比例。
+                if (nodeId !== selectedId) return
+                const card = stageRef.current?.querySelector('.beef-canvas-node.is-selected .sf-node-image_generation')
+                const panel = card?.querySelector('.sf-node-composer[data-side]')
+                if (card && panel && card.getBoundingClientRect().right > panel.getBoundingClientRect().left) {
+                  positionCanvasNode(nodeId, { preferred: 0, applied: 0 })
+                }
+              }}
               onNodeContextMenu={(nodeId, _position, event) => {
                 openNodeMenu(nodeId, event)
               }}
@@ -18066,10 +18408,11 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
                     <button
                       type="button"
                       className="sf-btn sm"
+                      disabled={retryDisabled}
                       onClick={() => void retryFailedRun()}
                     >
                       <IconRefresh size={12} />
-                      重试失败项
+                      {retryLabel}
                     </button>
                   ) : null}
                 </div>
@@ -18381,8 +18724,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
                 <IconHelp size={15} />快捷键帮助
               </button>}
               {canRetryRun && !canvasReadOnly && (
-                <button type="button" className="sf-canvas-compact-retry" disabled={running} onClick={() => void retryFailedRun()}>
-                  <IconRefresh size={15} />重试失败项
+                <button type="button" className="sf-canvas-compact-retry" disabled={retryDisabled} onClick={() => void retryFailedRun()}>
+                  <IconRefresh size={15} />{retryLabel}
                 </button>
               )}
             </CanvasViewOptions>
@@ -18409,9 +18752,9 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
             <div className="sh-canvas-info" aria-live="polite">
               <CanvasSelectionInfo selected={selected} selectedCount={selectedNodeIds.length} />
               {canRetryRun ? (
-                <button type="button" disabled={running} onClick={() => void retryFailedRun()}>
+                <button type="button" disabled={retryDisabled} onClick={() => void retryFailedRun()}>
                   <IconRefresh size={11} />
-                  重试失败项
+                  {retryLabel}
                 </button>
               ) : null}
             </div>
@@ -18723,11 +19066,11 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
             <button
               type="button"
               className="sf-status-retry"
-              disabled={running}
+              disabled={retryDisabled}
               onClick={() => void retryFailedRun()}
             >
               <IconRefresh size={11} />
-              重试失败项
+              {retryLabel}
             </button>
           ) : null}
           画布 v{revisionRef.current}

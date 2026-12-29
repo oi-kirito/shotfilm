@@ -18,6 +18,25 @@ const character = (overrides: Partial<ProjectAsset> = {}): ProjectAsset => ({
 } as unknown as ProjectAsset)
 
 describe('ClipShotsView 跨镜头角色参考（12-24）', () => {
+  it('整段动作和环境声可原样编辑，输入法选词期间不触发保存或取消', async () => {
+    const onEdit = vi.fn().mockResolvedValue(false)
+    const shots = [{ visual_content: '站台', performance_flow: '拾起车票 → 起身', sound_environment: '远处汽笛' }]
+    render(<ClipShotsView clip={{ ...clip, shots }} fragments={[fragment()]} assets={[]} onEdit={onEdit} />)
+    expect(screen.getByText('远处汽笛')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '修改动作' }))
+    const input = screen.getByRole('textbox', { name: '修改动作' }) as HTMLTextAreaElement
+    expect(input.value).toBe('拾起车票 → 起身')
+    fireEvent.change(input, { target: { value: '转身离开' } })
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true, ctrlKey: true })
+    fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 })
+    expect(onEdit).not.toHaveBeenCalled()
+    expect(input.isConnected).toBe(true)
+    fireEvent.keyDown(input, { key: 's', metaKey: true })
+    expect(onEdit).toHaveBeenCalledWith(0, 'performance_flow', '转身离开')
+    await screen.findByRole('button', { name: '保存' })
+    expect(input.dataset.shotPending).toBe('true')
+  })
+
   it('只读时没有已选角色就不占一行', () => {
     render(<ClipShotsView clip={clip} fragments={[fragment()]} assets={[character()]} />)
     expect(screen.queryByText('角色参考')).toBeNull()

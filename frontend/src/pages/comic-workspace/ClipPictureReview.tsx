@@ -129,8 +129,9 @@ function PictureList({ plan, clipId, assets, episodeIndex, timeline, onLocate, o
   </>
 }
 
-export default function ClipPictureReview({ projectId, number, model, edited, onClose, ...context }: PictureContext & {
+export default function ClipPictureReview({ projectId, number, model, edited, onClose, onFrame, ...context }: PictureContext & {
   projectId: string; number: number; model: string; edited: boolean; onClose: () => void
+  onFrame?: () => void
 }) {
   const { review, error, retry } = useClipCheck<PicturePlan>('/projects/' + projectId + '/clips/' + context.clipId + '/picture-check', model)
   const unavailable = review && (!Array.isArray(review.selected) || !Array.isArray(review.skipped))
@@ -138,6 +139,7 @@ export default function ClipPictureReview({ projectId, number, model, edited, on
     <div className="sh-pic-review">
       {edited && <p role="status">这里显示已保存的分镜，尚未保存的编辑未计入。</p>}
       {error || unavailable ? <div role="alert">{error || '暂时无法读取图片核对结果'}
+        {onFrame && <button type="button" onClick={onFrame}>检查手动首帧</button>}
         <button type="button" onClick={retry}>重新核对</button>
       </div> : review ? <PictureList plan={review} {...context} /> : <p role="status">正在核对参考图…</p>}
       {review && !unavailable && !review.selected.length && !review.skipped.length &&

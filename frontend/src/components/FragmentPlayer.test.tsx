@@ -60,6 +60,29 @@ it('does not pause or reset the current video when another render finishes', () 
   expect(screen.getByRole('button', { name: '暂停' })).toBeTruthy()
 })
 
+it('does not treat a ready second clip as the requested third clip when reusing its layer', () => {
+  const props = { clips, onSelect: vi.fn(), clipVideos: { 1: '/static/one.mp4', 2: '/static/two.mp4', 3: '/static/three.mp4' } }
+  const view = render(<FragmentPlayer {...props} current={f1} />)
+  act(() => vi.advanceTimersByTime(300))
+  const first = view.container.querySelector('video.on') as HTMLVideoElement
+  const idle = view.container.querySelector('video[src*="two.mp4"]') as HTMLVideoElement
+  expect(idle.readyState).toBe(4)
+  vi.spyOn(HTMLMediaElement.prototype, 'readyState', 'get').mockImplementation(function (this: HTMLMediaElement) {
+    return this.src.includes('three.mp4') ? 0 : 4
+  })
+  view.rerender(<FragmentPlayer {...props} current={f3} />)
+  expect(idle.getAttribute('src')).toContain('three.mp4')
+  expect(view.container.querySelector('video.on')).toBe(first)
+  fireEvent.click(screen.getByRole('button', { name: '播放' }))
+  act(() => vi.advanceTimersByTime(300))
+  expect(first.getAttribute('src')).toContain('one.mp4')
+  expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled()
+  fireEvent.loadedData(idle)
+  expect(view.container.querySelector('video.on')).toBe(idle)
+  expect(idle.paused).toBe(false)
+  expect(first.paused).toBe(true)
+})
+
 it('automatically continues to the next playable clip across an unfinished gap', () => {
   const onSelect = vi.fn()
   const view = render(<FragmentPlayer clips={clips} current={f1} onSelect={onSelect}

@@ -8,14 +8,18 @@ export function useClipCheck<T>(path: string, model: string) {
     if (!path) return
     const controller = new AbortController()
     setResult(null)
-    api<T>(path, {
-      query: model ? { model_str: model } : undefined, signal: controller.signal, retries: 0, timeoutMs: 8000,
-    }).then(review => {
-      if (!controller.signal.aborted) setResult({ path, review })
-    }).catch(err => {
+    // StrictMode 会立即清理首次挂载的 effect。等清理结束，避免发出已取消的核对请求。
+    queueMicrotask(() => {
       if (controller.signal.aborted) return
-      const missingRoute = err instanceof ApiError && err.status === 404 && err.message === 'Not Found'
-      setResult({ path, error: missingRoute ? '后端尚未提供此核对功能，请等任务结束后更新并重启后端。' : err.message || '暂时没能读取分镜' })
+      api<T>(path, {
+        query: model ? { model_str: model } : undefined, signal: controller.signal, retries: 0, timeoutMs: 8000,
+      }).then(review => {
+        if (!controller.signal.aborted) setResult({ path, review })
+      }).catch(err => {
+        if (controller.signal.aborted) return
+        const missingRoute = err instanceof ApiError && err.status === 404 && err.message === 'Not Found'
+        setResult({ path, error: missingRoute ? '后端尚未提供此核对功能，请等任务结束后更新并重启后端。' : err.message || '暂时没能读取分镜' })
+      })
     })
     return () => controller.abort()
   }, [path, model, attempt])

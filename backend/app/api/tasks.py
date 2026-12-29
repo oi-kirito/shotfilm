@@ -4,13 +4,18 @@
 这样「进度条 / 出片提示」不用每个页面各写一套。
 """
 
+from types import SimpleNamespace
+from typing import Annotated
+
 from fastapi import APIRouter, HTTPException, Query, status
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 
 from app.api._ser import _iso, task_out
 from app.deps import CurrentUser, SessionDep
-from app.models import Asset, TaskEvent, TaskRun
+from app.models import Asset, Project, ProjectClip, ProjectEpisode, TaskEvent, TaskRun
 from app.services import tasks as task_svc
+from app.services.clip_versions import adjustment_conflict
 from app.services.tasks.registry import known_types
 from app.services.tasks.runtime import runtime
 
@@ -245,12 +250,138 @@ async def _failed_chain_members(session: SessionDep, old: TaskRun) -> list[str]:
     raise HTTPException(409, "没有可重试的失败片段，请回到分镜脚本查看当前进度")
 
 
-async def _prepare_retry(session: SessionDep, old: TaskRun) -> tuple[dict, TaskRun | None]:
+class PromptRetryIn(BaseModel):
+    prompt_versions: dict[str, Annotated[int, Field(strict=True, ge=1)]] = Field(min_length=1)
+    instruction: str | None = Field(default=None, max_length=1000)
+    model_str: str | None = None
+    use_current_prompt: bool | None = Field(default=None, strict=True)
+
+
+def _prompt_task(task: TaskRun) -> bool:
+    return (task.domain == "comic" and task.task_type == "generate_clip_prompt"
+            and not (task.payload or {}).get("h3_preview_workflow"))
+
+
+async def _prompt_retry_plan(session: SessionDep, old: TaskRun) -> dict:
+    """done_ids 是已处理集合，含逐段失败的条目。不能直接把整个集合排除。"""
+    payload, result = old.payload or {}, old.result or {}
+    if not _prompt_task(old) or old.status not in {"failed", "canceled"}:
+        raise HTTPException(409, "这项任务不能重试提示词")
+    episode_id, project_id = payload.get("episode_id"), payload.get("project_id")
+    episode = await session.get(ProjectEpisode, episode_id) if episode_id else None
+    project = await session.get(Project, project_id) if project_id else None
+    if not project or project.user_id != old.user_id or not episode or episode.project_id != project.id:
+        raise HTTPException(404, "原任务的分集不存在")
+
+    def ids(value) -> set[str]:
+        if not isinstance(value, list) or any(not isinstance(k, str) or not k.strip() for k in value):
+            raise HTTPException(409, "无法确认原任务的片段范围，请回到分镜脚本重新选择")
+        return set(value)
+
+    single = payload.get("clip_id")
+    scope = ids(payload.get("clip_ids", [] if single else None))
+    if single:
+        scope.update(ids([single]))
+    snapshot = ids(result["clip_ids"]) if "clip_ids" in result else None
+    if not scope and snapshot is not None:
+        scope = snapshot
+        if not scope:
+            raise HTTPException(409, "原任务没有可重试的片段")
+    failed = result.get("prompt_failures", {})
+    if not isinstance(failed, dict):
+        raise HTTPException(409, "无法确认失败片段，请回到分镜脚本重新选择")
+    # 旧版结束记录可能只保留最终批次和失败列表。中途取消时则仍需包含待处理片段。
+    done = ids(result.get("done_ids", []))
+    if old.status == "failed" and snapshot and failed:
+        done.update(snapshot)
+    completed = done - set(failed)
+    query = select(ProjectClip).where(
+        ProjectClip.project_id == project.id, ProjectClip.episode_id == episode.id,
+        ProjectClip.is_current.is_(True),
+    )
+    if scope:
+        query = query.where(ProjectClip.id.in_(scope))
+    else:
+        # 旧版整集任务可能只有 clip_ids=[]，不能把任务创建后新增的片段也发给模型。
+        query = query.where(ProjectClip.created_at <= old.created_at)
+    clips = (await session.execute(query.order_by(ProjectClip.index))).scalars().all()
+    if not scope:
+        scope = {c.id for c in clips}
+    items = [
+        {"id": c.id, "index": c.index, "title": c.title, "version": int(c.version or 1),
+         "edited": bool(c.prompt_edited), "can_use_current": bool((c.prompt or "").strip() and not c.prompt_stale),
+         "reason": str(failed.get(c.id) or "").removeprefix(f"片段 {int(c.index or 0):02d}：")[:600]}
+        for c in clips if c.id not in completed
+    ]
+    return {
+        "episode_index": episode.index,
+        "completed": len(scope & completed),
+        "removed": len(scope - completed) - len(items),
+        "items": items,
+    }
+
+
+@router.get("/{task_id}/prompt-retry", summary="核对原任务未完成的片段")
+async def prompt_retry_preview(task_id: str, user: CurrentUser, session: SessionDep) -> dict:
+    old = await session.get(TaskRun, task_id)
+    if old is None or old.user_id != user.id:
+        raise HTTPException(404, "任务不存在")
+    return await _prompt_retry_plan(session, old)
+
+
+async def _prepare_retry(session: SessionDep, old: TaskRun, selection: PromptRetryIn | None = None) -> tuple[dict, TaskRun | None]:
     """任务中心和管理端共用出片范围、重试起点和防重检查。"""
     result = old.result or {}
     if result.get("video_submission_pending"):
         raise HTTPException(status.HTTP_409_CONFLICT, "视频提交结果尚未确认，请先到模型渠道核对任务记录，确认未创建后再重新提交")
     payload = dict(old.payload or {})
+    if selection is not None and not _prompt_task(old):
+        raise HTTPException(409, "请选择提示词生成任务")
+    if _prompt_task(old):
+        from app.api.projects import _active_project_tasks, duplicate_task_reason
+
+        # 与工作台正常写稿共用项目锁，重复点击复用同一任务，部分重叠则明确拦截。
+        active = await _active_project_tasks(session, SimpleNamespace(id=old.user_id),
+                                             payload.get("project_id"), (old.task_type,), payload.get("episode_id"))
+        plan = await _prompt_retry_plan(session, old)
+        eligible = {item["id"]: item["version"] for item in plan["items"]}
+        if not eligible:
+            raise HTTPException(409, "没有可重试的片段，请回到分镜脚本查看当前进度")
+        if selection is None and any(item["edited"] for item in plan["items"]):
+            raise HTTPException(409, "待重试片段中有手改稿，请在任务中心单独重试并核对范围")
+        if selection:
+            requested = selection.prompt_versions
+            if any(eligible.get(k) != version for k, version in requested.items()):
+                raise HTTPException(409, "片段或提示词已更新，请重新核对后再提交")
+            if selection.use_current_prompt is not None:
+                if "expected_version" not in payload:
+                    raise HTTPException(422, "只有单段 AI 调整可以切换底稿")
+                payload["use_current_prompt"] = selection.use_current_prompt
+            eligible = {k: v for k, v in eligible.items() if k in requested}
+            if selection.instruction is not None:
+                payload["instruction"] = selection.instruction.strip() or None
+            if selection.model_str:
+                payload["model_str"] = selection.model_str
+                payload["models"] = {**(payload.get("models") or {}), "text_generation": selection.model_str}
+        payload.pop("clip_id", None)
+        payload["clip_ids"] = list(eligible)
+        if "expected_version" in payload:
+            if len(eligible) != 1:
+                raise HTTPException(409, "请核对要调整的单个片段")
+            clip_id, version = next(iter(eligible.items()))
+            if selection:
+                payload["expected_version"] = version
+            clip = await session.get(ProjectClip, clip_id)
+            conflict = adjustment_conflict(clip, payload["expected_version"], payload.get("use_current_prompt", False))
+            if conflict:
+                raise HTTPException(409, conflict)
+        for running in active:
+            if running.payload == payload:
+                return payload, running
+        reason = duplicate_task_reason("clip_prompt", active, clip_ids=list(eligible))
+        if reason:
+            raise HTTPException(409, reason)
+        return payload, None
     video = (
         old.domain == "comic" and old.task_type in ("render_fragment", "render_episode", "auto_episode")
         and payload.get("mode") != "image" and bool(payload.get("episode_id"))
@@ -312,6 +443,15 @@ async def retry_task(
 
     只允许重试**失败 / 已取消**的：成功过的重跑等于白花钱，正在跑的不该起第二份。
     """
+    return await _retry_owned_task(task_id, user, session)
+
+
+@router.post("/{task_id}/prompt-retry", summary="按核对过的范围重试提示词")
+async def retry_prompt_selection(task_id: str, body: PromptRetryIn, user: CurrentUser, session: SessionDep) -> dict:
+    return await _retry_owned_task(task_id, user, session, body)
+
+
+async def _retry_owned_task(task_id: str, user: CurrentUser, session: SessionDep, selection: PromptRetryIn | None = None) -> dict:
     old = await session.get(TaskRun, task_id)
     if old is None or old.user_id != user.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
@@ -320,7 +460,7 @@ async def retry_task(
             status.HTTP_400_BAD_REQUEST,
             "只有失败或已取消的任务能重试" + ("（这个已经成功过了）" if old.status == "succeeded" else ""),
         )
-    payload, running = await _prepare_retry(session, old)
+    payload, running = await _prepare_retry(session, old, selection)
     if running is not None:
         return {"task": task_out(running), "retried_from": old.id, "duplicate": True}
     task = await task_svc.create_task(

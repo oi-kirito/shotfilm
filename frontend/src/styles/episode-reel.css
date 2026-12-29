@@ -1,296 +1,254 @@
-/* 整集粗剪预览 / 导出弹窗（EpisodeReelModal）。
-   颜色、圆角、动效全部取 app.css / motion.css 的变量，深色工作台下跟随覆盖。 */
-
-.sf-reel {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-3, 12px);
+/* 整集预览。画面、播放控制和清单并排，滚动只发生在片段清单内。 */
+.sf-mask:has(.sf-reel-foot) {
+  padding: 14px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
 }
-
-/* ---------- 顶部统计 ---------- */
-.sf-reel-stats {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-2, 8px);
-  font-size: var(--fs-xs, 12px);
-  color: var(--muted);
+.sf-modal:has(.sf-reel-foot) {
+  max-height: calc(100dvh - 28px);
+  min-width: 0;
+  --reel-line: color-mix(in srgb, var(--text) 10%, transparent);
+  --reel-highlight: color-mix(in srgb, var(--accent, #987bff) 19%, transparent);
 }
-.sf-reel-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 10px;
-  border-radius: var(--radius-pill, 999px);
-  background: var(--panel-2);
-  border: 1px solid var(--border-soft);
-  color: var(--text-2);
-  font-variant-numeric: tabular-nums;
+.sf-modal:has(.sf-reel-foot) .sf-modal-head { padding: 14px 18px; }
+.sf-modal:has(.sf-reel-foot) .sf-modal-title { display: flex; align-items: center; gap: 14px; }
+.sf-modal:has(.sf-reel-foot) .sf-modal-title h3 { flex: none; }
+.sf-modal:has(.sf-reel-foot) .sf-modal-sub { min-width: 0; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sf-modal:has(.sf-reel-foot) .sf-modal-body { padding: 16px; }
+.sf-modal:has(.sf-reel-foot) .sf-modal-foot { padding: 12px 16px; }
+.sf-reel-player {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(242px, 26vw, 288px);
+  grid-template-rows: minmax(0, 1fr);
+  height: min(590px, calc(100dvh - 200px));
+  gap: 16px;
 }
-.sf-reel-chip b {
-  color: var(--text);
-  font-weight: 600;
+.sf-modal:has(.sf-reel-player[data-portrait="true"]) { width: min(100%, 840px); }
+.sf-reel-view, .sf-reel-side {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr) 24px auto auto;
 }
-.sf-reel-chip.warn {
-  color: var(--warn);
-  background: var(--warn-soft);
-  border-color: transparent;
+.sf-reel-player button { position: relative; cursor: pointer; }
+.sf-reel-player button:disabled { cursor: default; opacity: .44; }
+.sf-reel-player :is(button, [role="slider"]):focus-visible {
+  outline: 2px solid var(--accent, #987bff);
+  outline-offset: -2px;
 }
-
-/* ---------- 画面 ---------- */
 .sf-reel-stage {
   position: relative;
-  margin: 0 auto;
-  max-width: 100%;
-  background: #000;
-  border-radius: var(--radius-lg, 14px);
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: #08080b;
+  border-radius: 12px;
   overflow: hidden;
-  outline: none;
 }
-.sf-reel-stage:focus-visible {
-  box-shadow: var(--focus-ring);
-}
-/* 预览要看全画面：不裁切（工作台小播放器用 cover） */
-.sf-reel-stage .sf-vlayer {
-  object-fit: contain;
-}
-.sf-reel-hit {
+.sf-reel-stage .sf-vlayer { object-fit: contain; }
+.sf-reel-stage .sf-reel-hit, .sf-reel-cover {
   position: absolute;
   inset: 0;
   z-index: 2;
-  border: 0;
-  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
   background: transparent;
-  cursor: pointer;
+  color: white;
 }
-.sf-reel-hit:disabled {
-  cursor: default;
-}
-.sf-reel-bigplay {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  z-index: 3;
-  width: 56px;
-  height: 56px;
-  margin: -28px 0 0 -28px;
-  border-radius: 50%;
+.sf-reel-bigplay, .sf-reel-wait {
   display: grid;
   place-items: center;
-  color: #fff;
-  background: rgba(0, 0, 0, 0.45);
-  pointer-events: none;
-  animation: sf-m-fade-in var(--dur-base, 180ms) var(--ease-out) both;
+  background: rgba(0, 0, 0, .55);
+  border: 1px solid rgba(255, 255, 255, .25);
+  border-radius: 50%;
+  width: 54px;
+  height: 54px;
 }
-
-/* 未出片的空档 / 空状态 / 播完：盖在画面上 */
+.sf-reel-wait { width: auto; height: auto; padding: 8px 14px; border-radius: 24px; font-size: 12px; }
 .sf-reel-cover {
-  position: absolute;
-  inset: 0;
-  z-index: 4;
-  display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 20px;
   text-align: center;
-  color: rgba(255, 255, 255, 0.86);
-  font-size: var(--fs-sm, 13px);
-  animation: sf-m-fade-in var(--dur-base, 180ms) var(--ease-out) both;
+  padding: 6px;
+  gap: 12px;
+  font-size: 13px;
+  background: rgba(12, 12, 17, .75);
 }
-.sf-reel-cover.is-gap {
-  background:
-    repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.04) 0 10px, rgba(255, 255, 255, 0.08) 10px 20px),
-    #26262b;
-}
-.sf-reel-cover.is-empty,
-.sf-reel-cover.is-end {
-  background: rgba(10, 10, 12, 0.72);
-}
-.sf-reel-cover h4 {
-  margin: 0;
-  font-size: var(--fs-lg, 16px);
-  font-weight: 600;
-  color: #fff;
-}
-.sf-reel-cover p {
-  margin: 0;
-  max-width: 34em;
-  color: rgba(255, 255, 255, 0.66);
-  line-height: 1.6;
-}
-.sf-reel-cover .sf-reel-actions {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  justify-content: center;
-}
+.sf-reel-cover.is-gap { background: repeating-linear-gradient(135deg, #17171d 0 12px, #1b1b21 12px 24px); }
+.sf-reel-cover h4 { margin: 0; font-size: 16px; font-weight: 600; }
+.sf-reel-cover p { margin: 0; color: #b5b5c1; }
 
-/* ---------- 走带 ---------- */
-.sf-reel-track {
-  position: relative;
-  display: flex;
-  gap: 3px;
-  height: 22px;
-  align-items: center;
-  cursor: pointer;
-  touch-action: none;
-  user-select: none;
-}
+/* 色块与指针都按实际时长定位，分隔线不额外占宽度。 */
+.sf-reel-track { position: relative; display: flex; align-items: center; cursor: pointer; touch-action: none; user-select: none; }
 .sf-reel-seg {
-  position: relative;
   flex: 1 1 0;
-  min-width: 6px;
-  height: 8px;
-  border-radius: 3px;
-  background: var(--panel-3);
-  overflow: hidden;
-  transition: height var(--dur-fast, 120ms) var(--ease-out);
+  min-width: 0;
+  height: 7px;
+  border-radius: 2px;
+  box-shadow: inset -1px 0 var(--panel);
+  background: color-mix(in srgb, var(--text) 35%, transparent);
 }
-.sf-reel-track:hover .sf-reel-seg,
-.sf-reel-track.drag .sf-reel-seg {
-  height: 12px;
-}
-.sf-reel-seg.is-ready {
-  background: color-mix(in srgb, var(--text) 22%, transparent);
-}
-/* 未出片：灰色斜纹空档 */
-.sf-reel-seg.is-gap {
-  background: repeating-linear-gradient(
-    135deg,
-    color-mix(in srgb, var(--muted) 22%, transparent) 0 4px,
-    color-mix(in srgb, var(--muted) 10%, transparent) 4px 8px
-  );
-}
-.sf-reel-seg.on {
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 50%, transparent);
-}
-.sf-reel-seg-fill {
-  position: absolute;
-  inset: 0 auto 0 0;
-  background: var(--text);
-  opacity: 0.85;
-}
+.sf-reel-seg.is-stale { background: var(--warn); }
+.sf-reel-seg.is-gap { background: repeating-linear-gradient(135deg, var(--reel-line) 0 3px, transparent 3px 6px); }
+.sf-reel-track:is(:hover, .drag) .sf-reel-seg { height: 11px; }
 .sf-reel-head {
   position: absolute;
-  top: 50%;
   width: 12px;
   height: 12px;
-  margin: -6px 0 0 -6px;
+  transform: translateX(-50%);
   border-radius: 50%;
   background: var(--text);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--panel) 70%, transparent);
+  box-shadow: 0 0 0 2px var(--panel);
   pointer-events: none;
-  z-index: 1;
 }
 
-/* ---------- 控制条 ---------- */
-.sf-reel-ctrl {
+.sf-reel-ctrl, .sf-reel-ctrl label, .sf-reel-caption, .sf-reel-edit, .sf-reel-tabs, .sf-reel-exports {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
 }
-.sf-reel-btn {
-  position: relative; /* 全局 ::before 扩大点击区时必须有定位，见交接文档协作规则 8 */
-  display: inline-grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-md, 8px);
-  border: 1px solid var(--border);
-  background: var(--panel-2);
-  color: var(--text);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out), opacity var(--dur-fast);
-}
-.sf-reel-btn:hover:not(:disabled) {
-  background: var(--panel-3);
-}
-.sf-reel-btn:active:not(:disabled) {
-  transform: scale(var(--press-scale, 0.97));
-}
-.sf-reel-btn:disabled {
-  opacity: var(--disabled-opacity, 0.45);
-  cursor: not-allowed;
-}
-.sf-reel-time {
-  font-family: var(--mono);
-  font-size: var(--fs-xs, 12px);
+.sf-reel-ctrl, .sf-reel-caption, .sf-reel-side, .sf-reel-foot {
+  min-width: 0;
+  font-size: 12px;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }
-.sf-reel-now {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--fs-xs, 12px);
-  color: var(--muted);
-  white-space: nowrap;
+.sf-reel-tabs button, .sf-reel-list button, .sf-reel-btn, .sf-reel-edit {
+  border: 0;
+  border-radius: 7px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+}
+.sf-reel-btn {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  background: var(--panel-2);
+  border: 1px solid var(--reel-line);
+}
+.sf-reel-time { margin-left: 5px; white-space: nowrap; }
+.sf-reel-ctrl label { margin-left: auto; gap: 4px; white-space: nowrap; cursor: pointer; }
+.sf-reel-ctrl input { margin: 0; accent-color: var(--accent); }
+.sf-reel-caption { margin-top: 10px; border-top: 1px solid var(--reel-line); padding-top: 8px; }
+.sf-reel-now, .sf-reel-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+.sf-reel-now { font-size: 13px; font-weight: 550; color: var(--text); }
+.sf-reel-tag { color: var(--warn); font-size: 11px; flex: none; }
+.sf-reel-edit { margin-left: auto; padding: 6px; flex: none; }
+.sf-reel-side {
+  grid-template-rows: auto minmax(0, 1fr);
+  border: 1px solid var(--reel-line);
+  border-radius: 12px;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
-.sf-reel-toggle {
-  display: inline-flex;
+.sf-reel-tabs { padding: 7px; border-bottom: 1px solid var(--reel-line); gap: 3px; }
+.sf-reel-tabs button { padding: 0 11px; height: 32px; white-space: nowrap; }
+.sf-reel-tabs button:last-child { margin-left: auto; padding: 0 8px; display: grid; place-items: center; }
+.sf-reel-tabs [aria-pressed="true"] { color: var(--text); background: var(--reel-line); font-weight: 600; }
+.sf-reel-list { position: relative; overflow: auto; min-height: 0; overscroll-behavior: contain; padding: 5px; }
+.sf-reel-list button {
+  display: grid;
+  grid-template-columns: 23px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 6px;
-  font-size: var(--fs-xs, 12px);
-  color: var(--text-2);
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-/* ---------- 导出区（弹窗底部） ---------- */
-.sf-reel-foot {
-  display: flex;
-  align-items: center;
-  gap: 10px;
   width: 100%;
-  flex-wrap: wrap;
+  text-align: left;
+  padding: 0 10px;
+  min-height: 44px;
+  gap: 7px;
 }
-.sf-reel-foot .sf-grow {
-  flex: 1;
+.sf-reel-length, .sf-reel-num { color: var(--muted); font-size: 11px; }
+.sf-reel-name { color: var(--text); font-size: 13px; }
+.sf-reel-player :is(.sf-reel-tabs button, .sf-reel-list button, .sf-reel-edit, .sf-reel-btn):hover:not(:disabled) {
+  background-color: var(--reel-line);
 }
-.sf-reel-hint {
-  font-size: var(--fs-xs, 12px);
-  color: var(--muted);
-  line-height: 1.5;
-}
-.sf-reel-hint.err {
-  color: var(--err);
-}
-.sf-reel-hint.warn {
-  color: var(--warn);
-}
-.sf-reel-progress {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 220px;
-  font-size: var(--fs-xs, 12px);
-  color: var(--text-2);
-}
-.sf-reel-progress .sf-reel-pbar {
-  flex: 1;
-  height: 6px;
-  border-radius: 3px;
-  background: var(--panel-3);
-  overflow: hidden;
-}
-.sf-reel-progress .sf-reel-pbar i {
-  display: block;
-  height: 100%;
-  background: var(--text);
-  transition: width var(--dur-slow, 260ms) var(--ease-out);
+.sf-reel-list button[aria-current="true"] { background: var(--reel-highlight); box-shadow: inset 3px 0 var(--accent, #987bff); }
+.sf-reel-list button[aria-current="true"] .sf-reel-num { color: var(--text); font-weight: 600; }
+
+.sf-reel-foot, .sf-reel-progress, .sf-reel-error { display: flex; align-items: center; gap: 8px; }
+.sf-reel-foot { width: 100%; }
+.sf-reel-hint { min-width: 0; overflow-wrap: anywhere; max-height: 9dvh; overflow-y: auto; }
+.sf-reel-hint span { display: inline-block; white-space: nowrap; color: var(--warn); margin-left: 10px; }
+.sf-reel-exports { margin-left: auto; flex: none; }
+.sf-reel-hint.err, .sf-reel-error { color: var(--err); }
+.sf-reel-hint.warn, .sf-reel-progress .is-queued { color: var(--warn); }
+.sf-reel-error { justify-content: center; flex-wrap: wrap; }
+.sf-reel-progress { flex: 1; min-width: 0; }
+.sf-reel-progress span:first-child { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; max-width: 55%; }
+.sf-reel-pbar { flex: 1; max-width: 220px; height: 5px; border-radius: 3px; background: var(--panel-3); overflow: hidden; }
+.sf-reel-pbar i { display: block; height: 100%; background: var(--accent, #8b7bff); }
+
+@media (max-width: 760px), (max-height: 560px) {
+  .sf-mask:has(.sf-reel-foot) { padding: 6px; }
+  .sf-modal:has(.sf-reel-foot) { max-height: calc(100dvh - 12px); }
+  .sf-modal:has(.sf-reel-foot) .sf-modal-head { padding: 7px 10px; }
+  .sf-modal:has(.sf-reel-foot) .sf-modal-body { padding: 8px; }
+  .sf-modal:has(.sf-reel-foot) .sf-modal-foot { padding: 7px 8px; }
+  .sf-reel-player { gap: 8px; height: calc(100dvh - 128px); }
+  .sf-reel-tabs { padding: 3px; }
+  .sf-reel-tabs button { padding: 0 8px; }
+  .sf-reel-list { padding: 3px; }
+  .sf-reel-list button { padding: 0 7px; gap: 4px; min-height: 36px; }
+  .sf-reel-ctrl { gap: 4px; }
+  .sf-reel-time { margin: 0 auto; }
+  .sf-reel-ctrl label { margin-left: 0; }
+  .sf-reel-caption { margin-top: 4px; padding-top: 2px; }
+  .sf-reel-bigplay { width: 40px; height: 40px; }
+  .sf-reel-foot { display: grid; grid-template-columns: minmax(0,1fr) auto; font-size: 11px; }
+  .sf-reel-exports { grid-column: 2; gap: 2px; }
+  .sf-reel-exports .sf-btn { padding-inline: 8px; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .sf-reel-seg,
-  .sf-reel-progress .sf-reel-pbar i {
-    transition: none;
+@media (max-width: 710px) and (min-height: 481px), (max-width: 399px) {
+  .sf-reel-player {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1.7fr) minmax(0, 1fr);
+    height: min(816px, calc(100dvh - 160px));
+    min-height: 286px;
   }
+  .sf-reel-foot { display: flex; flex-direction: column; gap: 5px; }
+  .sf-reel-player[data-portrait="true"] { grid-template-rows: minmax(0, 2.35fr) minmax(100px, 1fr); }
+  .sf-reel-hint, .sf-reel-progress { align-self: stretch; }
+  .sf-reel-exports { justify-content: flex-end; width: 100%; }
+  .sf-reel-exports .sf-btn { padding-inline: 7px; }
+  .sf-reel-exports button:first-child { margin-right: auto; }
+  .sf-reel-ctrl { font-size: 11px; }
+  .sf-reel-btn { width: 30px; height: 30px; }
 }
 
-/* 11-26 打磨16：全站颜色规则——导出进行中紫色、排队中橙色 */
-.sf-reel-progress .sf-reel-pbar i { background: var(--accent, #8b7bff); }
-.sf-reel-progress .is-queued { color: var(--warn, #f5b041); }
+@media (min-width: 400px) and (max-height: 480px) {
+  .sf-modal:has(.sf-reel-foot) .sf-modal-head { padding: 3px 8px; }
+  .sf-modal:has(.sf-reel-foot) .sf-modal-body { padding: 5px; }
+  .sf-modal:has(.sf-reel-foot) .sf-modal-foot { padding: 4px 6px; }
+  .sf-reel-player {
+    grid-template-columns: minmax(0, 1fr) clamp(148px, 35vw, 268px);
+    height: calc(100dvh - 106px);
+    min-height: 174px;
+    gap: 6px;
+  }
+  .sf-reel-view { grid-template-rows: minmax(0, 1fr) 17px auto auto; }
+  .sf-reel-cover { gap: 5px; }
+  .sf-reel-cover h4, .sf-reel-now { font-size: 12px; }
+  .sf-reel-ctrl { font-size: 11px; }
+  .sf-reel-ctrl button { width: 26px; height: 26px; padding: 0; }
+  .sf-reel-caption { margin: 0; padding: 0; border: 0; }
+  .sf-reel-foot { font-size: 11px; }
+  .sf-reel-tabs { gap: 1px; }
+  .sf-reel-tabs button, .sf-reel-tabs button:last-child { padding: 0 4px; font-size: 11px; height: 27px; }
+  .sf-reel-list button { grid-template-columns: 18px minmax(0, 1fr) auto; padding: 0 4px; }
+  .sf-reel-list .sf-reel-name { font-size: 12px; }
+  .sf-reel-exports .sf-btn { padding: 0 6px; min-height: 28px; font-size: 11px; }
+  .sf-reel-hint { max-height: 32px; line-height: 15px; }
+  .sf-reel-tag { font-size: 10px; }
+}
+@media (min-width: 400px) and (max-width: 509px) and (max-height: 480px) {
+  .sf-reel-list button { grid-template-columns: 20px minmax(0, 1fr); gap: 0; min-height: 40px; }
+  .sf-reel-list .sf-reel-length, .sf-reel-list .sf-reel-tag { grid-column: 2; }
+  .sf-reel-ctrl { gap: 2px; }
+  .sf-reel-time { font-size: 10px; }
+  .sf-reel-ctrl label { gap: 2px; }
+  .sf-reel-foot { gap: 4px; }
+  .sf-reel-hint span { display: block; margin-left: 0; }
+}

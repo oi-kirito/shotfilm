@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { get, post } from '../lib/api'
 import { parseServerDate } from '../lib/format'
 import { useToast } from '../lib/store'
 import Modal from './Modal'
-import type { Clip } from '../lib/types'
+import { refsToNames } from './ClipPromptEditor'
+import PromptComparison from './PromptComparison'
+import type { Clip, ProjectAsset } from '../lib/types'
 
 /* 11-26 打磨16：后端回英文（Failed to fetch 等）时换成一句人话 */
 function humanMsg(e: unknown, fallback: string) {
@@ -15,6 +17,8 @@ type ClipVersion = {
   id: string | null
   title: string | null
   prompt: string | null
+  referenced_asset_ids?: string[]
+  refs_from_prompt?: boolean
   is_current: boolean
   created_at: string | null
 }
@@ -27,117 +31,148 @@ function fmt(iso: string | null): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
-/** 摘要：取第一行有内容的文字，截断 */
-function summarize(text: string | null): string {
-  const line = (text || '').split('\n').map((s) => s.trim()).find((s) => s && !s.startsWith('#'))
-  return line || '（空）'
+type History = { version?: number, items: ClipVersion[] }
+
+function versionLabel(v: ClipVersion, index: number) {
+  const time = fmt(v.created_at)
+  const summary = v.title || v.prompt?.trim().split('\n', 1)[0]?.slice(0, 28)
+  return [index ? '往前 ' + (index + 1) + ' 版' : '上一版', time, summary].filter(Boolean).join(' · ')
 }
 
-/**
- * 片段描述（提示词文档）的版本历史。
- * 重新生成提示词、或手改保存之前，旧稿都会存一版，这里能换回来。
- * 语义照分镜那套：换回是「交换」——当前那份进历史、选中的那条出历史，总数不变。
- */
 export default function ClipVersionsModal({
   open,
   projectId,
   clipId,
+  assets = [],
   onClose,
+  onConflict,
   onRestored,
 }: {
   open: boolean
   projectId: string
   clipId: string | null
+  assets?: ProjectAsset[]
   onClose: () => void
+  onConflict?: () => void
   onRestored?: (c: Clip) => void
 }) {
   const toast = useToast()
-  const [items, setItems] = useState<ClipVersion[]>([])
-  const [loading, setLoading] = useState(false)
+  const [history, setHistory] = useState<History | null>(null)
+  const [selected, setSelected] = useState('')
+  const [error, setError] = useState('')
   const [restoring, setRestoring] = useState<string[]>([])
   const path = `/projects/${projectId}/clips/${clipId}/versions`
   const busy = restoring.includes(path)
   const view = useRef(0)
-  /* 打磨17：历史读取失败时写在列表位置，别再显示「还没有历史版本」（会让人以为真没有） */
-  const [loadErr, setLoadErr] = useState('')
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     view.current++
+    setSelected('')
+    setHistory(null)
+    setError('')
   }, [open, path])
 
   useEffect(() => {
-    if (!open || !clipId || busy) return
+    if (!open || !clipId || busy || error) return
     let current = true
-    setLoading(true)
-    setLoadErr('')
-    get<{ items: ClipVersion[] }>(path)
-      .then((out) => { if (current) setItems(out.items || []) })
-      .catch((e) => {
-        if (!current) return
-        setItems([])
-        setLoadErr(humanMsg(e, '历史版本没读到：确认后端在运行后，关掉弹窗再打开'))
-      })
-      .finally(() => { if (current) setLoading(false) })
+    queueMicrotask(() => {
+      if (!current) return
+      get<History>(path)
+        .then(out => {
+          if (!current) return
+          if (!Array.isArray(out?.items) || !out.items.some(v => v.is_current)) {
+            setError('未读到当前稿，暂时无法对比。')
+          } else setHistory(out)
+        })
+        .catch(e => {
+          if (current) setError(humanMsg(e, '历史版本没读到，请检查网络后重试。'))
+        })
+    })
     return () => { current = false }
-  }, [open, clipId, path, busy])
+  }, [open, clipId, path, busy, error])
 
-  async function restore(v: ClipVersion) {
-    if (!clipId || !v.id || busy) return
+  const latest = history?.items.find(v => v.is_current)
+  const versions = history?.items.filter(v => !v.is_current && v.id) || []
+  const draft = selected ? versions.find(v => v.id === selected) : versions[0]
+  const ready = !!latest && !!draft && !busy && !error
+
+  async function restore() {
+    if (!clipId || !draft?.id || !ready) return
     const origin = view.current
+    // 另一个窗口保存后会在最前面插入新记录。刷新时仍按原来的 ID 核对。
+    setSelected(draft.id)
     setRestoring(prev => [...prev, path])
+    setHistory(null)
     try {
-      const out = await post<{ clip: Clip }>(
-        `${path}/${v.id}/restore`,
-        {},
-      )
+      const out = await post<{ clip: Clip }>(`${path}/${draft.id}/restore`, { expected_version: history?.version })
       onRestored?.(out.clip)
       if (origin !== view.current) return
       toast.ok('已换回这一版')
       onClose()
     } catch (e) {
-      toast.err(origin === view.current ? humanMsg(e, '没换成：连不上后端，请稍后重试') : '之前的片段未能换回历史版本，请重新打开该片段重试')
+      if (origin !== view.current) toast.err('之前的片段未能换回历史版本，请重新打开该片段核对')
+      else {
+        const conflict = (e as { status?: number })?.status === 409
+        if (conflict) onConflict?.()
+        setError(conflict ? '当前稿已更新，请重新读取并核对后再换回。'
+          : humanMsg(e, '换回结果未确认，请重新读取历史版本。'))
+      }
     } finally {
       setRestoring(prev => prev.filter(item => item !== path))
     }
   }
 
+  const refs = (v: ClipVersion) => v.referenced_asset_ids || []
+  const differentRefs = ready && (draft.refs_from_prompt || JSON.stringify(refs(latest)) !== JSON.stringify(refs(draft)))
+  function detail(v: ClipVersion) {
+    const names = refs(v).map(id => {
+      const name = assets.find(a => a.id === id)?.name
+      if (!name) return '未找到素材（' + id.slice(-6) + '）'
+      return assets.some(a => a.id !== id && a.name === name) ? name + '（' + id.slice(-6) + '）' : name
+    })
+    return <>
+      {draft?.title != null && draft.title !== latest?.title && <div className="sf-version-meta">标题 · {v.title || '未命名'}</div>}
+      {differentRefs && <div className="sf-version-meta">引用 · {v.refs_from_prompt ? '换回时按正文识别' : names.join('、') || '无'}</div>}
+    </>
+  }
+
   return (
-    <Modal
-      open={open}
-      title="视频提示词 · 历史版本"
-      sub="重新生成或修改提示词前，旧稿都会保存一版，可以换回来。"
-      width={560}
-      onClose={onClose}
-    >
+    <Modal open={open} title="视频提示词 · 历史版本"
+      sub="同步标题和引用，保留原成片。" width={ready ? 880 : 540} onClose={onClose}
+      footer={ready && <>
+        <button type="button" className="sf-btn" onClick={onClose}>取消</button>
+        <button type="button" className="sf-btn primary" onClick={() => void restore()}>换回这版</button>
+      </>}>
       {busy ? (
         <div className="sf-small sf-muted" role="status">正在换回历史版本…</div>
-      ) : loading ? (
-        <div className="sf-small sf-muted">加载中…</div>
-      ) : loadErr ? (
-        <div className="sf-hint sf-err">{loadErr}</div>
-      ) : items.length <= 1 ? (
+      ) : error ? (
+        <div role="alert" className="sf-version-error">
+          <span>{error}</span>
+          <button type="button" className="sf-btn sm" onClick={() => setError('')}>重新读取</button>
+        </div>
+      ) : !history ? (
+        <div className="sf-small sf-muted" role="status">加载中…</div>
+      ) : !versions.length ? (
         <div className="sf-small sf-muted">
           还没有历史版本。重新生成提示词、或改完保存之后，旧稿会出现在这里。
         </div>
       ) : (
-        <div className="sf-ver-list">
-          {items.map((v) => (
-            <div key={v.id || 'current'} className="sf-ver-row">
-              <div className="sf-ver-main">
-                <div className="sf-ver-head">
-                  {v.is_current ? <span className="sf-tag ok">当前</span> : null}
-                  <span className="sf-small sf-muted">{fmt(v.created_at)}</span>
-                </div>
-                <div className="sf-ver-body">{summarize(v.prompt)}</div>
-              </div>
-              {v.is_current ? null : (
-                <button className="sf-btn sm" onClick={() => void restore(v)}>
-                  换回这版
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
+        <>
+          <div className="sf-version-picker">
+            <label>对比版本
+              <select aria-label="选择历史版本" value={draft?.id || ''} onChange={event => setSelected(event.target.value)}>
+                {!draft && <option value="" disabled>请重新选择</option>}
+                {versions.map((v, i) => <option key={v.id} value={v.id!}>{versionLabel(v, i)}</option>)}
+              </select>
+            </label>
+            <span>共 {versions.length} 版</span>
+          </div>
+          {ready ? <PromptComparison key={draft.id}
+            left={{ title: '当前稿', text: refsToNames(latest.prompt || '', assets), detail: detail(latest) }}
+            right={{ title: '历史稿', text: refsToNames(draft.prompt || '', assets), detail: detail(draft) }}
+            same={latest.prompt !== draft.prompt ? '显示文字一致，素材标记不同' : differentRefs ? '正文一致，请核对引用' : '正文一致'}
+          /> : <p role="status">原先选择的版本已不在历史中，请重新选择。</p>}
+        </>
       )}
     </Modal>
   )

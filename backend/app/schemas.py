@@ -486,6 +486,8 @@ class RenderEpisodeIn(BaseModel):
     ratio: str | None = None
     # 只重出这几镜（空 = 整集）
     fragment_ids: list[str] | None = None
+    # 失败清单的单次重试按确认时的片段和稿件版本校验，普通生成不传。
+    failed_clip_versions: dict[str, int] | None = None
     allow_independent_start: bool = False
     # 11-25 晚：出完是否自动接着出后面「有提示词 + 接尾帧」的片段（工作台「连续生成」开关）；关掉只出所选
     follow_chain: bool = True
@@ -612,6 +614,13 @@ class ClipPromptIn(BaseModel):
     h3_preview_workflow: str | None = None
     # 「AI 调整」浮层里用户补充的调整要求（可选），会优先写进给文本模型的要求里
     instruction: str | None = Field(default=None, max_length=1000)
+    # AI 调整只提交已核对的单段版本。现稿由工作进程从数据库读取。
+    expected_version: int | None = Field(default=None, ge=1, strict=True)
+    use_current_prompt: bool = Field(default=False, strict=True)
+
+
+class ClipVersionRestore(BaseModel):
+    expected_version: int | None = Field(default=None, ge=1, strict=True)
 
 
 class ClipPatch(BaseModel):
@@ -633,6 +642,18 @@ class ClipPatch(BaseModel):
     # 开场画面当尾帧（仅 H3 T8 这类能按需接首尾帧的工作流生效）。手动首帧由生成任务写入，
     # 不走这里，避免只改标记却没有真正生成画面。
     first_frame_mode: Literal["auto", "none", "first_last"] | None = None
+    # 用本项目已有素材做首帧，地址只用于确认仍是用户刚选中的那张图。
+    first_frame_asset_id: str | None = Field(default=None, min_length=1, max_length=36)
+    first_frame_asset_url: str | None = Field(default=None, min_length=1, max_length=1024)
+
+    @model_validator(mode="after")
+    def check_first_frame_selection(self):
+        if self.first_frame_asset_id is not None or self.first_frame_asset_url is not None:
+            if not self.first_frame_asset_id or not self.first_frame_asset_url or self.expected_version is None:
+                raise ValueError("指定首帧时请同时提供素材、当前图片和片段版本")
+            if self.first_frame_mode is not None:
+                raise ValueError("不能同时指定手动首帧和其他参考方式")
+        return self
 
 
 class ProjectStageIn(BaseModel):

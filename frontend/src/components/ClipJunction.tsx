@@ -81,6 +81,8 @@ export interface Junction {
   breakpoint?: boolean
   /* 出片时真会接上一段尾帧（衔接类型 + 首帧设置）；旧后端没有这个字段 */
   follows_previous?: boolean | null
+  /* 前段重出时会标记本段成片过期，同场换机位也可能受影响。 */
+  invalidated_by_previous?: boolean
 }
 
 type JunctionAction = 'set_kind' | 'ignore' | 'clear' | 'set_break' | 'clear_break'

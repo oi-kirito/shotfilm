@@ -20,7 +20,7 @@ const last: Episode = {
 function open(config = {}, script = Promise.resolve({ raw_text: '', episodes: [last] })) {
   vi.mocked(get).mockResolvedValueOnce({ project: { config } }).mockReturnValueOnce(script)
   const confirm = vi.fn().mockResolvedValue(true)
-  vi.mocked(useAsk).mockReturnValue({ confirm, prompt: vi.fn() })
+  vi.mocked(useAsk).mockReturnValue({ confirm, prompt: vi.fn(), choose: vi.fn() })
   const callbacks = { onClose: vi.fn(), onAdded: vi.fn(), onEpisodesRefreshed: vi.fn() }
   render(<EpisodeContinuationModal projectId="p" lastEpisode={last} {...callbacks} />)
   return { ...callbacks, confirm }

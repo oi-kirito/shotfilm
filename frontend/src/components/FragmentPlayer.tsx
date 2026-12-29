@@ -83,6 +83,7 @@ export default function FragmentPlayer({
   clipVideos = {},
   onReplaceFirstFrame,
   onPlayingChange,
+  suspended = false,
   replay,
   onReplay,
   expanded = false,
@@ -106,6 +107,7 @@ export default function FragmentPlayer({
   onReplaceFirstFrame?: () => void
   /** 把播放器实际播放状态同步给片段条，用于突出「当前播放到哪」 */
   onPlayingChange?: (playing: boolean) => void
+  suspended?: boolean
   replay?: ShotReplay | null
   onReplay?: (shot: ShotReplay | null) => void
   expanded?: boolean
@@ -154,6 +156,14 @@ export default function FragmentPlayer({
   const lastSeg = useRef(NONE) // 拖动时别对同一镜反复发切段
   const ptr = useRef(false) // 指针已经处理过，抑制随之而来的 click
   const draggingRef = useRef(false)
+
+  // 整集预览接管播放时，连尚未加载完成的自动续播也要停下。
+  useEffect(() => {
+    if (!suspended) return
+    wantPlay.current = false
+    els.forEach(ref => ref.current?.pause())
+    setPlaying(false)
+  }, [suspended, els])
 
   const activeRef = useRef(active)
   activeRef.current = active
@@ -314,7 +324,10 @@ export default function FragmentPlayer({
   /** 某一层加载出第一帧了：如果正等它，就切过去 */
   const onLayerReady = useCallback(
     (i: number, el: HTMLVideoElement) => {
-      if (wantSwap.current !== i) return
+      // 换层的 effect 已经选中了空闲层，但 setLayers 还没把预加载的旧地址换掉。
+      // 旧视频的 readyState 不能消费新片段的定位和播放请求。
+      if (wantSwap.current !== i || !current?.id || layersRef.current[i] !== current.id ||
+          !curSrc || el.getAttribute('src') !== videoUrl(curSrc)) return
       wantSwap.current = NONE
       loading.current = false
       const d = el.duration
@@ -335,7 +348,7 @@ export default function FragmentPlayer({
       }
       setBufferRevision((n) => n + 1)
     },
-    [show, current?.id, current?.duration_sec],
+    [show, current?.id, current?.duration_sec, curSrc],
   )
 
   /* 换片段：决定用哪一层出画 */
@@ -747,8 +760,9 @@ export default function FragmentPlayer({
                 onLayerReady(i, e.currentTarget)
               }}
               /* 这段源坏了：别把切换卡在这儿，直接放行到它（至少显示 poster） */
-              onError={() => {
+              onError={(e) => {
                 if (!isCurrentLayer(i) && wantSwap.current !== i) return
+                if (layersRef.current[i] !== current?.id || !curSrc || e.currentTarget.getAttribute('src') !== videoUrl(curSrc)) return
                 setSlow(false)
                 wantPlay.current = false
                 seekFrac.current = null
@@ -773,7 +787,8 @@ export default function FragmentPlayer({
                 setPosId(current.id)
                 setDur(Number.isFinite(d) && d > 0 ? d : Number(current.duration_sec) || 0)
               }}
-              onPlay={() => {
+              onPlay={e => {
+                if (suspended) return e.currentTarget.pause()
                 if (isCurrentLayer(i)) setPlaying(true)
               }}
               onPause={(e) => {
@@ -790,7 +805,7 @@ export default function FragmentPlayer({
               }}
               onEnded={() => {
                 if (!isCurrentLayer(i)) return
-                if (replay && onReplay) return
+                if (suspended || (replay && onReplay)) return
                 /* 有下一段就直接续上，别先把 playing 落回 false —— 中间那一帧里
                    大播放键会闪回画面上（用户报：切段时「播放框会跳」）。接着播的
                    状态由新层的 onPlay 接管；真没得续了才落回暂停态。

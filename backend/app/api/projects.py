@@ -20,9 +20,13 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.models.project import PROJECT_STYLES, PROJECT_TYPES
 
 from app.services.clip_versions import (
+    adjustment_conflict,
+    asset_image_state,
     backfill_clip_video_versions,
+    discard_auto_first_frame,
     invalidate_asset_visuals,
     mark_video_stale,
+    same_scene_for_invalidation,
     snapshot_clip,
     snapshot_clip_video,
     sync_clip_refs_from_prompt,
@@ -66,6 +70,7 @@ from app.schemas import (
     AnalyzeIn,
     ClipGroupIn,
     ClipPatch,
+    ClipVersionRestore,
     CharacterPatchIn,
     ClipPromptIn,
     ClipReviewIn,
@@ -117,7 +122,7 @@ from app.services.model_catalog import (
     recommend_voice,
 )
 from app.services.tasks.handlers.comic import DEFAULT_STYLE, asset_image_params  # noqa: F401
-from app.services.tasks.handlers.comic import storyboard_ckpt_summary
+from app.services.tasks.handlers.comic import _invalidate_chain_followers, storyboard_ckpt_summary
 from app.services import style_presets
 from app.services import audio_library as audio_lib  # 11-27：项目音频库
 from app.services.asset_images import image_ids_by_url
@@ -219,6 +224,10 @@ async def _comic_cards(session, projects: list[Project]) -> dict[str, dict]:
     if not ids:
         return {}
 
+    # 旧图可以在重出期间继续使用。图是否存在与 ready 状态分别统计。
+    whitespace = " \t\r\n\u3000"
+    missing_image = func.trim(func.coalesce(ProjectAsset.image_url, ""), whitespace) == ""
+    has_prompt = func.trim(func.coalesce(ProjectClip.prompt, ""), whitespace) != ""
     asset_rows = (
         await session.execute(
             select(
@@ -244,6 +253,7 @@ async def _comic_cards(session, projects: list[Project]) -> dict[str, dict]:
                         else_=0,
                     )
                 ),
+                func.sum(case((missing_image, 1), else_=0)),
             )
             .where(ProjectAsset.project_id.in_(ids))
             .group_by(ProjectAsset.project_id)
@@ -298,22 +308,23 @@ async def _comic_cards(session, projects: list[Project]) -> dict[str, dict]:
             select(
                 ProjectClip.project_id,
                 func.count(ProjectClip.id),
-                # 有提示词、且没过期才算「写好了」：成员变了的旧提示词也计入「没写提示词」
+                # 过期稿仍然需要更新，但与从未写过的片段分开计数。
                 func.sum(case((and_(
-                    func.length(func.coalesce(ProjectClip.prompt, "")) > 0,
+                    has_prompt,
                     func.coalesce(ProjectClip.prompt_stale, False).is_(False),
                 ), 1), else_=0)),
+                func.sum(case((and_(has_prompt, ProjectClip.prompt_stale.is_(True)), 1), else_=0)),
             )
             .where(ProjectClip.project_id.in_(ids))
             .group_by(ProjectClip.project_id)
         )
     ).all()
-    clip_counts = {row[0]: (int(row[1] or 0), int(row[2] or 0)) for row in clip_rows}
+    clip_counts = {row[0]: tuple(int(v or 0) for v in row[1:]) for row in clip_rows}
 
     out: dict[str, dict] = {}
     for project in projects:
-        total_assets, ready_assets, voice_total, voice_ready = assets.get(
-            project.id, (0, 0, 0, 0)
+        total_assets, ready_assets, voice_total, voice_ready, missing_images = assets.get(
+            project.id, (0, 0, 0, 0, 0)
         )
         episode_count = episodes.get(project.id, 0)
         fragment_total, fragment_ready = fragments.get(project.id, (0, 0))
@@ -327,7 +338,7 @@ async def _comic_cards(session, projects: list[Project]) -> dict[str, dict]:
         else:
             progress = 60 + int(fragment_ready / fragment_total * 40)
 
-        clip_total, prompt_clips = clip_counts.get(project.id, (0, 0))
+        clip_total, prompt_clips, stale_prompts = clip_counts.get(project.id, (0, 0, 0))
         step = progress_stage(
             analyzed=bool((project.config_json or {}).get("analyzed")),
             episode_count=episode_count, asset_total=total_assets, asset_ready=ready_assets,
@@ -338,12 +349,14 @@ async def _comic_cards(session, projects: list[Project]) -> dict[str, dict]:
             "episode_count": episode_count,
             "asset_total": total_assets,
             "asset_ready": ready_assets,
+            "asset_image_missing": missing_images,
             "voice_total": voice_total,
             "voice_ready": voice_ready,
             "fragment_total": fragment_total,
             "fragment_ready": fragment_ready,
-            # 首页卡片「N 个片段没写提示词 ›」：片段表只留当前版本，直接用上面那次聚合的差值，不多查库
+            # 兼容旧客户端，missing 仍包含过期稿。新客户端相减即得真正空白的片段数。
             "clip_prompt_missing": max(0, clip_total - prompt_clips),
+            "clip_prompt_stale": stale_prompts,
             "progress": min(progress, 100),
             "stage": step["stage"],
             "progress_step": step,
@@ -372,7 +385,7 @@ async def list_projects(
     total = (await session.execute(select(func.count()).select_from(stmt.subquery()))).scalar() or 0
     rows = (
         await session.execute(
-            stmt.order_by(Project.updated_at.desc()).limit(limit).offset(offset)
+            stmt.order_by(Project.updated_at.desc(), Project.id.desc()).limit(limit).offset(offset)
         )
     ).scalars().all()
     cards = await _comic_cards(session, list(rows))
@@ -1666,9 +1679,10 @@ async def patch_project_asset(
         asset.ref_urls = [u for u in body.ref_urls if u][:6] or None
     if body.image_url is not None:
         # 本地上传 / 素材中心选图：直接落成已就绪，不再走生图；新图记成一套形象（11-27）
+        before = asset_image_state(asset)
         if body.image_url and asset.image_url != body.image_url:
             record_new_look(asset, body.image_url, body.look_source or "upload")
-        await _use_asset_image(session, p, asset, body.image_url)
+        await _use_asset_image(session, p, asset, body.image_url, previous=before)
     if body.audio_url is not None:
         asset.audio_url = body.audio_url or None
         asset.audio_seconds = body.audio_seconds if asset.audio_url else None
@@ -1682,12 +1696,13 @@ async def patch_project_asset(
     return {"asset": project_asset_out(asset)}
 
 
-async def _use_asset_image(session: AsyncSession, p, asset: ProjectAsset, url: str) -> None:
+async def _use_asset_image(session: AsyncSession, p, asset: ProjectAsset, url: str, *, previous=None) -> None:
     """把 url 设成这个素材的当前图（PATCH 换图和「设为当前形象」共用同一套副作用）。"""
     if asset.image_url != url:
-        await invalidate_asset_visuals(session, asset)
+        previous = previous or asset_image_state(asset)
+        asset.image_url = url
+        await invalidate_asset_visuals(session, asset, previous=previous)
     asset.asset_id = (await image_ids_by_url(session, p.user_id, {url})).get(url) if url else None
-    asset.image_url = url
     asset.status = "ready"
     # 用户 11-24 决定：上传 / 换图也记下当时的生效风格 hash，之后改了项目风格同样提示「需重新生成」
     try:
@@ -1772,7 +1787,7 @@ async def put_asset_look_plans(
     project_id: str, asset_id: str, body: LookPlansIn, user: CurrentUser, session: SessionDep,
 ) -> dict:
     """11-28：改各套形象的名字 / 从第几集开始 / 绑哪张已有的图；plans 为空 = 不要形象规划。"""
-    from app.services.clip_looks import clip_reference_sources, lock_plan_asset, normalize_plans
+    from app.services.clip_looks import clip_reference_sources, lock_plan_asset, normalize_plans, pinned_character_clip_ids
 
     p = await _own(session, user, project_id)
     asset = await lock_plan_asset(session, p.id, asset_id)
@@ -1801,12 +1816,14 @@ async def put_asset_look_plans(
             plan["look_id"] = None
     before = []
     if previous != plans:
+        pinned = await pinned_character_clip_ids(session, asset)
         rows = await session.execute(
             select(ProjectClip, ProjectEpisode.index).join(ProjectEpisode, ProjectEpisode.id == ProjectClip.episode_id)
             .where(ProjectClip.project_id == p.id, ProjectClip.is_current.is_(True))
         )
         before = [(clip, index, clip_reference_sources(asset, clip, index)) for clip, index in rows
-                  if asset.id in (clip.referenced_asset_ids or []) or f"[creative-asset:{asset.id}]" in (clip.prompt or "")]
+                  if clip.id in pinned or asset.id in (clip.referenced_asset_ids or [])
+                  or f"[creative-asset:{asset.id}]" in (clip.prompt or "")]
     # 11-28：绑上的那套图还没起名字时，用规划的名字（素材卡上就不是「第 1 套」了）
     renamed = False
     for plan in plans:
@@ -1818,9 +1835,10 @@ async def put_asset_look_plans(
         asset.looks = storable(items)
     asset.look_plans = plans or None
     for clip, index, refs in before:
-        if clip_reference_sources(asset, clip, index) != refs:
+        current = clip_reference_sources(asset, clip, index)
+        if current != refs:
             clip.version = int(clip.version or 1) + 1
-            await mark_video_stale(session, clip)
+            await mark_video_stale(session, clip, clear_auto_frames=current[0] != refs[0])
     await session.flush()
     return {"asset": project_asset_out(asset)}
 
@@ -1846,19 +1864,22 @@ async def delete_project_asset_look(
     p, asset = await _own_asset(session, user, project_id, asset_id)
     if find_look(getattr(asset, "looks", None), look_id, asset.image_url) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "这套形象不存在，请刷新页面")
+    before = asset_image_state(asset)
     looks, next_url, was_current = remove_look(getattr(asset, "looks", None), look_id, asset.image_url)
     asset.looks = storable(looks)
     if was_current:
         removed = asset.image_url
         if next_url:
-            await _use_asset_image(session, p, asset, next_url)
+            await _use_asset_image(session, p, asset, next_url, previous=before)
         else:
-            await invalidate_asset_visuals(session, asset)
             asset.image_url = None
             asset.asset_id = None
             asset.status = "pending"
+            await invalidate_asset_visuals(session, asset, previous=before)
         if removed and p.cover_url == removed:
             p.cover_url = next_url
+    elif asset.kind == "character":
+        await invalidate_asset_visuals(session, asset, previous=before)
     await session.flush()
     return {"asset": project_asset_out(asset)}
 
@@ -1914,6 +1935,8 @@ async def delete_project_asset(
     asset = await session.get(ProjectAsset, asset_id)
     if asset is None or asset.project_id != p.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "资产不存在")
+    if asset.image_url or asset.looks:
+        await invalidate_asset_visuals(session, asset)
     await session.delete(asset)
     return {"ok": True}
 
@@ -1932,7 +1955,7 @@ async def clear_project_asset_image(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "资产不存在")
     removed = asset.image_url
     if removed:
-        await invalidate_asset_visuals(session, asset)
+        before = asset_image_state(asset)
         # 11-27：删掉的这张也从形象里去掉，其余几套留着（卡片显示 0/N，可以再「设为当前」）
         asset.looks = storable([
             look for look in normalize_looks(getattr(asset, "looks", None), removed) if look["url"] != removed
@@ -1940,6 +1963,8 @@ async def clear_project_asset_image(
     asset.image_url = None
     asset.asset_id = None
     asset.status = "pending"
+    if removed:
+        await invalidate_asset_visuals(session, asset, previous=before)
     # 项目封面可能正是这张图，不跟着清掉的话项目列表中会挂一张死图
     if removed and p.cover_url == removed:
         p.cover_url = None
@@ -2436,27 +2461,12 @@ async def _sync_episode_clips(session: AsyncSession, ep: ProjectEpisode) -> None
     await session.flush()
 
 
-async def _episode_clips(session: AsyncSession, ep: ProjectEpisode) -> list[ProjectClip]:
+async def _episode_clips(session: AsyncSession, ep: ProjectEpisode) -> list[dict]:
     """整集片段（按片段号排）。顺带把成员分镜 id 挂上，供序列化用。"""
-    rows = (
-        await session.execute(
-            select(ProjectClip).where(ProjectClip.episode_id == ep.id).order_by(ProjectClip.index.asc())
-        )
-    ).scalars().all()
-    if not rows:
-        return []
-    ids = [c.id for c in rows]
-    members = (
-        await session.execute(
-            select(ProjectFragment.clip_id, ProjectFragment.id)
-            .where(ProjectFragment.clip_id.in_(ids))
-            .order_by(ProjectFragment.index.asc())
-        )
-    ).all()
-    by_clip: dict[str, list[str]] = {}
-    for clip_id, frag_id in members:
-        by_clip.setdefault(clip_id, []).append(frag_id)
-    return [clip_out(c, by_clip.get(c.id)) for c in rows]
+    from app.services.episode_export import episode_clips_with_members
+
+    rows, members = await episode_clips_with_members(session, ep)
+    return [clip_out(c, [f.id for f in members[c.id]]) for c in rows]
 
 
 async def _episode_fragments(session, ep: ProjectEpisode) -> dict:
@@ -2905,6 +2915,39 @@ async def _revive_failed_renders(
     return len(rows) + len(clips)
 
 
+async def _check_failed_selection(session, project_id: str, episode_id: str, user_id: str, body: RenderEpisodeIn):
+    """持有本集提交锁时核对失败范围。全部通过后才恢复失败预算，避免把空选择当成整集。"""
+    expected, ids = body.failed_clip_versions, body.fragment_ids
+    if (not expected or not ids or len(ids) != len(set(ids)) or body.follow_chain
+            or not body.reset or "reset" not in body.model_fields_set or body.fresh or body.mode != "video"):
+        raise HTTPException(422, "仅重试明确选中的失败片段，请重新选择")
+    clips = (await session.scalars(select(ProjectClip).where(
+        ProjectClip.project_id == project_id, ProjectClip.episode_id == episode_id,
+        ProjectClip.is_current.is_(True), ProjectClip.id.in_(expected),
+    ).order_by(ProjectClip.index).with_for_update())).all()
+    if {c.id: c.version for c in clips} != expected:
+        raise HTTPException(409, "片段或提示词已更新，请重新核对失败清单")
+    members = (await session.scalars(select(ProjectFragment).where(
+        ProjectFragment.project_id == project_id, ProjectFragment.episode_id == episode_id,
+        ProjectFragment.clip_id.in_(expected),
+    ).order_by(ProjectFragment.index).with_for_update())).all()
+    if {f.id for f in members} != set(ids) or {f.clip_id for f in members} != set(expected):
+        raise HTTPException(409, "分镜已变化，请重新核对失败清单")
+    failed = {"failed", "failed_hard"}
+    failed_ids = {f.clip_id for f in members if f.status in failed}
+    if any(f.status == "rendering" for f in members) or any(
+        c.video_status in ("ready", "rendering") or c.prompt_stale or not (c.prompt or "").strip()
+        or (c.video_status not in failed and c.id not in failed_ids) for c in clips
+    ):
+        raise HTTPException(409, "所选片段的出片状态或提示词已变化，请重新核对失败清单")
+    tasks = {f.task_id for f in members if f.task_id}
+    if tasks and await session.scalar(select(TaskRun.id).where(
+        TaskRun.user_id == user_id, TaskRun.id.in_(tasks),
+        TaskRun.result["video_submission_pending"].as_string().is_not(None),
+    ).limit(1)):
+        raise HTTPException(409, "视频提交结果尚未确认，请先到模型渠道核对任务记录，避免重复提交")
+
+
 @router.post("/{project_id}/episodes/{episode_id}/render", summary="生成本集（建任务）")
 async def render_episode(
     project_id: str,
@@ -2919,6 +2962,8 @@ async def render_episode(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "分集不存在")
     if body.mode == "video":
         await _ensure_episode_render_idle(session, user.id, ep.id, body.fragment_ids, follow_chain=body.follow_chain is True)
+    if body.failed_clip_versions is not None:
+        await _check_failed_selection(session, p.id, ep.id, user.id, body)
     # 明确点选或整集生成时，先恢复请求发起前已有的硬失败。
     await _revive_failed_renders(
         session,
@@ -3669,7 +3714,18 @@ async def generate_clip_prompts(
     ids = [i for i in dict.fromkeys(body.clip_ids or []) if i]
     if body.h3_preview_workflow and len(ids) != 1:
         raise HTTPException(422, "请选择一个分镜预览英文提示词")
-    if ids:
+    adjustment = {}
+    if body.expected_version is not None or body.use_current_prompt:
+        if len(ids) != 1 or body.h3_preview_workflow or body.expected_version is None:
+            raise HTTPException(422, "AI 调整需要指定一个片段和已核对的提示词版本")
+        clip = await session.get(ProjectClip, ids[0])
+        if clip is None or clip.project_id != p.id or clip.episode_id != ep.id:
+            raise HTTPException(404, "片段不存在于本集")
+        conflict = adjustment_conflict(clip, body.expected_version, body.use_current_prompt)
+        if conflict:
+            raise HTTPException(409, conflict)
+        adjustment = {"expected_version": body.expected_version, "use_current_prompt": body.use_current_prompt}
+    elif ids:
         found = (
             await session.execute(
                 select(ProjectClip.id).where(
@@ -3701,6 +3757,7 @@ async def generate_clip_prompts(
             "ratio": body.ratio or (p.config_json or {}).get("ratio"),
             # 「AI 调整」里用户补充的调整要求；没填就是 None，任务行为与以前一致
             "instruction": (body.instruction or "").strip() or None,
+            **adjustment,
         },
         max_attempts=1,
     )
@@ -3727,7 +3784,7 @@ async def set_clip_looks(
     只改片段上的选择，不改素材本身；选择变了的片段：版本号 +1，已有成片标过期（旧片保留）。
     片段里没出场这个角色的跳过。
     """
-    from app.services.clip_looks import clip_reference_sources, with_look
+    from app.services.clip_looks import clip_reference_sources, pinned_character_clip_ids, with_look
 
     p = await _own(session, user, project_id)
     ep = await session.get(ProjectEpisode, episode_id)
@@ -3756,17 +3813,19 @@ async def set_clip_looks(
         select(ProjectClip).where(ProjectClip.episode_id == ep.id, ProjectClip.id.in_(ids))
     )).scalars().all()
     updated, skipped, changed = [], [], []
+    pinned = await pinned_character_clip_ids(session, asset, episode_id=ep.id)
     for clip in sorted(clips, key=lambda c: c.index or 0):
-        if str(asset.id) not in {str(x) for x in (clip.referenced_asset_ids or [])}:
+        if clip.id not in pinned and str(asset.id) not in {str(x) for x in (clip.referenced_asset_ids or [])}:
             skipped.append(clip.index)
             continue
         before = clip_reference_sources(asset, clip, ep.index)
         clip.asset_looks = with_look(clip, asset.id, look)
         updated.append(clip.index)
-        if clip_reference_sources(asset, clip, ep.index) != before:
+        current = clip_reference_sources(asset, clip, ep.index)
+        if current != before:
             changed.append(clip.index)
             clip.version = int(clip.version or 1) + 1
-            await mark_video_stale(session, clip)
+            await mark_video_stale(session, clip, clear_auto_frames=current[0] != before[0])
     await session.flush()
     return {"updated": updated, "changed": changed, "skipped": skipped,
             "look": look, "asset_id": asset.id}
@@ -3878,6 +3937,7 @@ async def list_clip_versions(
         .all()
     )
     return {
+        "version": int(clip.version or 1),
         "items": [
             {
                 "id": None,
@@ -3894,6 +3954,7 @@ async def list_clip_versions(
                 "title": v.title,
                 "prompt": v.prompt,
                 "referenced_asset_ids": v.referenced_asset_ids or [],
+                "refs_from_prompt": v.referenced_asset_ids is None,
                 "is_current": False,
                 "created_at": v.created_at.isoformat() if v.created_at else None,
             }
@@ -3902,35 +3963,48 @@ async def list_clip_versions(
     }
 
 
+async def _restore_clip_prompt(
+    session: AsyncSession, clip: ProjectClip, ver: ProjectClipVersion,
+) -> None:
+    """提示词历史和成片历史共用一次受版本保护的换稿，素材顺序跟着原稿走。"""
+    await _advance_clip_version(session, clip)
+    snapshot_clip(session, clip)
+    clip.prompt = ver.prompt
+    clip.prompt_edited = bool(ver.prompt)
+    if ver.referenced_asset_ids is None:
+        # 没存过素材列表的老稿只按自身内联标记和 @名称 重建，不继承换稿前的引用。
+        await sync_clip_refs_from_prompt(session, clip)
+        return
+    ids = list(ver.referenced_asset_ids)
+    if ids:
+        valid = set((await session.scalars(select(ProjectAsset.id).where(
+            ProjectAsset.project_id == clip.project_id, ProjectAsset.id.in_(ids),
+        ))).all())
+        ids = [aid for aid in ids if aid in valid]
+    clip.referenced_asset_ids = ids
+
+
 @router.post(
     "/{project_id}/clips/{clip_id}/versions/{version_id}/restore",
     summary="把历史版本换回当前",
 )
 async def restore_clip_version(
-    project_id: str, clip_id: str, version_id: str, user: CurrentUser, session: SessionDep
+    project_id: str, clip_id: str, version_id: str, user: CurrentUser, session: SessionDep,
+    body: ClipVersionRestore | None = None,
 ) -> dict:
     p = await _own(session, user, project_id)
     clip = await _own_clip(session, p, clip_id)
+    if body and body.expected_version is not None and body.expected_version != int(clip.version or 1):
+        raise HTTPException(409, "当前稿已更新，请重新核对后再换回。")
     ver = await session.get(ProjectClipVersion, version_id)
     if ver is None or ver.clip_id != clip.id or ver.video_url is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "版本不存在")
-    await _advance_clip_version(session, clip)
-    # 交换而不是复制：当前那份存成历史，选中的回到片段上，选中行删掉。
-    # 这样版本总数不变，也不会出现「同一条内容既在当前又在历史」。
-    snapshot_clip(session, clip)
-    clip.prompt = ver.prompt
-    clip.prompt_edited = bool(ver.prompt)
+    previous_refs = list(clip.referenced_asset_ids or [])
+    await _restore_clip_prompt(session, clip, ver)
     if ver.title is not None:
         clip.title = ver.title
-    # 历史稿里写到的资产可能和当前稿不同，引用列表必须跟着一起回滚；
-    # 否则恢复文稿后仍把当前稿的参考图发给上游。
-    # 旧版本行建列前没存引用，只能从文稿内联标记兼容；新版本按原值精确恢复。
-    if ver.referenced_asset_ids is None:
-        await sync_clip_refs_from_prompt(session, clip)
-    else:
-        clip.referenced_asset_ids = list(ver.referenced_asset_ids)
     # 换稿就是换一版提示词；已有成片不再对得上当前稿
-    await mark_video_stale(session, clip)
+    await mark_video_stale(session, clip, clear_auto_frames=previous_refs != (clip.referenced_asset_ids or []))
     await session.delete(ver)
     await session.flush()
     members = (
@@ -4038,18 +4112,17 @@ async def restore_clip_render_version(
 
     # 交换而不是复制：当前成片先存历史，选中的这条回到片段上。
     snapshot_clip_video(session, clip)
+    tail_changed = (clip.video_url, clip.last_frame_url) != (ver.video_url, ver.last_frame_url)
+    previous_refs = list(clip.referenced_asset_ids or [])
+    saved_prompt = (ver.prompt or "").strip()
     # 只认真正的 True：直接调用函数时 with_prompt 可能是 Query(False) 默认对象，它是真值
-    if with_prompt is True and (ver.prompt or "").strip() and (ver.prompt or "").strip() != (clip.prompt or "").strip():
-        # 「连提示词一起恢复」：当前提示词先进提示词历史，再换成这次成片当时的那份
-        snapshot_clip(session, clip)
-        clip.prompt = ver.prompt
-        clip.prompt_edited = True
-        if ver.referenced_asset_ids is not None:
-            clip.referenced_asset_ids = list(ver.referenced_asset_ids)
-    same_prompt = (ver.prompt or "").strip() == (clip.prompt or "").strip()
-    same_refs = list(ver.referenced_asset_ids or []) == list(
-        clip.referenced_asset_ids or []
-    )
+    if with_prompt is True and saved_prompt and (
+        saved_prompt != (clip.prompt or "").strip()
+        or (ver.referenced_asset_ids is not None and ver.referenced_asset_ids != previous_refs)
+    ):
+        await _restore_clip_prompt(session, clip, ver)
+    same_prompt = saved_prompt == (clip.prompt or "").strip()
+    same_refs = list(ver.referenced_asset_ids or []) == list(clip.referenced_asset_ids or [])
     clip.video_url = ver.video_url
     clip.last_frame_url = ver.last_frame_url
     clip.video_status = "ready" if same_prompt and same_refs else "stale"
@@ -4062,7 +4135,11 @@ async def restore_clip_render_version(
         )
     ).scalars().all()
     for member in members:
+        if previous_refs != (clip.referenced_asset_ids or []):
+            discard_auto_first_frame(member)
         member.status = "ready"
+    if tail_changed:
+        await _invalidate_chain_followers(session, clip)
     await session.delete(ver)
     await session.flush()
     return {"clip": clip_out(clip, [f.id for f in members])}
@@ -4182,6 +4259,34 @@ async def bridge_clip(
     return {'task': task_out(task)}
 
 
+async def _checked_opening_asset(session: AsyncSession, project: Project, body: ClipPatch) -> str:
+    """请求中的地址只参与比对。限定本项目素材的当前本地图片，不接收任意文件路径。"""
+    from starlette.concurrency import run_in_threadpool
+
+    url = await session.scalar(select(ProjectAsset.image_url).where(
+        ProjectAsset.id == body.first_frame_asset_id, ProjectAsset.project_id == project.id,
+    ).with_for_update())
+    if not url or url != body.first_frame_asset_url:
+        raise HTTPException(409, "首帧素材已更换或删除，请刷新后重新选择")
+    parts = url.removeprefix("/static/").split("/")
+    if (not url.startswith("/static/") or any(part in ("", ".", "..") for part in parts)
+            or any(char in url for char in "\\:%?#\0")
+            or (len(parts) >= 3 and parts[0] in ("uploads", "generated") and parts[1] != project.user_id)):
+        raise HTTPException(409, "请从当前项目选择可用的本地图片作为首帧")
+    try:
+        path = storage.local_path(url)
+        if (path and storage.guess_kind(path) == "image"
+                and path.resolve().is_relative_to(storage.static_root().resolve())
+                and path.is_file() and path.stat().st_size):
+            issue = await run_in_threadpool(storage.media_aspect_issue, path, _project_ratio(project.config_json or {}))
+            if issue:
+                raise HTTPException(409, f"首帧{issue}。请选择与项目画幅匹配的图片。")
+            return url
+    except (OSError, ValueError, RuntimeError):
+        pass
+    raise HTTPException(409, "首帧素材文件不可用，请重新选择图片")
+
+
 @router.patch("/{project_id}/clips/{clip_id}", summary="改片段（标题 / 提示词文档）")
 async def patch_clip(
     project_id: str, clip_id: str, body: ClipPatch, user: CurrentUser, session: SessionDep
@@ -4191,15 +4296,36 @@ async def patch_clip(
     data = body.model_dump(exclude_unset=True)
     expected_version = data.pop("expected_version", None)
     if expected_version is not None and expected_version != int(clip.version or 1):
+        if body.first_frame_asset_id or body.first_frame_mode:
+            raise HTTPException(409, "片段或首帧已更新，请刷新后重新选择")
         raise HTTPException(409, "提示词已更新，请重新载入最新稿后再保存。当前草稿尚未覆盖。")
     first_frame_mode = data.pop("first_frame_mode", None)
+    frame_updates = []
+    if first_frame_mode or body.first_frame_asset_id:
+        if not clip.is_current:
+            raise HTTPException(409, "片段已变化，请刷新后重新选择首帧")
+        selected = await _checked_opening_asset(session, p, body) if body.first_frame_asset_id else None
+        members = await _clip_members(session, clip)
+        if not members or any(m.episode_id != clip.episode_id for m in members):
+            raise HTTPException(409, "片段分镜已变化，请刷新后重新选择首帧")
+        for i, member in enumerate(members):
+            origin = member.first_frame_origin or "auto"
+            if selected and i == 0:
+                if origin != "manual" or member.first_frame_url != selected:
+                    frame_updates.append((member, "manual", selected))
+            elif selected and origin != "auto":
+                # 合并片段可能带入多张手动图或旧首尾帧策略，指定新开场时只保留首镜的选择。
+                frame_updates.append((member, "auto", None))
+            elif first_frame_mode and origin != first_frame_mode:
+                frame_updates.append((member, first_frame_mode, None))
     previous_prompt = clip.prompt or ""
+    previous_refs = list(clip.referenced_asset_ids or [])
     prompt_changed = "prompt" in data and (data.get("prompt") or "") != previous_prompt
     refs_changed = (
         "referenced_asset_ids" in data
-        and (data["referenced_asset_ids"] or []) != (clip.referenced_asset_ids or [])
+        and (data["referenced_asset_ids"] or []) != previous_refs
     )
-    if prompt_changed or refs_changed:
+    if prompt_changed or refs_changed or frame_updates:
         await _advance_clip_version(session, clip)
     # 参考图可以只绑定在片段上。即使正文未变，也要能恢复移除前的版本。
     if refs_changed or (prompt_changed and (data["prompt"] or "").strip()):
@@ -4223,21 +4349,13 @@ async def patch_clip(
             await sync_clip_refs_from_prompt(session, clip, previous_prompt=previous_prompt)
     if prompt_changed or refs_changed:
         clip.prompt_edited = refs_changed or bool((clip.prompt or "").strip())
-        await mark_video_stale(session, clip)
-    if first_frame_mode:
-        members = (
-            await session.execute(
-                select(ProjectFragment)
-                .where(ProjectFragment.clip_id == clip.id)
-                .order_by(ProjectFragment.index.asc())
-            )
-        ).scalars().all()
-        for member in members:
-            # auto / none 都不再保留某张旧图：auto 应该接上一段尾帧，
-            # none 则明确让模型按本段重新起画面。
-            member.first_frame_url = None
-            member.first_frame_origin = first_frame_mode
-        await mark_video_stale(session, clip)
+    for member, origin, url in frame_updates:
+        member.first_frame_url = url
+        member.first_frame_origin = origin
+        if member.status in ("pending", "framed"):
+            member.status = "framed" if url else "pending"
+    if prompt_changed or refs_changed or frame_updates:
+        await mark_video_stale(session, clip, clear_auto_frames=previous_refs != (clip.referenced_asset_ids or []))
     await session.flush()
     if prompt_changed or refs_changed or "shots" in data:
         # 停止编辑 6 秒后在后台编译英文稿（防抖：连续保存只合并成一次）
@@ -4496,6 +4614,10 @@ async def list_clip_junctions(project_id: str, episode_id: str, user: CurrentUse
         report["clip_id"] = clip.id
         report["previous_clip_id"] = prev.id
         report["follows_previous"] = follows_previous
+        # 同场切换机位可能不接尾帧，上一段变化仍会使本段旧片过期。断点截断两类依赖。
+        report["invalidated_by_previous"] = bool(
+            not entry.get("break") and (same_scene_for_invalidation(clip, prev) or follows_previous)
+        )
         # p11：衔接判成「同机位连续」，但这一段首帧设置不吃尾帧 → 写清楚，免得以为会接上
         if will_use_tail and follows_previous is False and report.get("kind") == "continuous":
             mode = comic_handlers._clip_first_frame_mode(cur_members)
@@ -4806,7 +4928,10 @@ def _apply_fragment_fields(session: AsyncSession, frag: ProjectFragment, data: d
     # 参考素材同理：只影响下一次出片，不动已有成片
     for field in _FRAGMENT_REF_FIELDS:
         if field in data:
-            setattr(frag, field, [u for u in (data[field] or []) if u] or None)
+            refs = [u for u in (data[field] or []) if u] or None
+            if field in ("character_asset_ids", "ref_image_urls") and refs != (getattr(frag, field, None) or None):
+                discard_auto_first_frame(frag)
+            setattr(frag, field, refs)
     for field in _FRAGMENT_TEXT_FIELDS:
         # 其余字段允许显式 null 清空；两条提示词不给 null —— 它们一变要连带把产物打回待生成
         if field in data and (field not in ("prompt", "video_prompt", "frame_prompt") or data[field] is not None):
@@ -4831,12 +4956,8 @@ def _apply_fragment_fields(session: AsyncSession, frag: ProjectFragment, data: d
         and frag.first_frame_url
         and data["frame_prompt"] != old_frame_prompt
     ):
-        # 首帧图提示词变了同理 —— 首帧图是这一镜的「第一帧」，不重出的话
-        # 视频模型仍然拿着旧的首帧当 image_url，新提示词等于没写。
-        frag.first_frame_url = None
-        frag.first_frame_origin = "auto"
-        if frag.status == "framed":
-            frag.status = "pending"
+        # 改构图文字只让自动派生图失效，不能撤销用户手选图或改掉首尾帧策略。
+        discard_auto_first_frame(frag)
     voice_changed = "voice_key" in data and data["voice_key"] != frag.voice_key
     if voice_changed:
         frag.voice_key = data["voice_key"]
@@ -4867,12 +4988,17 @@ async def patch_fragment(
     if expected_prompt is not None and expected_prompt != (frag.video_prompt or frag.prompt or ""):
         raise HTTPException(409, "提示词已更新，请保留画布草稿并刷新核对后再保存。")
     previous_prompt = frag.video_prompt or frag.prompt
+    previous_refs = {key: getattr(frag, key) or [] for key in _FRAGMENT_REF_FIELDS if key in data}
     _apply_fragment_fields(session, frag, data)
-    if frag.clip_id and (frag.video_prompt or frag.prompt) != previous_prompt:
+    prompt_changed = (frag.video_prompt or frag.prompt) != previous_prompt
+    refs_changed = any((getattr(frag, key) or []) != refs for key, refs in previous_refs.items())
+    if frag.clip_id and (prompt_changed or refs_changed):
         clip = await session.get(ProjectClip, frag.clip_id)
-        if clip is not None:
-            clip.version = int(clip.version or 1) + 1
-            await mark_video_stale(session, clip)
+        # 改选参考仍不打回已完成的片子。在途任务带着旧图，返回时须按提交版本识别旧片。
+        if clip is not None and (prompt_changed or clip.video_status == "rendering" or frag.status == "rendering"):
+            await _advance_clip_version(session, clip)
+            if prompt_changed:
+                await mark_video_stale(session, clip)
     if data.get("duration_sec") is not None:
         ep = await session.get(ProjectEpisode, episode_id)
         await _sync_episode_clips(session, ep)

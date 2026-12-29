@@ -16,6 +16,9 @@ from __future__ import annotations
 import math
 import re
 
+from app.services.dialogue import (
+    QUOTED_SPEECH, SPEECH_CPS, fragment_speech_lines, is_stage_field, is_visual_note, measure_speech,
+)
 from app.services.scene_direction import direction_text
 from app.services.production_rules import SHOT_CONTINUITY_RULES
 
@@ -364,6 +367,16 @@ def _pause_seconds(value, default: float) -> float:
         return default
 
 
+def _performance_steps(shot: dict) -> list[str]:
+    """兼容旧稿或模型返回的单段动作。仅按明确的步骤箭头分隔，保留句内停顿。"""
+    flow = shot.get("performance_flow")
+    if isinstance(flow, str):
+        flow = flow.split("→")
+    if not isinstance(flow, list):
+        return []
+    return [step.strip() for step in flow if isinstance(step, str) and step.strip()]
+
+
 def assign_timings(shots: list[dict], durations: list[float]) -> list[dict]:
     """给每个 shot 填 shot_number / start_sec / end_sec，并摊开台词时间。
 
@@ -377,10 +390,19 @@ def assign_timings(shots: list[dict], durations: list[float]) -> list[dict]:
         shot["shot_number"] = i + 1
         shot["start_sec"] = _round(start)
         shot["end_sec"] = _round(end)
+        # 首帧取第一步，视频按步骤和环境声逐项组装，字符串不能直接迭代。
+        if isinstance(shot.get("performance_flow"), str):
+            shot["performance_flow"] = _performance_steps(shot)
+        if isinstance(shot.get("sound_environment"), str):
+            shot["sound_environment"] = _norm_sound(shot)
 
-        lines = _speech_items(shot.get("speech"))
-        weights = [max(1, len(str(s.get("text") or ""))) for s in lines]
-        reading = [max(0.6, weight / 4.5) for weight in weights]
+        lines = [s for s in _speech_items(shot.get("speech")) if str(s.get("text") or "").strip()]
+        reading = []
+        for line in lines:
+            text = str(line["text"]).strip()
+            # 中文沿用带标点的节奏。中英混排按台词核对的英文词速算，不能每个字母占一个字。
+            seconds = measure_speech(text)[0] if re.search(r"[A-Za-z]", text) else len(text) / SPEECH_CPS
+            reading.append(max(0.6, seconds))
         reading_total = sum(reading) or 1.0
         timing = shot.get("speech_timing")
         timing = timing if isinstance(timing, dict) else {}
@@ -388,13 +410,14 @@ def assign_timings(shots: list[dict], durations: list[float]) -> list[dict]:
         tail = _pause_seconds(timing.get("tail_sec"), 0.3) if lines else 0.0
         pause = _pause_seconds(timing.get("turn_pause_sec"), 0.2)
         gaps = max(0, len(lines) - 1)
-        # Malformed/overlong pause requests must not consume the speech window.
+        # 完整表演能放下时保留明确的开口和接话时刻。超时才按原预算压缩停顿。
         reserved = lead + tail + pause * gaps
-        pause_budget = max(0.0, dur) * 0.4
-        if reading_total <= dur:
-            pause_budget = min(pause_budget, dur - reading_total)
-        scale = min(1.0, pause_budget / reserved) if reserved else 1.0
-        lead, tail, pause = lead * scale, tail * scale, pause * scale
+        if not timing or reading_total + reserved > dur + 1e-9:
+            pause_budget = max(0.0, dur) * 0.4
+            if reading_total <= dur:
+                pause_budget = min(pause_budget, dur - reading_total)
+            scale = min(1.0, pause_budget / reserved) if reserved else 1.0
+            lead, tail, pause = lead * scale, tail * scale, pause * scale
         cursor = lead
         available = max(0.0, dur - lead - tail - pause * gaps)
         span = min(available, reading_total)
@@ -464,7 +487,7 @@ def continuity_issues(shots: list[dict], previous_shots: list[dict] | None = Non
     for index, shot in enumerate(shots, 1):
         opening = '；'.join([
             str(shot.get('opening_composition') or ''),
-            str((shot.get('performance_flow') or [''])[0]),
+            *(_performance_steps(shot)[:1]),
         ])
         for character in (shot.get('start_state') or {}).get('characters') or []:
             name = str(character.get('character_name') or '').strip()
@@ -596,7 +619,7 @@ def _shot_visible_text(shot: dict) -> str:
     return "\n".join([
         str(shot.get("visual_content") or ""),
         str(shot.get("opening_composition") or ""),
-        *(str(step) for step in shot.get("performance_flow") or []),
+        *_performance_steps(shot),
     ])
 
 
@@ -952,6 +975,7 @@ def render_clip_markdown(
             shot_lines.append(f"- 整场机位：{inline_asset_refs(planned, refs)}")
         for key, title in (
             ("shot_size", "景别"),
+            ("opening_composition", "起幅构图"),
             ("composition", "构图"),
             ("camera_movement", "运镜手法"),
             ("spatial_blocking", "空间站位"),
@@ -960,6 +984,8 @@ def render_clip_markdown(
             ("transition_reason", "转场依据"),
         ):
             val = str(shot.get(key) or "").strip()
+            if key == "composition" and val == str(shot.get("opening_composition") or "").strip():
+                continue
             if val:
                 shot_lines.append(f"- {title}：{inline_asset_refs(val, refs)}")
         if shot_lines:
@@ -991,11 +1017,7 @@ def render_clip_markdown(
             visual.append(
                 f"- 画面内容：{inline_asset_refs(str(shot['visual_content']).strip(), refs)}"
             )
-        flow = [
-            inline_asset_refs(str(x).strip(), refs)
-            for x in (shot.get("performance_flow") or [])
-            if str(x).strip()
-        ]
+        flow = [inline_asset_refs(step, refs) for step in _performance_steps(shot)]
         if flow:
             visual.append(f"- 表演流程：{' → '.join(flow)}")
         if visual:
@@ -1108,12 +1130,42 @@ def first_scene_label(base_settings: dict | None, shots: list[dict]) -> str:
     return ""
 
 
-def strip_marks(text: str) -> str:
-    """剥掉正文里的编排标记（`△`、`**加粗**`、`【…】`），给模型当纯文本看。"""
-    text = re.sub(r"[△▲]", "", text or "")
-    text = text.replace("**", "")
-    text = re.sub(r"【[^】]*】", "", text)
-    return text.strip()
+_CARD_MARK = re.compile(QUOTED_SPEECH + r"|\*\*|[△▲]+|【([^】\n]*)】")
+
+
+def strip_marks(text: str, *, names: set[str] | None = None) -> str:
+    """清理排版，保留动作与对白的分界，以及决定发声方式的括注。"""
+    text = re.sub(r"(?m)^([ \t]*)[△▲]+", r"\1", text or "")
+
+    def clean(match: re.Match, *, plain: bool = False) -> str:
+        if match[0] == "**":
+            return ""
+        if match[0][0] in "△▲":
+            return "\n"
+        if match[1] is None:
+            return match[0]  # 引号里的栏目名和排版符号是原话。
+        label = re.split(r"[：:]", match[1], maxsplit=1)[0].strip()
+        if label in {"人名条", "字幕", "屏幕字幕", "弹幕"}:
+            return "\n"
+        # 【画面】后的姓名不代表发声。【动作：…】和【道具文字：…】可在一句对白中间，不能换行。
+        if is_visual_note(match[0]):
+            return match[0]
+        if is_stage_field(label) and label not in {"对白", "台词", "对话"}:
+            return "\n"
+        return "" if plain else match[0]
+
+    text = _CARD_MARK.sub(clean, text)
+    if "【" not in text:
+        return text.strip()
+    rows = []
+    for row in text.splitlines():
+        plain = _CARD_MARK.sub(lambda match: clean(match, plain=True), row)
+        # 【旁白】、【心声】、【角色名】等由台词解析器判定，避免维护第二份声源词表。
+        if row != plain and fragment_speech_lines(row, names=names) != fragment_speech_lines(plain, names=names):
+            rows.append(row)
+        else:
+            rows.append(plain)
+    return "\n".join(rows).strip()
 
 
 # ------------------------------------------------------------------ 生成结果校正
@@ -1126,8 +1178,8 @@ _RELATION_FIXES = (
 
 _TIME_WORDS = (
     ("傍晚", ("傍晚", "黄昏", "日落", "夕阳", "暮色")),
-    ("夜晚", ("深夜", "夜晚", "夜里", "晚上", "夜")),
-    ("白天", ("清晨", "早晨", "上午", "正午", "下午", "白天", "日间", "日")),
+    ("夜晚", ("深夜", "夜晚", "夜里", "晚上", "夜间")),
+    ("白天", ("清晨", "早晨", "上午", "正午", "下午", "白天", "日间", "白昼")),
 )
 
 
@@ -1185,6 +1237,11 @@ def _time_word(text: str):
         for word in words:
             if word in text:
                 return group, word
+    # 单字日夜只认场次标记和明确的光景，不能让日记、日历、节日、夜市改变时段。
+    if re.search(r"(?<!\w)夜(?!\w)|夜[色景幕空]|[入雨深]夜", text):
+        return "夜晚", "夜"
+    if re.search(r"(?<!\w)日(?!\w)|日景|白日(?!梦)", text):
+        return "白天", "日"
     return None
 
 
@@ -1194,6 +1251,11 @@ def align_scene_time(shots: list[dict], base_settings: dict | None = None) -> in
     场景描述比单独的 scene_time 字段更具体，冲突时以描述里的时间词为准。
     返回修正的镜头数。
     """
+    scenes = {
+        str(row["name"]).strip(): str(row.get("description") or "")
+        for row in (base_settings or {}).get("scenes") or []
+        if isinstance(row, dict) and row.get("name")
+    }
     fixed = 0
     for shot in shots:
         if not isinstance(shot, dict):
@@ -1203,7 +1265,8 @@ def align_scene_time(shots: list[dict], base_settings: dict | None = None) -> in
             str(shot.get(key) or "") for key in ("scene_description", "scene_continuity")
         ).strip()
         if not desc:
-            desc = "\n".join(_walk_strings(base_settings or {}))
+            name = strip_asset_refs(str(shot.get("scene_name") or "")).strip()
+            desc = next(iter(scenes.values())) if not name and len(scenes) == 1 else scenes.get(name, "")
         want = _time_word(desc)
         if want is None:
             continue
@@ -1225,6 +1288,12 @@ _CAMERA_MOTION_RE = re.compile(
     r"推近|推进|拉近|拉远|推镜|拉镜|摇镜|摇摄|[左右上下]摇|摇向|"
     r"移镜|平移|横移|移动|升降|上升|下降|环绕|跟随|跟拍"
 )
+_CAMERA_NEGATION = re.compile(
+    r"(?:不(?:要|得|能|可|许)?|禁止|避免|勿|无(?:需)?|没有)"
+    r"(?:任何|镜头|摄影机|进行|再|突然|[大小]幅度?|快速|缓慢|迅速|向[左右上下]|\s)*$"
+)
+_SHOT_SIZE = r"(?:大特写|特写|(?:大远|中近|中远|大全|远|全|中|近)景)"
+_CAMERA_FRAMING = re.compile(rf"{_SHOT_SIZE}|同框|居[左中右]|[左右]侧")
 _CAMERA_AMPLITUDE_RE = re.compile(r"幅度")
 _CAMERA_SPEED_RE = re.compile(r"速度|快|慢|缓|迅速|急促")
 _CAMERA_FAST_RE = re.compile(r"快|迅速|急促")
@@ -1248,6 +1317,17 @@ def is_unstable_camera_movement(text: str) -> bool:
     return False
 
 
+def _prohibits_camera_motion(part: str) -> bool:
+    """只含禁止项的分句不能占用主运镜。「禁止推近、拉远」的禁令延续到并列项。"""
+    end = 0
+    for motion in _CAMERA_MOTION_RE.finditer(part):
+        prefix = part[end:motion.start()]
+        if not (_CAMERA_NEGATION.search(prefix) or (end and re.fullmatch(r"[、和及或\s]+", prefix))):
+            return False
+        end = motion.end()
+    return bool(end)
+
+
 def normalize_camera_movement(shots: list[dict]) -> int:
     """Normalize unstable camera wording and fill missing amplitude/speed."""
     fixed = 0
@@ -1263,8 +1343,9 @@ def normalize_camera_movement(shots: list[dict]) -> int:
             fixed += 1
             continue
         parts = [p.strip() for p in re.split(r"[，,；;。]", raw) if p.strip()]
+        prohibited = {part for part in parts if _prohibits_camera_motion(part)}
         motion_index = next(
-            (i for i, part in enumerate(parts) if _CAMERA_MOTION_RE.search(part)),
+            (i for i, part in enumerate(parts) if part not in prohibited and _CAMERA_MOTION_RE.search(part)),
             None,
         )
         if motion_index is None:
@@ -1274,12 +1355,16 @@ def normalize_camera_movement(shots: list[dict]) -> int:
         motion_part = parts[motion_index]
         chosen = [
             part for part in parts[:motion_index]
-            if re.search(r"\d.*秒|起幅|开场|停留", part)
+            if part in prohibited or re.search(r"\d.*秒|起幅|开场|停留", part)
+            or (_CAMERA_FRAMING.search(part) and not re.search(r"固定|静止|锁死", part))
         ] + [motion_part]
         need_amplitude = not _CAMERA_AMPLITUDE_RE.search(motion_part)
         need_speed = not _CAMERA_SPEED_RE.search(motion_part)
         speed_tone = _camera_speed_tone(motion_part)
         for part in parts[motion_index + 1 :]:
+            if part in prohibited:
+                chosen.append(part)
+                continue
             negative = bool(re.match(r"不|禁止|勿", part))
             if _CAMERA_MOTION_RE.search(part) and not negative:
                 if re.search(r"随后|然后|接着|再|之后|秒后", part):
@@ -1307,7 +1392,8 @@ def normalize_camera_movement(shots: list[dict]) -> int:
         if _CAMERA_MOTION_RE.search(raw):
             additions: list[str] = []
             if need_amplitude:
-                additions.append("幅度大" if re.search(r"大幅|快速|迅速", raw) else "幅度小")
+                large = any(re.search(r"大幅|快速|迅速", part) for part in chosen if part not in prohibited)
+                additions.append("幅度大" if large else "幅度小")
             if need_speed:
                 additions.append("速度平稳")
             if additions or raw != original:
@@ -1320,11 +1406,33 @@ def normalize_camera_movement(shots: list[dict]) -> int:
     return fixed
 
 
-_SHOT_SIZE = r"(?:大特写|特写|(?:大远|中近|中远|大全|远|全|中|近)景)"
 _SHOT_SIZE_TRANSITION = re.compile(
     rf"^(?:从|由)?\s*({_SHOT_SIZE})\s*(?:缓慢|慢慢|快速|逐渐)?\s*"
     rf"(?:转到?|推近|拉远|摇[向到至]|移[向到至]|[到至→])\s*[到至]?\s*{_SHOT_SIZE}$"
 )
+
+
+def edited_camera_fields(document: str, shots: list[dict]) -> dict[str, dict[str, str]]:
+    """从提交用的干净文稿读取手改运镜、景别。多镜按原镜号对应，缺失、空白或重复冲突时不猜。"""
+    original = {str(shot.get("shot_number") or i): shot for i, shot in enumerate(shots, 1)}
+    current = next(iter(original)) if len(original) == 1 else ""
+    fields = {"运镜手法": "camera_movement", "景别": "shot_size"}
+    values: dict[tuple[str, str], set[str]] = {}
+    for row in document.splitlines():
+        row = row.strip()
+        if heading := re.match(r"^(?:####\s+)?镜头\s*(\d+)(?=[｜|\s]|$)", row):
+            current = heading[1]
+        elif re.match(r"^#{1,4}\s", row):
+            current = ""
+        elif current in original and (field := re.fullmatch(r"-\s*(运镜手法|景别)\s*[：:]\s*(.+)", row)):
+            values.setdefault((current, fields[field[1]]), set()).add(field[2])
+    edits: dict[str, dict[str, str]] = {}
+    for (number, key), candidates in values.items():
+        if len(candidates) == 1:
+            value = next(iter(candidates))
+            if value != strip_asset_refs(str(original[number].get(key) or "")).strip():
+                edits.setdefault(number, {})[key] = value
+    return edits
 
 
 def normalize_shot_size(shots: list[dict]) -> int:
@@ -1367,7 +1475,7 @@ def sanitize_screen_text(shots: list[dict]) -> int:
         if not isinstance(shot, dict):
             continue
         changed = False
-        for key in ("composition", "visual_content", "performance_flow"):
+        for key in ("composition", "opening_composition", "visual_content", "performance_flow"):
             raw = shot.get(key)
             if isinstance(raw, str) and raw:
                 cleaned = strip_screen_text(raw)
@@ -1496,20 +1604,49 @@ def lock_shot_costumes(shots: list[dict], descriptions: dict[str, str],
     return changes
 
 
+_SPEECH_LEAD = re.compile(
+    r"(?:[说问答喊](?:道|出)?|[念读]出|台词|对白|旁白|\b(?:says|asks|replies|answers|whispers))\s*[:：]?$", re.I,
+)
+_SENTENCE_BREAKS = "。！？.!?；;…~～\r\n"
+
+
 def drop_spoken_text(value: str, lines: list[str]) -> str:
     """画面字段里不复述台词原文：引号里的台词、整句台词都换成「这句台词」。
 
     H3 曾把台词「打烊了」烧进画面；画面描述里出现原句会让模型更想把它写出来。
     """
     text = str(value or "")
-    for line in lines:
-        core = str(line or "").strip().strip("。！？!?，,…~～ ")
-        if len(core) < 3:
-            continue
-        pattern = re.escape(core) + r"[。！？!?，,…~～]*"
-        text = re.sub(r"[「“\"‘']" + pattern + r"[」”\"’']", "这句台词", text)
-        text = re.sub(pattern, "这句台词", text)
-    return text
+    cores = {str(line or "").strip().strip("。！？!?，,…~～ ") for line in lines}
+    # 同镜有「别回头」和「别回头看」时先匹配长句，避免短句把长句截断。
+    words = "|".join(re.escape(core) for core in sorted(cores, key=len, reverse=True)
+                     if len(core) >= 3 and core in text)
+    if not words:
+        return text
+    pattern = rf"([「『“\"‘'](?:{words})[。！？!?，,…~～]*[」』”\"’'])|(?:{words})"
+
+    def replace(match: re.Match) -> str:
+        if match[1]:
+            return "这句台词"
+        # 「叶青喊打开门！林逸打开门，停在门槛内。」第二处是动作，不是重复台词。
+        before = text[:match.start()].rstrip(" \t")
+        after = text[match.end():].lstrip(" \t")
+        if after and after[0] not in _SENTENCE_BREAKS + "，,":
+            return match[0]
+        # 读数中的小数点和千分位逗号不构成句界。
+        if ((match[0][-1].isdigit() and re.match(r"[.,]\d", after))
+                or (match[0][0].isdigit() and re.search(r"\d[.,]$", before))):
+            return match[0]
+        if (not before or before[-1] in _SENTENCE_BREAKS) and (not after or after[0] in _SENTENCE_BREAKS):
+            return "这句台词"
+        if _SPEECH_LEAD.search(before):
+            return "这句台词"
+        if before.endswith(("：", ":")):
+            label = re.split(r"[。！？.!?；;\n]", before)[-1]
+            if fragment_speech_lines(label + match[0]):
+                return "这句台词"
+        return match[0]
+
+    return re.sub(pattern, replace, text)
 
 
 def strip_spoken_from_visuals(shots: list[dict]) -> int:

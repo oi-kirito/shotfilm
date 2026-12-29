@@ -13,7 +13,8 @@ import hashlib
 import json
 from dataclasses import asdict
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.orm import load_only
 
 from app.models import ProjectClip, ProjectFragment
 from app.services import storage
@@ -27,23 +28,41 @@ def _file(url: str | None):
     return path if path is not None and path.is_file() else None
 
 
-async def collect_episode_segments(session, episode, clip_ids=None) -> list[Segment]:
-    stmt = select(ProjectClip).where(ProjectClip.episode_id == episode.id)
+async def episode_clips_with_members(session, episode, clip_ids=None):
+    """工作台和导出共用当前片段及其成员。旧数据未写 clip_id 时按本集片段号归组。"""
+    project_id = getattr(episode, "project_id", None)
+    stmt = select(ProjectClip).where(
+        ProjectClip.episode_id == episode.id, ProjectClip.is_current.is_(True),
+    )
+    if project_id:
+        stmt = stmt.where(ProjectClip.project_id == project_id)
     if clip_ids:
         stmt = stmt.where(ProjectClip.id.in_(clip_ids))
-    clips = (await session.execute(stmt.order_by(ProjectClip.index.asc()))).scalars().all()
+    clips = (await session.execute(stmt.order_by(ProjectClip.index, ProjectClip.id))).scalars().all()
     if not clips:
-        return []
-    frags = (
-        await session.execute(
-            select(ProjectFragment)
-            .where(ProjectFragment.clip_id.in_([c.id for c in clips]))
-            .order_by(ProjectFragment.index.asc())
-        )
-    ).scalars().all()
-    by_clip: dict[str, list] = {}
+        return [], {}
+    by_clip = {c.id: [] for c in clips}
+    by_index = {c.index: c.id for c in clips if c.index > 0}
+    members = select(ProjectFragment).where(
+        ProjectFragment.episode_id == episode.id,
+        or_(ProjectFragment.clip_id.in_(list(by_clip)), ProjectFragment.clip_id.is_(None)),
+    ).options(load_only(
+        ProjectFragment.id, ProjectFragment.index, ProjectFragment.clip_id, ProjectFragment.clip_index,
+        ProjectFragment.duration_sec, ProjectFragment.status, ProjectFragment.video_url,
+    ))
+    if project_id:
+        members = members.where(ProjectFragment.project_id == project_id)
+    frags = (await session.execute(members.order_by(ProjectFragment.index, ProjectFragment.id))).scalars().all()
     for f in frags:
-        by_clip.setdefault(f.clip_id, []).append(f)
+        # 已绑定的镜头始终以真实 ID 为准。片段号 0 是用户主动解散的镜头。
+        key = f.clip_id or by_index.get(f.index if f.clip_index is None else f.clip_index)
+        if key in by_clip:
+            by_clip[key].append(f)
+    return clips, by_clip
+
+
+async def collect_episode_segments(session, episode, clip_ids=None) -> list[Segment]:
+    clips, by_clip = await episode_clips_with_members(session, episode, clip_ids)
 
     out: list[Segment] = []
     for c in clips:
@@ -55,25 +74,32 @@ async def collect_episode_segments(session, episode, clip_ids=None) -> list[Segm
             duration=duration,
             clip_id=c.id,
         )
-        clip_file = _file(c.video_url)
-        if clip_file is not None:
-            seg.paths = [clip_file]
-            seg.source = "clip"
-            seg.stale = str(c.video_status or "") == "stale"
+        if c.video_url:
+            # 整段已选定版本时，分镜可能是更早的单镜成片。文件丢失不能偷偷改用另一版。
+            clip_file = _file(c.video_url)
+            if clip_file is None:
+                seg.reason = "成片文件丢失"
+            else:
+                seg.paths = [clip_file]
+                seg.source = "clip"
+                seg.stale = c.video_status != "ready"
         else:
             urls = [f.video_url for f in members]
             files = [_file(u) for u in urls]
             seg.paths = [p for p in files if p is not None]
             seg.included_shots = [f.index for f, path in zip(members, files) if path]
             seg.missing_shots = [f.index for f, path in zip(members, files) if not path]
-            seg.stale = bool(seg.paths) and (str(c.video_status or "") == "stale" or any(
-                str(f.status or "") == "stale" for f, path in zip(members, files) if path
-            ))
+            # 逐镜项目的片段状态可以一直是 pending，成员是否就绪才是出片依据。
+            # 重出中或重出失败时 video_url 会保留旧片，仍可预览但必须标明旧版。
+            seg.stale = bool(seg.paths) and (
+                c.video_status in ("stale", "rendering", "failed", "failed_hard")
+                or any(f.status != "ready" for f, path in zip(members, files) if path)
+            )
             if members and all(files):
                 seg.source = "fragments"
             elif any(files):
                 seg.reason = "部分分镜未出片"
-            elif c.video_url or any(urls):
+            elif any(urls):
                 seg.reason = "成片文件丢失"
             else:
                 seg.reason = "未出片"

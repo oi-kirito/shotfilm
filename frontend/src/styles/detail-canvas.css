@@ -49,3 +49,156 @@ html.sf-canvas-route .sf-canvas-editor .beef-canvas-edge-group .beef-canvas-edge
   stroke-width: calc(5px * min(var(--canvas-inverse-scale, 1), 3));
   font-weight: 600;
 }
+
+/* 窄屏适应画布后，仍给进度和停止按钮留出可读、可点的空间。 */
+@media (max-width: 760px) {
+  .sf-canvas-editor .sf-node-card:not(.has-media) > .sf-node-generation-overlay {
+    padding-inline: 10%;
+  }
+  .sf-canvas-editor .sf-node-generation-overlay b {
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .sf-canvas-editor .sf-node-generation-overlay small {
+    font-size: 12px;
+  }
+  .sf-canvas-editor .sf-node-generation-overlay button {
+    height: 40px;
+    padding-inline: 13px;
+    font-size: 13px;
+  }
+}
+
+/* 重试带文字，不能继承缩放栏图标的 30px 固定宽度。 */
+.sf-canvas-editor .sf-canvas-tools .sh-canvas-info:has(button) {
+  padding-right: 3px;
+}
+.sf-canvas-editor .sf-canvas-tools .sh-canvas-info button {
+  width: max-content;
+  height: 26px;
+  margin-left: 8px;
+  padding-inline: 10px;
+}
+
+/* 正文内的替换菜单挂在 body 下，固定搜索栏，仅滚动素材列表。 */
+html.sf-canvas-route .sf-node-ref-picker {
+  grid-template-columns: minmax(0, 1fr);
+  border-radius: 12px;
+}
+html.sf-canvas-route .sf-node-ref-picker-head b,
+html.sf-canvas-route .sf-node-ref-picker-list button span {
+  font-size: 13px;
+}
+html.sf-canvas-route .sf-node-ref-picker-head b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.sf-canvas-route .sf-node-ref-picker-head button {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  color: #d6dbe2;
+  font-size: 18px;
+}
+html.sf-canvas-route .sf-node-ref-picker > input {
+  font-size: 13px;
+  height: 36px;
+}
+html.sf-canvas-route .sf-node-ref-picker-list {
+  overscroll-behavior: contain;
+}
+html.sf-canvas-route .sf-node-ref-picker-list button {
+  min-height: 44px;
+  gap: 10px;
+}
+html.sf-canvas-route .sf-node-ref-picker-list small {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: #ffffff0d;
+  color: #c2c9d3;
+  font-size: 11px;
+  white-space: nowrap;
+}
+html.sf-canvas-route .sf-node-ref-picker-list .is-current small {
+  color: #ded4ff;
+  background: #9276ff29;
+}
+html.sf-canvas-route .sf-node-ref-picker-list button:focus-visible {
+  outline: 2px solid var(--cv-accent, #9276ff);
+  outline-offset: -2px;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  html.sf-canvas-route .sf-node-ref-picker > input { font-size: 16px; }
+  html.sf-canvas-route .sf-node-ref-picker-head button { width: 38px; height: 36px; }
+}
+
+/* 视频预览请求失败时复用播放条的避让与反向缩放，窄卡片优先保留重试。 */
+.sf-canvas-editor .sf-node-preview.output .sf-node-preview-notice {
+  opacity: 1;
+  pointer-events: auto;
+  justify-content: center;
+  background: rgb(12 13 20 / 88%);
+  color: #f2f2f7;
+  font: 12px/1.3 var(--sans, sans-serif);
+}
+.sf-node-preview-notice strong {
+  font-weight: 500;
+  margin-right: auto;
+  padding-left: 6px;
+  white-space: nowrap;
+}
+.sf-node-preview-notice strong.is-loading {
+  margin: auto;
+  padding: 8px 0;
+  color: #ddd9ff;
+}
+.sf-node-preview-notice button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 5px;
+  background: #43356b;
+  font: inherit;
+  color: #fff;
+  cursor: pointer;
+}
+.sf-node-preview-notice button b { font-weight: 500; }
+.sf-node-preview-notice .sf-node-original-video { background: #ffffff18; }
+.sf-node-preview-notice button:hover { background: #5d4993; }
+@media (pointer: coarse) {
+  .sf-node-preview-notice button { min-height: 38px; }
+}
+@container player (max-width: 250px) {
+  .sf-node-preview-notice .sf-node-original-video { display: none; }
+}
+@container player (max-width: 178px) {
+  .sf-node-preview-notice button svg { display: none; }
+}
+@container player (max-width: 154px) {
+  .sf-node-preview-notice strong:not(.is-loading) {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    overflow: hidden;
+  }
+  .sf-node-preview-notice button { width: 100%; padding-inline: 0; }
+}
+@container player (max-width: 75px) {
+  .sf-node-preview-notice strong.is-loading { font-size: 10px; }
+}
+@container player (max-width: 50px) {
+  .sf-node-preview-notice button svg { display: block; }
+  .sf-node-preview-notice button b { display: none; }
+  .sf-node-preview-notice strong.is-loading { font-size: 0; }
+  .sf-node-preview-notice strong.is-loading::after { content: '…'; font-size: 14px; }
+}

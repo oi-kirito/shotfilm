@@ -33,6 +33,7 @@ import type { LibraryProject } from '../components/LibraryAssetDetail'
 import TopBar from '../components/TopBar'
 import ChipSelect, { type ChipOption } from '../components/ChipSelect'
 import Empty from '../components/Empty'
+import PromptRetryDialog, { isPromptRetry } from './comic-workspace/PromptRetryDialog'
 import { IconChevron, IconClose, IconCopy, IconRefresh } from '../components/Icons'
 import '../styles/tasks-page.css'
 import '../styles/q-canvas.css'
@@ -730,6 +731,7 @@ export default function Tasks({ feed }: { feed: TaskFeed }) {
   const [projects, setProjects] = useState<LibraryProject[]>([])
   const [labels, setLabels] = useState<Map<string, string>>(() => new Map())
   const [retrying, setRetrying] = useState<Set<string>>(() => new Set())
+  const [promptRetry, setPromptRetry] = useState<Task | null>(null)
   const [canceling, setCanceling] = useState<Set<string>>(() => new Set())
   const [retried, setRetried] = useState<Record<string, string>>(() => readJSON(sessionStorage, RETRIED_KEY, {}))
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
@@ -1047,10 +1049,21 @@ export default function Tasks({ feed }: { feed: TaskFeed }) {
       return next
     })
 
+  const retryAccepted = useCallback((previous: Task, task: Task, duplicate = false) => {
+    setRetried((m) => ({ ...m, [previous.id]: task.id }))
+    toast.ok(duplicate ? '同样的任务已经在运行了，没有重复提交' : `已重新提交「${taskName(previous)}」，进度显示在「进行中」`)
+    void feed.reload(task)
+    void currentRefresh.current?.('silent')
+  }, [feed, toast])
+
   const onRetry = useCallback(
     async (t: Task) => {
       const key = `retry:${t.id}`
       if (lockRef.current.has(key)) return
+      if (isPromptRetry(t)) {
+        setPromptRetry(t)
+        return
+      }
       /* G2（11-25）：出图、出片、配音、云机这类花钱的任务，重试前先确认；写稿、拆分镜等不花钱的直接重试 */
       const confirm = retryConfirmOf(t, taskName(t))
       if (confirm && !(await ask.confirm({ ...confirm, danger: true }))) return
@@ -1059,10 +1072,7 @@ export default function Tasks({ feed }: { feed: TaskFeed }) {
       lock(setRetrying, t.id, true)
       try {
         const out = await post<{ task: Task; duplicate?: boolean }>(`/tasks/${t.id}/retry`)
-        setRetried((m) => ({ ...m, [t.id]: out.task.id }))
-        toast.ok(out.duplicate ? '同样的任务已经在运行了，没有重复提交' : `已重新提交「${taskName(t)}」，进度显示在「进行中」`)
-        void feed.reload(out.task)
-        void currentRefresh.current?.('silent')
+        retryAccepted(t, out.task, out.duplicate)
       } catch (e) {
         toast.err(`重试没有提交成功：${configFixOf(e).text}`)
       } finally {
@@ -1070,7 +1080,7 @@ export default function Tasks({ feed }: { feed: TaskFeed }) {
         lock(setRetrying, t.id, false)
       }
     },
-    [ask, feed, toast],
+    [ask, retryAccepted, toast],
   )
 
   const onRetryGroup = useCallback(
@@ -1369,6 +1379,16 @@ export default function Tasks({ feed }: { feed: TaskFeed }) {
           {body}
         </div>
       </div>
+      {promptRetry && <PromptRetryDialog
+        task={promptRetry}
+        textModel=""
+        beforeSubmit={async () => ''}
+        onClose={() => setPromptRetry(null)}
+        onSubmitted={(task, _count, duplicate) => {
+          setPromptRetry(null)
+          retryAccepted(promptRetry, task, duplicate)
+        }}
+      />}
     </>
   )
 }

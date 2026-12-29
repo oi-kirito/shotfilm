@@ -12,13 +12,13 @@ from app.schemas import ClipPatch, FragmentPatch
 from app.api.project_canvas import merge_workspace_media
 from app.services.canvas_graph import blank_graph
 from app.models import Base, Project, ProjectAsset, ProjectClip
-from app.models.project import ProjectClipVersion
+from app.models.project import ProjectClipVersion, ProjectFragment
 
 
 def setup_edit(monkeypatch):
     clip = SimpleNamespace(
         id="c1", prompt="旧稿", version=3, video_status="ready",
-        video_url="/static/old.mp4",
+        video_url="/static/old.mp4", referenced_asset_ids=[],
     )
     result = Mock()
     result.rowcount = 1
@@ -135,6 +135,64 @@ async def test_remove_last_reference_without_prompt_change(monkeypatch, before, 
     )
     assert clip.version == 4
     projects.snapshot_clip.assert_called_once()
+
+
+@pytest.mark.parametrize("version", [0, -1, True, "2", 1.5])
+def test_history_restore_rejects_invalid_versions(version):
+    with pytest.raises(ValueError):
+        projects.ClipVersionRestore(expected_version=version)
+
+
+@pytest.mark.asyncio
+async def test_prompt_history_compares_and_restores_the_reviewed_revision_only(monkeypatch):
+    monkeypatch.setattr(projects, "_queue_h3_precompile", AsyncMock())
+    user = SimpleNamespace(id="u")
+    engine = create_async_engine("sqlite+aiosqlite://")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as session:
+            session.add_all([
+                Project(id="p1", user_id="u"),
+                ProjectAsset(id="day", project_id="p1", name="渡口日景", kind="scene"),
+                ProjectAsset(id="night", project_id="p1", name="渡口夜景", kind="scene"),
+                ProjectClip(id="c1", project_id="p1", episode_id="e1", version=3,
+                            prompt="渡口", referenced_asset_ids=["day"], video_url="/old.mp4"),
+                ProjectClipVersion(id="old", clip_id="c1", project_id="p1", prompt="渡口",
+                                   referenced_asset_ids=["night"]),
+            ])
+            for i, origin in enumerate(("manual", "auto"), 1):
+                session.add(ProjectFragment(id=origin, index=i, project_id="p1", episode_id="e1",
+                                            clip_id="c1", first_frame_origin=origin,
+                                            first_frame_url=f"/{origin}.jpg", status="framed"))
+        async with sessions.begin() as session:
+            history = await projects.list_clip_versions("p1", "c1", user, session)
+            assert history["version"] == 3
+            assert [item["referenced_asset_ids"] for item in history["items"]] == [["day"], ["night"]]
+            await projects.patch_clip("p1", "c1", ClipPatch(prompt="新场景", expected_version=3), user, session)
+        async with sessions.begin() as session:
+            with pytest.raises(HTTPException) as conflict:
+                await projects.restore_clip_version("p1", "c1", "old", user, session,
+                                                    projects.ClipVersionRestore(expected_version=history["version"]))
+            assert conflict.value.status_code == 409
+            latest = await projects.list_clip_versions("p1", "c1", user, session)
+            assert latest["version"] == 4 and latest["items"][0]["prompt"] == "新场景"
+            assert len(latest["items"]) == 3
+            assert (await session.get(ProjectFragment, "auto")).first_frame_url == "/auto.jpg"
+            result = await projects.restore_clip_version("p1", "c1", "old", user, session,
+                                                         projects.ClipVersionRestore(expected_version=4))
+            assert result["clip"]["version"] == 5
+            assert result["clip"]["referenced_asset_ids"] == ["night"]
+            assert result["clip"]["video_status"] == "stale"
+            assert (await session.get(ProjectFragment, "auto")).first_frame_url is None
+            assert (await session.get(ProjectFragment, "manual")).first_frame_url == "/manual.jpg"
+            after = await projects.list_clip_versions("p1", "c1", user, session)
+            assert len(after["items"]) == 3
+            assert any(item["prompt"] == "新场景" and item["referenced_asset_ids"] == ["day"]
+                       for item in after["items"][1:])
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

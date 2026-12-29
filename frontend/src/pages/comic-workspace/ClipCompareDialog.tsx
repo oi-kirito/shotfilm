@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Flag, Repeat2 } from 'lucide-react'
 import { IconPause, IconPlay, IconVolume, IconVolumeOff } from '../../components/Icons'
 import Modal from '../../components/Modal'
@@ -24,15 +24,30 @@ type Props = { onClose: () => void } & ({
   onPreview: () => void
 })
 
+type Resume = { seconds: number; prompts: boolean; version?: string }
+
 export default function ClipCompareDialog(props: Props) {
+  // 只有同一对画布视频或同一条当前成片的重试、换版才共用查看位置。
+  const source = 'videos' in props ? props.videos.map(v => [v.projectId, v.id, v.video_url])
+    : [props.projectId, props.clipId, props.current.video_url]
+  return <Comparison key={JSON.stringify(source)} {...props} />
+}
+
+function Comparison(props: Props) {
   const title = 'videos' in props ? '视频对照' : '成片对比 · 片段 ' + String(props.clipNumber).padStart(2, '0')
-  const key = 'videos' in props ? props.videos.map(v => v.id) : [props.clipId, props.current.video_url, props.history.id]
+  const key = 'videos' in props ? 'canvas' : props.history.id
   const [attempt, setAttempt] = useState(0)
+  const [resume, setResume] = useState<Resume>()
   const [audio, setAudio] = useState(0)
   const [slow, setSlow] = useState(false)
+  function reload(point: Resume) {
+    setResume(point)
+    if (point.version && !('videos' in props)) props.onChoose(point.version)
+    else setAttempt(n => n + 1)
+  }
   return (
     <Modal open width={1150} title={title} onClose={props.onClose}>
-      <TakePair {...props} key={[...key, attempt].join('|')} retry={() => setAttempt(n => n + 1)}
+      <TakePair {...props} key={key + '|' + attempt} resume={resume} reload={reload}
         audio={audio} setAudio={setAudio} slow={slow} setSlow={setSlow} />
     </Modal>
   )
@@ -41,15 +56,19 @@ export default function ClipCompareDialog(props: Props) {
 function TakePair(props: Props & {
   audio: number; setAudio: (index: number) => void
   slow: boolean; setSlow: (slow: boolean) => void
-  retry: () => void
+  resume?: Resume
+  reload: (point: Resume) => void
 }) {
-  const { audio, setAudio, slow, setSlow, retry } = props
+  const { audio, setAudio, slow, setSlow, resume, reload } = props
   const canvas = 'videos' in props
   const [current, history] = canvas ? props.videos : [props.current, props.history]
   const names = canvas ? ['视频 A', '视频 B'] : ['当前版', '历史版']
   const [left, right] = canvas ? props.videos : [props, props]
   const { a, b, durations, ready, pause, setError, playing, setPlaying, mediaEvents, status } = useClipPair(names[0], names[1])
   const [position, setPosition] = useState(0)
+  const prompts = useRef<HTMLDetailsElement>(null)
+  const track = useRef<HTMLInputElement>(null)
+  const pending = useRef(resume)
   const duration = Math.min(...durations)
   const { user } = useAuth()
   const marks = useMemo(() => [history.video_url, current.video_url].flatMap((url, i) => {
@@ -72,6 +91,21 @@ function TakePair(props: Props & {
     if (b.current.currentTime !== next) b.current.currentTime = next
     setPosition(next)
   }
+
+  function changePair(version?: string) {
+    // 加载失败后浏览器可能已把 currentTime 清零，使用上一次同步成功的位置。
+    const seconds = pending.current?.seconds ?? position
+    reload({ seconds, prompts: prompts.current?.open ?? false, version })
+  }
+
+  useEffect(() => {
+    const point = pending.current
+    if (!ready || !point) return
+    pending.current = undefined
+    // 两边均已解码后只还原一次，较短版本止于共同终点。换版不沿用原标记和循环。
+    seek(point.seconds)
+    if (!point.version && document.activeElement === document.body) track.current?.focus()
+  }, [ready])
 
   function play(from?: number) {
     const left = a.current, right = b.current
@@ -109,7 +143,7 @@ function TakePair(props: Props & {
   }, [playing, duration, audio, looping, start, end, slow])
 
   return (
-    <div className="sh-compare">
+    <div className="sh-compare sh-take-comparison">
       <div className="sh-compare-pair">
         {[current, history].map((take, i) => {
           const name = names[i]
@@ -118,7 +152,8 @@ function TakePair(props: Props & {
             <div key={i} className="sh-compare-take">
               <div className="sh-compare-label">
                 {canvas ? <strong>{name}</strong> : i === 0 ? <strong>当前版 V{String(props.versions.length).padStart(2, '0')}</strong> : (
-                  <select aria-label="对比历史版本" value={history.id!} onChange={e => props.onChoose(e.target.value)}>
+                  <select aria-label="对比历史版本" value={history.id!} autoFocus={!!resume?.version}
+                    onChange={e => changePair(e.target.value)}>
                     {props.versions.map((v, index) => v.id && v.video_url !== current.video_url && (
                       <option key={v.id} value={v.id}>历史版 V{String(props.versions.length - index).padStart(2, '0')}</option>
                     ))}
@@ -140,18 +175,19 @@ function TakePair(props: Props & {
           )
         })}
       </div>
-      {status(retry)}
-      {ready && Math.abs(durations[0] - durations[1]) > 0.05 && (
-        <div className="sh-compare-status">两版时长不同，同步播放前 {duration.toFixed(1)} 秒</div>
-      )}
+      {status(() => changePair())}
       <div className="sh-compare-track">
         <button type="button" className="sh-compare-play" aria-label={playing ? '同步暂停' : '同步播放'}
           disabled={!ready} onClick={() => playing ? seek(a.current!.currentTime, true) : play()}>
           {playing ? <IconPause /> : <IconPlay />}
         </button>
-        <input type="range" aria-label="同步进度" min={0} max={duration} step={0.1} value={position}
+        <input ref={track} type="range" aria-label="同步进度" min={0} max={duration} step={0.1} value={position}
           disabled={!ready} onChange={e => seek(e.target.valueAsNumber)} />
-        <span>{position.toFixed(1)} / {duration.toFixed(1)} 秒</span>
+        <span>
+          {ready && Math.abs(durations[0] - durations[1]) > 0.05 &&
+            <small title="两版时长不同，同步播放到较短版本结束">共同范围</small>}
+          {position.toFixed(1)} / {duration.toFixed(1)} 秒
+        </span>
       </div>
       {!!marks.length && (
         <div className="sh-compare-marks" role="region" aria-label="审片标记对照">
@@ -197,7 +233,7 @@ function TakePair(props: Props & {
         {!canvas && <button type="button" onClick={props.onPreview} title="回到工作台预览，不更换当前成片">单独预览历史版</button>}
       </div>
       {(current.prompt || history.prompt) && (
-        <details>
+        <details ref={prompts} open={resume?.prompts}>
           <summary>对照提示词</summary>
           <div className="sh-compare-pair">
             <div><strong>{canvas ? 'A · 节点当前稿' : '当前编辑稿'}</strong><p>{current.prompt || '暂无提示词'}</p></div>

@@ -38,6 +38,16 @@ function EditableRow({
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(text)
   const [saving, setSaving] = useState(false)
+  const pending = editing && !!onSave && (saving || draft.trim() !== text.trim())
+  useEffect(() => {
+    if (!pending) return
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [pending])
   /* 11-26 打磨16：取消 / 保存后焦点回到「改」按钮（输入框卸载后焦点会丢到页面最上面）。hook 在提前 return 之前 */
   const editBtn = useRef<HTMLButtonElement>(null)
   const backToButton = () => window.requestAnimationFrame(() => editBtn.current?.focus())
@@ -58,12 +68,17 @@ function EditableRow({
             className="sf-textarea"
             rows={Math.min(8, Math.max(2, Math.ceil(draft.length / 40)))}
             value={draft}
+            data-shot-pending={pending || undefined}
             autoFocus
             disabled={saving}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) { event.stopPropagation(); return }
               if (event.key === 'Escape') { event.stopPropagation(); cancel() }
-              else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void commit() }
+              else if ((event.ctrlKey || event.metaKey) && (event.key === 'Enter' || event.key.toLowerCase() === 's')) {
+                event.preventDefault()
+                if (!event.repeat) void commit()
+              }
             }}
             aria-label={`修改${label}`}
           />
@@ -204,6 +219,11 @@ function list(value: unknown): unknown[] {
   return Array.isArray(value) ? value : []
 }
 
+// 早期保存的动作和环境音也可能是整段文字，编辑时不能把已有内容显示成空值。
+function descriptions(value: unknown) {
+  return (typeof value === 'string' ? [value] : list(value)).map(str).filter(Boolean)
+}
+
 function secRange(shot: Shot): string {
   const a = Number(shot.start_sec)
   const b = Number(shot.end_sec)
@@ -292,12 +312,12 @@ export default function ClipShotsView({
         const save = (field: ShotEditField) => onEdit ? (value: string) => onEdit(shotIndex, field, value) : undefined
         const meta = [secRange(shot), str(shot.shot_size), str(shot.camera_movement)].filter(Boolean)
         const scene = [str(shot.scene_name), str(shot.scene_time)].filter(Boolean).join(' · ')
-        const flow = list(shot.performance_flow).map(str).filter(Boolean)
+        const flow = descriptions(shot.performance_flow)
         const states = list(shot.character_states)
           .map((row) => row as Shot)
           .filter((row) => str(row.character_name) && str(row.state))
         const speech = list(shot.speech).map((row) => row as Shot).filter((row) => str(row.text))
-        const sounds = list(shot.sound_environment).map(str).filter(Boolean)
+        const sounds = descriptions(shot.sound_environment)
         /* clip.shots 与成员分镜按同一份排序构建（见后端 _official_member_shots），
            下标直接对应；老数据数量对不上时拿不到就不渲染这一行，不瞎猜。 */
         const fragment = fragments[shotIndex] as Fragment | undefined

@@ -2075,6 +2075,32 @@ html .sf-toasts {
   gap: 9px;
   margin-top: 18px;
 }
+.sf-ask:has(.sf-ask-choices) { max-width: 486px; display: flex; flex-direction: column; }
+.sf-ask:has(.sf-ask-choices) .sf-ask-top { overflow-y: auto; min-height: 0; }
+.sf-ask:has(.sf-ask-choices) .sf-ask-tt { flex: 1; }
+.sf-ask:has(.sf-ask-choices) .sf-ask-tt p { max-height: none; color: var(--text-2); }
+.sf-ask-choice-heading { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.sf-ask-choice-heading button {
+  display: grid; place-items: center; flex: none; width: 32px; height: 32px; margin: -4px 0;
+  border-radius: 8px; border: none; background: transparent; color: var(--text-2); cursor: pointer;
+}
+.sf-ask-choice-heading button:hover { color: var(--text); background: var(--panel-2); }
+.sf-ask-choices { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+.sf-ask-choices label {
+  flex: 1 0 auto; display: flex; align-items: center; justify-content: center; gap: 5px;
+  border: 1px solid var(--border); border-radius: 8px; padding: 9px 7px;
+  font-size: 12px; cursor: pointer; color: var(--text-2); font-variant-numeric: tabular-nums;
+}
+.sf-ask-choices input { accent-color: var(--accent); margin: 0; }
+.sf-ask-choices label:has(:checked) { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
+.sf-ask-choices label:has(:focus-visible) { outline: 2px solid var(--focus-color); outline-offset: -3px; }
+@media (max-width: 480px), (max-height: 420px) {
+  .sf-mask:has(.sf-ask-choices) { padding: 10px; grid-template-columns: minmax(0, 1fr); }
+  .sf-ask:has(.sf-ask-choices) { padding: 14px; max-height: calc(100dvh - 20px); }
+  .sf-ask:has(.sf-ask-choices) .sf-ask-ic { display: none; }
+  .sf-ask:has(.sf-ask-choices) .sf-ask-foot { margin-top: 12px; }
+  .sf-ask:has(.sf-ask-choices) .sf-ask-foot button { min-height: 38px; }
+}
 
 /* ---------- 登录页 ---------- */
 

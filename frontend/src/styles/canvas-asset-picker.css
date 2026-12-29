@@ -1,4 +1,6 @@
 /* ================= 画布 · 从素材库添加（CanvasAssetPicker） ================= */
+/* 只滚动素材结果。避免滚到末行后，外层弹窗把项目范围和搜索框也卷走。 */
+.sf-modal-body:has(> .sh-alp) { display: flex; flex-direction: column; flex: 1 1 auto; overflow: hidden; }
 .sh-alp { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
 .sh-alp-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .sh-alp-scope { display: inline-flex; padding: 3px; border-radius: 10px; background: #16161b; border: 1px solid #2a2a31; }
@@ -9,6 +11,7 @@
 .sh-alp-search:focus-within { border-color: #8b6bff; box-shadow: 0 0 0 3px rgba(139, 107, 255, 0.18); }
 .sh-alp-search input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: #f0f0f4; font-size: 13px; }
 .sh-alp-search input::placeholder { color: #6c6c76; }
+.sh-alp-search input::-webkit-search-cancel-button { display: none; }
 .sh-alp-clear { width: 20px; height: 20px; border: 0; border-radius: 50%; background: #2a2a31; color: #c8c8d0; font-size: 14px; line-height: 1; cursor: pointer; }
 .sh-alp-clear:hover { background: #3a3a44; color: #fff; }
 .sh-alp-count { font-size: 12px; color: #8a8a95; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -20,7 +23,7 @@
 .sh-alp-types button:not(.is-setting) + .is-setting { margin-left: 10px; }
 .sh-alp-types button:disabled { opacity: 0.4; cursor: not-allowed; }
 .sh-alp-types small { min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: #2a2a31; color: #b9b9c4; font-size: 10.5px; line-height: 16px; text-align: center; }
-.sh-alp-body { min-height: 320px; max-height: min(56vh, 560px); overflow: auto; margin: 0 -4px; padding: 2px 4px 4px; overscroll-behavior: contain; }
+.sh-alp-body { min-height: 0; height: min(56dvh, 560px); overflow: auto; margin: 0 -4px; padding: 4px; scroll-padding: 4px; overscroll-behavior: contain; }
 .sh-alp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
 .sh-alp-card { position: relative; display: flex; flex-direction: column; min-width: 0; padding: 0; border-radius: 12px; border: 1px solid #2a2a31; background: #17171c; color: inherit; text-align: left; cursor: pointer; overflow: hidden; transition: border-color 0.12s ease, transform 0.12s ease; }
 .sh-alp-card:hover { border-color: #4a4a56; }
@@ -69,11 +72,42 @@
 .sh-alp-foot-info em { font-style: normal; color: #f0c674; }
 .sh-alp-link { border: 0; background: transparent; padding: 0; color: #a58bff; font-size: 12.5px; cursor: pointer; }
 .sh-alp-link:hover { color: #c4b2ff; text-decoration: underline; }
-@media (max-width: 640px) {
+@media (max-width: 640px), (max-height: 540px) {
+  .sf-mask:has(.sh-alp) { padding: 8px; grid-template-columns: minmax(0, 1fr); }
+  .sf-modal:has(.sh-alp) { max-height: calc(100dvh - 16px); }
+  .sf-modal:has(.sh-alp) .sf-modal-head,
+  .sf-modal:has(.sh-alp) .sf-modal-body,
+  .sf-modal:has(.sh-alp) .sf-modal-foot { padding: 8px 12px; }
+  .sh-alp, .sh-alp-bar, .sh-alp-foot { gap: 6px; }
+  .sh-alp-search { min-width: 0; flex-basis: 150px; }
+  .sh-alp-scope button { padding: 0 10px; }
+  .sh-alp-types button { padding: 0 9px; }
+  .sh-alp-foot > .sf-btn { padding-inline: 10px; }
+  .sh-alp-grid { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 8px; }
+  .sh-alp-types button.is-setting:first-of-type, .sh-alp-types button:not(.is-setting) + .is-setting { margin-left: 0; }
+}
+@media (max-width: 479px) {
+  .sh-alp-bar { display: grid; grid-template-columns: 1fr auto; }
+  .sh-alp-scope { justify-self: start; }
+  .sh-alp-search { grid-area: 2 / 1 / 3 / -1; }
   .sh-alp-foot { flex-wrap: wrap; }
   .sh-alp-picked { order: -1; flex-basis: 100%; }
-  .sh-alp-grid { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); }
-  .sh-alp-types button.is-setting:first-of-type, .sh-alp-types button:not(.is-setting) + .is-setting { margin-left: 0; }
+}
+@media (max-width: 479px) and (min-height: 541px) {
+  .sh-alp-types { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  .sh-alp-types button { grid-column: span 3; justify-content: center; padding: 0 4px; }
+  .sh-alp-types button.is-setting { grid-column: span 4; }
+  .sh-alp-types-note { grid-column: 1 / -1; }
+}
+@media (max-height: 540px) {
+  .sf-modal:has(.sh-alp) .sf-modal-head { padding-block: 5px; }
+  .sf-modal:has(.sh-alp) .sf-modal-sub { display: none; }
+  .sf-modal:has(.sh-alp) .sf-modal-foot { padding-block: 4px; }
+  .sh-alp-types { flex: none; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+  .sh-alp-types > * { flex: none; white-space: nowrap; }
+  .sh-alp-thumb { aspect-ratio: 16 / 9; max-height: 20dvh; }
+  .sh-alp-meta { padding: 4px 8px; gap: 1px; }
+  .sh-alp-empty { min-height: 100%; padding: 8px; }
 }
 
 /* ================= 画布 · 合并视频（CanvasMergeVideosDialog） ================= */

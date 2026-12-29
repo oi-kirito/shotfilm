@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from 'react'
 import { api, get, post, setToken, setUnauthorizedHandler } from './api'
-import { IconAlert, IconHelp } from '../components/Icons'
+import { IconAlert, IconClose, IconHelp } from '../components/Icons'
 import type { TokenOut, User } from './types'
 
 /* ------------------------------ 登录态 ------------------------------ */
@@ -285,9 +285,11 @@ export type AskOpts = {
   input?: { value?: string; placeholder?: string }
 }
 
+type AskChoice = Omit<AskOpts, 'input'> & { label: string }
 type AskCtx = {
   confirm: (o: AskOpts) => Promise<boolean>
   prompt: (o: AskOpts) => Promise<string | null>
+  choose: (options: [AskChoice, AskChoice]) => Promise<number | null>
 }
 
 const AskContext = createContext<AskCtx | null>(null)
@@ -298,7 +300,7 @@ export function useAsk(): AskCtx {
   return ctx
 }
 
-type AskReq = AskOpts & { kind: 'confirm' | 'prompt' }
+type AskReq = AskOpts & { kind: 'confirm' | 'prompt' | 'choice'; choices?: AskChoice[]; index?: number }
 
 export function AskProvider({ children }: { children: ReactNode }) {
   const [req, setReq] = useState<AskReq | null>(null)
@@ -309,7 +311,7 @@ export function AskProvider({ children }: { children: ReactNode }) {
   const kindRef = useRef<AskReq['kind']>('confirm')
   /* 关掉后把焦点还给打开前的元素（键盘用户不会被丢回页面顶部） */
   const backFocus = useRef<HTMLElement | null>(null)
-  const open = useCallback((kind: AskReq['kind'], o: AskOpts) => {
+  const open = useCallback((request: AskReq) => {
     if (!resolver.current) {
       const el = document.activeElement
       backFocus.current = el instanceof HTMLElement && el !== document.body ? el : null
@@ -318,11 +320,11 @@ export function AskProvider({ children }: { children: ReactNode }) {
     const prev = resolver.current
     if (prev) {
       resolver.current = null
-      prev((kindRef.current === 'prompt' ? null : false) as never)
+      prev((kindRef.current === 'confirm' ? false : null) as never)
     }
-    kindRef.current = kind
-    setVal(o.input?.value ?? '')
-    setReq({ ...o, kind })
+    kindRef.current = request.kind
+    setVal(request.input?.value ?? '')
+    setReq(request)
     return new Promise<never>((res) => {
       resolver.current = res as (v: never) => void
     })
@@ -339,7 +341,7 @@ export function AskProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const cancel = useCallback(() => {
-    close(req?.kind === 'prompt' ? null : false)
+    close(req?.kind === 'confirm' ? false : null)
   }, [close, req])
 
   /* 打开时把焦点给输入框（prompt）或整卡（confirm），Enter/Esc 直接可用 */
@@ -390,8 +392,9 @@ export function AskProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<AskCtx>(
     () => ({
-      confirm: (o) => open('confirm', o) as Promise<boolean>,
-      prompt: (o) => open('prompt', o) as Promise<string | null>,
+      confirm: (o) => open({ ...o, kind: 'confirm' }) as Promise<boolean>,
+      prompt: (o) => open({ ...o, kind: 'prompt' }) as Promise<string | null>,
+      choose: (choices) => open({ ...choices[0], kind: 'choice', choices, index: 0 }) as Promise<number | null>,
     }),
     [open],
   )
@@ -423,8 +426,24 @@ export function AskProvider({ children }: { children: ReactNode }) {
             <div className="sf-ask-top">
               <span className="sf-ask-ic">{danger ? <IconAlert size={17} /> : <IconHelp size={17} />}</span>
               <div className="sf-ask-tt">
-                <h3>{req.title}</h3>
-                {req.body ? <p>{req.body}</p> : null}
+                {req.choices ? (
+                  <div className="sf-ask-choice-heading">
+                    <h3>{req.title}</h3>
+                    <button type="button" aria-label="关闭确认框" onClick={cancel}><IconClose size={16} /></button>
+                  </div>
+                ) : <h3>{req.title}</h3>}
+                {req.choices && (
+                  <div className="sf-ask-choices" role="radiogroup" aria-label="本次操作范围">
+                    {req.choices.map((choice, index) => (
+                      <label key={index}>
+                        <input type="radio" name="ask-choice" autoFocus={index === 0} checked={index === req.index}
+                          onChange={() => setReq({ ...choice, kind: 'choice', choices: req.choices, index })} />
+                        {choice.label}
+                      </label>
+                    ))}
+                  </div>
+                )}
+                {req.body ? <p key={req.index} aria-live={req.choices ? 'polite' : undefined}>{req.body}</p> : null}
                 {req.content ? <div className="sf-ask-content">{req.content}</div> : null}
               </div>
             </div>
@@ -440,7 +459,7 @@ export function AskProvider({ children }: { children: ReactNode }) {
             )}
 
             <div className="sf-ask-foot">
-              {/* 打开时焦点落在按钮上，Enter 直接按下；危险操作默认落在「取消」上，免得误按 Enter 删掉 */}
+              {/* 选择范围时先聚焦选项，避免连续按回车直接提交。普通危险确认默认聚焦取消。 */}
               <button className="sf-btn ghost sm" onClick={() => {
                 cancel()
                 req.onCancelClick?.()
@@ -450,7 +469,7 @@ export function AskProvider({ children }: { children: ReactNode }) {
               <button
                 className={`sf-btn sm ${danger ? 'danger' : 'primary'}`}
                 autoFocus={req.kind === 'confirm' && !danger}
-                onClick={() => close(req.kind === 'prompt' ? val : true)}
+                onClick={() => close(req.kind === 'prompt' ? val : req.kind === 'choice' ? req.index : true)}
               >
                 {req.okText ?? (danger ? '删除' : '确定')}
               </button>

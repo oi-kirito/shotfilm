@@ -12,6 +12,8 @@ import CaseLibraryModal from '../components/CaseLibraryModal'
 import PackageProgressDialog, { type PackageDuplicate, type PackageFailure, type PackageOverlay } from '../components/PackageProgressDialog'
 import {
   DEFAULT_STYLE_KEY,
+  RATIOS,
+  ratioLabel,
   STORY_IDEA_LIMIT,
   storyIdeaError,
   STYLE_GROUPS,
@@ -57,6 +59,7 @@ import {
   X,
 } from 'lucide-react'
 import ProjectCardMenu, { type CardMenuItem } from './comic-home/ProjectCardMenu'
+import { loadProjectPages } from './comic-home/loadProjectPages'
 import UploadPanel, { EMPTY_UPLOAD, type UploadState } from './comic-home/UploadPanel'
 import { SCRIPT_ACCEPT, SCRIPT_CHAR_LIMIT, ScriptFileError, countChars, readScriptFile } from './comic-home/scriptFile'
 
@@ -154,6 +157,7 @@ const SORT_OPTIONS: { value: SortKey; label: string }[] = [
 ]
 type HomePrefs = {
   tab?: 'upload' | 'ai'
+  ratio?: string
   styleKey?: string
   textModel?: string
   /** 11-27：首页选过的视频模型；空 = 用默认（账号里有 U24 / H3 工作流就用它） */
@@ -330,12 +334,16 @@ const HomeProjectCard = memo(function HomeProjectCard({
   onGo,
 }: HomeProjectCardProps) {
   const card = p.comic_card
-  const assetLeft = Math.max(0, (card?.asset_total ?? 0) - (card?.asset_ready ?? 0))
+  const assetLeft = Math.max(0, card?.asset_image_missing ?? ((card?.asset_total ?? 0) - (card?.asset_ready ?? 0)))
   const clipLeft = Math.max(0, (card?.fragment_total ?? 0) - (card?.fragment_ready ?? 0))
-  const promptLeft = Math.max(0, card?.clip_prompt_missing ?? 0)
-  const pending = assetLeft + promptLeft + clipLeft
-  /* 只显示最要紧的一项，按流程顺序：素材没有图 → 片段没写提示词 → 分镜未出片 */
-  const pendingText = assetLeft > 0 ? `${assetLeft} 个素材没有图` : promptLeft > 0 ? `${promptLeft} 个片段没写提示词` : `${clipLeft} 个分镜未出片`
+  const stale = Math.max(0, card?.clip_prompt_stale ?? 0)
+  const promptLeft = Math.max(0, (card?.clip_prompt_missing ?? 0) - stale)
+  const pending = [
+    assetLeft && `${assetLeft} 个素材${card?.asset_image_missing == null ? '待处理' : '没有图'}`,
+    promptLeft && `${promptLeft} 个片段${card?.clip_prompt_stale == null ? '提示词待处理' : '没写提示词'}`,
+    stale && `${stale} 个片段提示词已过期`,
+    clipLeft && `${clipLeft} 个分镜未出片`,
+  ].filter(Boolean)
   /* 后端的 stage 是「上次停在哪一步」：在工作台点回故事设定，卡片就会退回「待分析剧本」。
      这里按实际进度推断一个阶段，取两者里更靠后的那个，卡片才反映做到哪了。 */
   const inferred = (card?.fragment_total ?? 0) > 0 ? 'video' : (card?.asset_total ?? 0) > 0 ? 'assets' : 'script'
@@ -343,8 +351,6 @@ const HomeProjectCard = memo(function HomeProjectCard({
   const stage = STAGE_ORDER.indexOf(rawStage) >= STAGE_ORDER.indexOf(inferred) ? rawStage : inferred
   /* 原来每张卡都写「AI剧本」，等于没写；只标出能区分的「个人剧本」 */
   const src = (p.config as Record<string, unknown> | undefined)?.source === 'upload' ? '个人剧本' : ''
-  /* 文案和工作台顶部的「下一步清单」用同一套说法（素材没有图 / 分镜未出片），用户两边看到的是一回事 */
-  const pendingTip = [assetLeft ? `${assetLeft} 个素材没有图` : '', promptLeft ? `${promptLeft} 个片段没写提示词` : '', clipLeft ? `${clipLeft} 个分镜未出片` : ''].filter(Boolean).join('、')
   /* 点卡片：进这个项目上次用的视图（自动判断，没进过就进工作台） */
   const lastView = rememberedProjectView(p.id)
   const openWorkspace = () => onGo(`/comic/${p.id}`)
@@ -429,20 +435,21 @@ const HomeProjectCard = memo(function HomeProjectCard({
             {/* 纯画布项目没有分集，「0 集」没有信息量 */}
             {(card?.episode_count ?? 0) > 0 ? ` · ${card?.episode_count} 集` : ''}
           </span>
-          {pending > 0 && !selMode && (
+          {pending.length > 0 && !selMode && (
             /* 原来写「N 个任务需处理」：其实是没生成的素材和片段，不是任务中心里的任务。
                现在写清楚缺什么，点了直接进对应步骤（先素材、后出片，按流程顺序）。 */
             <button
               type="button"
               className="sh-warn"
-              title={`${pendingTip}，点这里直接去处理`}
+              title={`${pending.join('、')}，点这里直接去处理`}
               onClick={(e) => {
                 e.stopPropagation()
-                onGo(`/comic/${p.id}?step=${assetLeft > 0 ? 'assets' : 'video'}`)
+                const step = assetLeft ? (card?.asset_image_missing == null ? 'assets' : 'assets&filter=todo') : 'video'
+                onGo(`/comic/${p.id}?step=${step}`)
               }}
               onKeyDown={(e) => e.stopPropagation()}
             >
-              {pendingText}
+              {pending[0]}
               <span aria-hidden="true">›</span>
             </button>
           )}
@@ -481,6 +488,8 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
   const ask = useAsk()
   const nav = useNavigate()
   const [projects, setProjects] = useState<Project[]>([])
+  const latestProjects = useRef(projects)
+  latestProjects.current = projects
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -573,7 +582,9 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
     let request = fresh ? null : loadInFlight.current
     if (!request) {
       const seq = ++loadSeq.current
-      const promise = get<ListOut<Project>>('/projects', { limit: 100 })
+      // 只有后台轮询才允许沿用后续页。初次加载、导入后和手动重试都取完整列表。
+      const promise = loadProjectPages(quiet && !fresh ? latestProjects.current : [],
+        () => aliveRef.current && loadInFlight.current?.promise === promise)
       request = { seq, promise }
       loadInFlight.current = request
       const clear = () => {
@@ -586,7 +597,6 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
 
     const { seq, promise } = request
     try {
-      // 后端上限 100；一次拉满，批量删除才能覆盖全部项目
       const out = await promise
       if (!aliveRef.current || seq !== loadSeq.current) return
       /* q1125h：轮询每 2.5 秒拉一次，内容没变的项目沿用旧对象，memo 项目卡才不会每次都重画 */
@@ -1056,6 +1066,10 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
   const searchRef = useRef<HTMLInputElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const [heroTab, setHeroTab] = useState<'upload' | 'ai'>(() => (readPrefs().tab === 'upload' ? 'upload' : 'ai'))
+  const [ratio, setRatio] = useState<string>(() => {
+    const saved = readPrefs().ratio
+    return RATIOS.find(r => r === saved) ?? DEFAULT_RATIO
+  })
   /* 搜索词 / 已归档视图存在本次会话里：进项目再返回还是原样 */
   const [query, setQuery] = useState(() => readSession('sh.homeQuery', ''))
   const [sort, setSort] = useState<SortKey>(() => {
@@ -1072,8 +1086,8 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
   const parseSeq = useRef(0)
   const submitLock = useRef(false)
   useEffect(() => {
-    writePrefs({ tab: heroTab, styleKey, textModel, videoModel, episodeCount, scriptMode, sort })
-  }, [heroTab, styleKey, textModel, videoModel, episodeCount, scriptMode, sort])
+    writePrefs({ tab: heroTab, styleKey, textModel, videoModel, ratio, episodeCount, scriptMode, sort })
+  }, [heroTab, styleKey, textModel, videoModel, ratio, episodeCount, scriptMode, sort])
   useEffect(() => writeSession('sh.homeQuery', query || null), [query])
   useEffect(() => writeSession('sh.homeArchived', showArchived || null), [showArchived])
   useEffect(() => writeSession('sh.homeUpload', upload.text || upload.mode === 'paste' ? upload : null), [upload])
@@ -1476,7 +1490,7 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
           /* 风格提示词不能为空：为空时后端会退回默认的「国漫风格」，和选中的风格对不上 */
           style_prompt: style.trim() || styleByKey(styleKey)?.prompt || undefined,
           style_negative: styleByKey(styleKey)?.negative || undefined,
-          aspect_ratio: DEFAULT_RATIO,
+          aspect_ratio: ratio,
           resolution: DEFAULT_RESOLUTION,
           text_model: textModel || undefined,
           /* 空 = 交给后端挑默认（有 U24 用 U24，否则系统默认视频模型） */
@@ -1568,7 +1582,7 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
     if (creatingCanvas) return
     setCreatingCanvas(true)
     try {
-      const out = await post<{ project: Project }>('/projects', { title: '未命名画布', config: { stage: 'script' } })
+      const out = await post<{ project: Project }>('/projects', { title: '未命名画布', config: { stage: 'script', aspect_ratio: ratio } })
       nav(`/projects/${out.project.id}/canvas`)
     } catch (e) {
       toast.err(`新建画布失败：${friendlyError(e)}`)
@@ -1618,7 +1632,7 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
     <>
       <div ref={scrollRef} className="sf-scroll sh-home" onScroll={onHomeScroll}>
         <section className="sh-hero">
-          <h1 className="sh-h1">从一个想法到完整的AI视频</h1>
+          <h1 className="sh-h1">从一个想法到完整的 AI 视频</h1>
           <p className="sh-sub">输入想法或上传剧本，和 AI 一起完成创作</p>
 
           <div className="sh-composer">
@@ -1641,7 +1655,7 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
                 onClick={() => setHeroTab('ai')}
               >
                 <Sparkles size={14} aria-hidden="true" />
-                AI创作
+                AI 创作
               </button>
             </div>
             <input
@@ -1671,13 +1685,14 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
               ) : (
                 <div className="sh-box-main">
                   <div className="sh-box-head">
-                    <span>输入故事想法</span>
+                    <label htmlFor="sh-story-idea">输入故事想法</label>
                     <button type="button" className="sh-link" title="随机填入一个故事示例" onClick={() => void fillIdea()}>
                       ↻ 故事示例
                     </button>
                   </div>
                   <textarea
                     ref={ideaRef}
+                    id="sh-story-idea"
                     className="sh-textarea"
                     value={desc}
                     onChange={(e) => setDesc(e.target.value)}
@@ -1698,7 +1713,7 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
                 </div>
               )}
             </div>
-            <div className="sh-bar">
+            <div className={`sh-bar${heroTab === 'ai' ? ' sh-bar-ai' : ''}`}>
               <div className="sh-pill sh-pill-model" title="剧本 / 台本模型">
                 <ModelPicker scene="text_generation" value={textModel} onChange={setTextModel} dark menuWidth={300} />
               </div>
@@ -1732,9 +1747,18 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
                   <path d="M3 4.5 6 7.5 9 4.5" />
                 </svg>
               </button>
+              <div className="sh-pill sh-ratio">
+                <ChipSelect
+                  dark
+                  title={`新项目画幅 · ${ratioLabel(ratio)}`}
+                  value={ratio}
+                  options={RATIOS.map(value => ({ value, label: ratioLabel(value), displayLabel: ratioLabel(value).split(' · ')[0] }))}
+                  onChange={setRatio}
+                />
+              </div>
               {heroTab === 'ai' && (
                 <>
-                  <div className="sh-pill">
+                  <div className="sh-pill sh-episode-count">
                     <EpisodePicker value={episodeCount} onChange={setEpisodeCount} />
                   </div>
                   <button
@@ -1906,6 +1930,12 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
             </div>
           </div>
 
+          {!loading && total > projects.length && (
+            <div className="sh-cap-note" role="status">
+              暂时只读到 {projects.length} / {total} 个项目，搜索和全选只覆盖已加载的项目。
+              <button type="button" className="sh-link" onClick={() => void load(false, true)}>重新加载</button>
+            </div>
+          )}
           {loading ? (
             <div className="sh-grid" aria-busy="true" aria-label="正在加载项目">
               {Array.from({ length: 4 }, (_, i) => (
@@ -1938,19 +1968,19 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
               </div>
             </div>
           ) : projects.length === 0 && !showArchived ? (
-            /* 11-24 照 SHUO Canvas（storyHomePresentation renderProjectResults）：图标 + 标题 + 一句说明 +
-               唯一入口「创建第一个项目」（SHUO 点了是聚焦上方故事想法输入框）。上传剧本、从案例库复制
-               在上方标签页和「导入项目」下拉里都还有，这里不重复。旧版三按钮见 .bak_shuo2 */
             <div className="sh-state sh-first">
               <svg className="sh-first-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M7 3.75h8.5L19 7.25v13H7z" />
                 <path d="M15.5 3.75v3.5H19M10 11h6M10 14.5h6M10 18h4" />
               </svg>
-              <b>还没有剧本项目</b>
-              <span>在上方写下故事想法或上传已有剧本，点「开始创作」/「导入剧本」就会创建第一个项目。</span>
+              <b>还没有项目</b>
+              <span>写下故事想法、上传剧本，或直接在画布上制作图片和视频。</span>
               <div className="acts">
                 <button type="button" className="sh-tool" onClick={() => startFrom('ai')}>
-                  创建第一个项目
+                  <BookOpen size={14} /> 新建剧本项目
+                </button>
+                <button type="button" className="sh-tool" disabled={creatingCanvas} onClick={() => void createBlankCanvas()}>
+                  <LayoutDashboard size={14} /> {creatingCanvas ? '正在新建…' : '新建空白画布'}
                 </button>
               </div>
             </div>
@@ -2041,12 +2071,6 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
               ) : null}
             </div>
           )}
-          {/* q1126u：后端一次最多给 100 个项目；超过时说清楚，免得以为项目丢了 */}
-          {!loading && total > projects.length ? (
-            <div className="sh-cap-note" role="note">
-              首页一次最多读出 {projects.length} 个项目（一共 {total} 个），其余 {total - projects.length} 个这里看不到，搜索也搜不到。删掉不再需要的项目后，它们就会显示出来。
-            </div>
-          ) : null}
           {menu && menuProject ? (
             <ProjectCardMenu
               key={`${menu.id}-${menu.point ? 'p' : 'a'}`}

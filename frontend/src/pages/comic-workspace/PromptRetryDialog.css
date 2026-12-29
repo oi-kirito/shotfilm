@@ -1,0 +1,63 @@
+/* 失败通知仍在显示时也能操作弹窗，通用确认层 (4300) 保持在最上方。 */
+.sf-mask:has(.sh-prompt-retry) { z-index: 4260; grid-template-columns: minmax(0, 1fr); padding: 14px; }
+.sf-modal:has(.sh-prompt-retry) { min-width: 0; max-height: min(760px, 100dvh - 28px); }
+.sf-modal:has(.sh-prompt-retry) .sf-modal-sub { white-space: normal; }
+.sf-modal:has(.sh-prompt-retry) .sf-modal-body { padding: 14px 18px; overscroll-behavior: contain; }
+.sh-prompt-retry { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); color: #e5e5ef; font-size: 13px; }
+.sh-retry-toolbar, .sh-retry-actions, .sh-retry-error, .sh-retry-info, .sh-retry-model {
+  display: flex; gap: 8px; align-items: center; min-width: 0;
+}
+.sh-retry-toolbar span, .sh-retry-actions span { margin-right: auto; color: #b4b4c3; font-size: 12px; }
+.sh-retry-clips {
+  max-height: clamp(108px, calc(100dvh - 438px), 322px); overflow: auto; scrollbar-width: thin;
+  overscroll-behavior: contain; border-radius: 10px; border: 1px solid #34343e; background: #101015;
+}
+.sh-retry-clips label { display: flex; gap: 10px; align-items: center; padding: 10px 12px; cursor: pointer; }
+.sh-retry-clips label + label { border-top: 1px solid #2d2d36; }
+.sh-retry-clips label.picked { background: #211e32; }
+.sh-retry-clips label:hover { background: #2c293e; }
+.sh-prompt-retry input[type=checkbox] { width: 17px; height: 17px; margin: 0; flex: none; accent-color: #9177f5; }
+.sh-retry-clips label:focus-within { outline: 2px solid #b2a4fd; outline-offset: -2px; }
+.sh-retry-clips label span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.sh-retry-clips strong { display: block; font-size: 13px; font-weight: 600; line-height: 1.55; }
+.sh-retry-clips small { display: block; color: #c3bfce; font-size: 12px; line-height: 1.6; white-space: pre-wrap; }
+.sh-retry-clips em { flex: none; color: #f3c582; font-size: 12px; font-style: normal; }
+.sh-retry-settings { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.sh-retry-settings textarea {
+  display: block; width: 100%; margin: 6px 0 0; min-height: 52px; max-height: 160px;
+  font: inherit; line-height: 1.55; padding: 8px 10px; resize: vertical; border: 1px solid #3b3b49;
+  background: #101015; border-radius: 9px; color: #eeeef6; overflow-wrap: anywhere;
+}
+.sh-retry-settings textarea:focus { outline: 2px solid #9987fa; outline-offset: -2px; }
+.sh-retry-info, .sh-retry-model { color: #bcbcca; font-size: 12px; overflow-wrap: anywhere; }
+.sh-retry-info span:first-child { flex: 1; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.sh-retry-info [role=alert] { color: #ffbc8b; }
+.sh-retry-actions { flex: 1; justify-content: flex-end; }
+.sh-retry-error { justify-content: space-between; border-radius: 8px; background: #37251e; padding: 9px 12px; color: #ffce9c; overflow-wrap: anywhere; }
+.sh-retry-error button, .sh-retry-actions button, .sh-retry-toolbar button { flex: none; }
+@media (max-width: 640px), (max-height: 520px) {
+  .sf-mask:has(.sh-prompt-retry) { padding: 8px; }
+  .sf-modal:has(.sh-prompt-retry) { max-height: calc(100dvh - 16px); }
+  .sf-modal:has(.sh-prompt-retry) :is(.sf-modal-head, .sf-modal-body, .sf-modal-foot) { padding: 9px 12px; }
+  .sf-modal:has(.sh-prompt-retry) .sf-iconbtn { width: 34px; height: 34px; }
+  .sh-retry-actions .sf-btn, .sh-prompt-retry .sf-btn { padding: 0 9px; font-size: 12px; min-height: 34px; }
+  .sh-prompt-retry { gap: 8px; }
+  .sh-retry-clips label { padding: 8px 9px; gap: 7px; }
+  .sh-retry-clips { max-height: clamp(100px, calc(100dvh - 360px), 302px); }
+  .sh-retry-settings textarea { font-size: 16px; line-height: 1.4; padding: 6px 8px; }
+}
+@media (max-width: 400px) {
+  .sh-retry-actions span { max-width: 8em; font-size: 11px; line-height: 1.45; }
+  .sh-retry-toolbar, .sh-retry-actions { gap: 5px; }
+}
+@media (min-width: 480px) and (max-height: 500px) {
+  .sf-modal:has(.sh-prompt-retry) :is(.sf-modal-head, .sf-modal-foot) { padding-block: 6px; }
+  .sf-modal:has(.sh-prompt-retry) .sf-modal-title { display: flex; gap: 10px; align-items: center; }
+  .sf-modal:has(.sh-prompt-retry) .sf-modal-sub { margin: 0; font-size: 11px; }
+  .sh-prompt-retry:has(.sh-retry-clips) { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); column-gap: 12px; }
+  .sh-retry-error { grid-column: 1 / -1; }
+  .sh-retry-toolbar { grid-column: 1; grid-row: 2; }
+  .sh-retry-clips { grid-column: 1; grid-row: 3; max-height: max(86px, calc(100dvh - 194px)); }
+  .sh-retry-settings { grid-column: 2; grid-row: 2 / 4; }
+  .sh-retry-settings textarea { max-height: 78px; resize: none; }
+}

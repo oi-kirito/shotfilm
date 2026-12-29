@@ -34,3 +34,11 @@ it('resets every member when rerendering a completed multi-shot clip', () => {
 it('rejects an empty selection instead of submitting the entire episode', () => {
   expect(() => clipRenderRequest('p', 'e2', [], true, settings)).toThrow('没有可生成的镜头')
 })
+
+it('validates a retry against the confirmed version even for a single shot', () => {
+  const retry = { ...settings, follow_chain: false, failed_clip_versions: { target: 7 } }
+  expect(clipRenderRequest('p', 'e2', ['shot12'], true, retry)).toEqual({
+    path: '/projects/p/episodes/e2/render',
+    body: { fragment_ids: ['shot12'], reset: true, mode: 'video', allow_independent_start: true, ...retry },
+  })
+})

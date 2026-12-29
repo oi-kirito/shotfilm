@@ -113,6 +113,7 @@ _STOP_WHO = {
 # 明确的非人声栏目。不要笼统按「声」结尾匹配，车站广播女声、人的名字仍可发声。
 _EFFECT_FIELD = re.compile(
     r"(?:手机|电话|门)?铃声|脚步声|敲门声|[开关车]门声|耳机声|汽笛声|画外音效|环境|屏幕文字|画面文字|屏显文字|屏幕字幕"
+    r"|道具文字|(?:站牌|路牌|招牌|门牌|标牌|牌匾)(?:文字)?"
 )
 
 
@@ -201,6 +202,9 @@ def _voice_prefix(text: str, *, leading: bool = False, names: set[str] | None = 
     while note := _BRACKET.match(text):
         tail = text[note.end():]
         if leading:
+            # 「【画面】叶青：望向窗外」按画面栏目处理。「【音效：广播】叶青：…」已在括号内写完说明。
+            if _stage_heading(text):
+                return "", []
             owner = note[1].strip().removeprefix("@")
             if _CUE_TIME.fullmatch(owner):
                 text = tail
@@ -252,14 +256,15 @@ def _voice_prefix(text: str, *, leading: bool = False, names: set[str] | None = 
 
 
 # 只从发声文本去掉明确的演出提示。保留引号里的原话和「他（林老头）」等普通括注。
-_QUOTED = r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"'
+QUOTED_SPEECH = r'“[^”\n]*”|‘[^’\n]*’|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"'
 _QUIET = (
     r"(?:欲言又止|无台词|无对白|一言不发|沉默不语|闭口(?:不言)?|一声不吭|闭着嘴|(?:双唇|嘴唇)紧闭|抿(?:了抿)?唇"
     r"|(?:没(?:有)?|不)(?:说话|出声|开口)|(?:只(?:是)?|默默|轻轻|缓缓)?(?:点头|摇头)(?:示意)?"
     r"|@?[一-鿿]{1,5}(?:默默|轻轻|缓缓)?(?:点头|摇头|一言不发|闭口不言|沉默不语))"
 )
 _PERFORMANCE = re.compile(
-    _QUOTED + r"|[（(【\[]\s*((?:动作|表演|画面|音效|语气|镜头|听者反应|角色动作|角色表情|SFX|BGM)\s*[：:][^（）()【】\[\]\r\n]{1,64}"
+    QUOTED_SPEECH + r"|[（(【\[]\s*((?:动作|表演|画面|音效|语气|镜头|听者反应|角色动作|角色表情|SFX|BGM|环境音效?|环境声|"
+    + _EFFECT_FIELD.pattern + r")\s*[：:][^（）()【】\[\]\r\n]{1,64}"
     r"|(?:停顿?|沉默|稍停|静默)(?:一下|片刻|半晌|[一二三四五六七八九十两0-9.]+\s*秒)?|顿了顿|深吸(?:一口)?气|叹(?:了口)?气"
     r"|压低声音|(?:低声|轻声|小声|大声|高声)(?:说|问|喊|道)?|哽咽|冷笑|苦笑|轻笑"
     rf"|{_QUIET}(?:[，,、]\s*(?:{_QUIET}|转头看向[一-鿿]{{1,8}})){{0,2}}"
@@ -294,7 +299,10 @@ def nonverbal_speakers(source: str) -> set[str]:
     quiet = set()
     for raw in source.splitlines():
         m, _, _ = _speaker_match(raw, True, None)
-        if m and not is_stage_field(m["who"].strip()) and not _voice_prefix(without_performance_notes(m["text"]))[0]:
+        if not m or is_stage_field(m["who"].strip()):
+            continue
+        words = _voice_prefix(without_performance_notes(m["text"]))[0]
+        if not words or _stage_heading(words):
             quiet.add(m["who"].strip())
     return quiet
 
@@ -345,12 +353,23 @@ def _speech_line(raw: str, shot: bool, names: set[str] | None) -> SpeechLine | N
 # 句中只截断明确的演出说明，「时间：10:30」等也可能是台词原话。
 _INLINE_STAGE = re.compile(
     r"^\s*(?:[△▲]|[【\[]?(?:动作(?:描述|设计|细节)?|画面(?:描述|内容)?|镜头(?:描述|动作|运动|语言|切换|说明)?"
-    r"|角色(?:动作|表情)|运镜|转场|换场|机位|景别|切镜|场景(?:描述|说明|切换)?|语气|音效(?:设计|说明)?|环境音效?|字幕|备注|听者反应"
+    r"|角色(?:动作|表情)|运镜|转场|换场|机位|景别|切镜|场景(?:描述|说明|切换)?|语气|音效(?:设计|说明)?|环境音效?|环境声|字幕|备注|听者反应"
     rf"|背景音|(?:旁白|台词|口型|配音)要求|录音说明|BGM|SFX|Scene|Shot|{_EFFECT_FIELD.pattern})\s*[：:】\]])", re.I,
 )
 _TURN_END = re.compile(_PERFORMANCE.pattern + r'|[。！？!?…；;](?:[ \t]*[）)】\]])?|\.(?=\s)|(?=[（(【\[])', re.I)
 _INLINE_SHIFT = re.compile(r"^\s*[（(【\[]\s*(开口(?:说)?|出声|说出口|对白|心声|内心(?:独白|话|声|OS|吐槽)?|心[中里]吐槽|心想|心里想|O\.?S\.?)\s*[）)】\]]\s*[：:]?\s*(?=[^：:\s])", re.I)
 _REPORTED = re.compile(r"^(?:[我你他她它您]们?)?(?:说|说道|问|问道|答|回答|想|喊|写道|写着|表示|解释|比如|例如)$")
+
+
+def _stage_heading(text: str) -> bool:
+    """只认独立栏目名。带内容的【音效：…】仍由表演括注处理，后面的对白继续。"""
+    note = _BRACKET.match(text) if text.startswith(("【", "[")) else None
+    return bool(note and _INLINE_STAGE.fullmatch(note[0].rstrip()))
+
+
+def is_visual_note(text: str) -> bool:
+    """清洗分镜卡时也保留台词解析器能辨认的场记和动作括注。"""
+    return _stage_heading(text) or bool(_PERFORMANCE.fullmatch(text))
 
 
 def speech_turns(raw: str, *, shot: bool = False, names: set[str] | None = None,
@@ -368,6 +387,11 @@ def speech_turns(raw: str, *, shot: bool = False, names: set[str] | None = None,
         following = raw[end.end():end.end() + 120]
         # 没写句号的「糟了（开口）别过来」也换声道，但不拆开「叶青（心声）：…」。
         if not end[0]:
+            if end.end() > prev and _stage_heading(following):
+                if prior_text := raw[prev:end.end()].strip():
+                    turns.append(prefix + prior_text)
+                prev, prefix = end.end(), ""
+                continue
             tag = _INLINE_SHIFT.match(following)
             if not tag or end.end() <= prev:
                 continue
@@ -462,10 +486,25 @@ def is_empty_cast(names: list[str] | set[str]) -> bool:
     return bool(names) and all(name.lower() in {"无", "空镜", "无人物", "无人", "无人出镜", "无角色", "none"} for name in names)
 
 
+# 只认整行的无对白说明。单字答话「无」和角色说的「无对白。」仍是原文台词。
+_NO_DIALOGUE = re.compile(
+    r"(?m)^[ \t]*(?:(?:台词|对白|对话)(?:内容)?[ \t]*[：:][ \t]*(?:无|没有|无对白|无台词|无人声)"
+    r"|无对白|无台词|无人声)[。.]?[ \t]*\r?$"
+)
+
+
+def no_voice_requested(source: str) -> bool:
+    """单独写明「无人声」才排除旁白和心声。「无对白」仍可有独立画外音。"""
+    if not source or "无人声" not in source or "<d>" in source:
+        return False
+    return any("无人声" in note[0] for note in _NO_DIALOGUE.finditer(source))
+
+
 def nonverbal_only(source: str) -> bool:
     """确认没有解析出台词后，识别无言表演和只含场记的旧台词字段。"""
     rows = [line for line in source.splitlines() if line.strip()]
-    return bool(rows and (all(_INLINE_STAGE.match(line) for line in rows) or nonverbal_speakers(source)))
+    return bool(rows and (_NO_DIALOGUE.search(source) or all(_INLINE_STAGE.match(line) for line in rows)
+                          or nonverbal_speakers(source)))
 
 
 def shot_speech_lines(speaker: str, dialogue: str, mode: str = "", *, source: str = "",
@@ -504,14 +543,18 @@ def shot_speech_lines(speaker: str, dialogue: str, mode: str = "", *, source: st
             ]
         else:
             cues = script
+    elif cues and no_voice_requested(source):
+        # 没有新台词，且分镜已明确改成无人声，不从上次的参数恢复任何语音。
+        return []
     elif cues and source and "<d>" not in source and mode != "voiceover":
         # 原稿把一句改成了无言动作，但画布参数可能还留着上次的对白。保留独立画外声。
         quiet = nonverbal_speakers(source)
-        cues = [line for line in cues if line.kind != "dialogue" or line.speaker not in quiet]
+        no_dialogue = _NO_DIALOGUE.search(source)
+        cues = [line for line in cues if line.kind != "dialogue" or (not no_dialogue and line.speaker not in quiet)]
     if speaker and len(cues) == 1 and not cues[0].speaker and cues[0].kind == "inner":
         cues[0] = cues[0]._replace(speaker=speaker)
     # 明确逐句写了心声再开口时，旧的整镜画外音标记不能把答话也静掉。
-    all_offscreen = mode == "voiceover" and all(line.kind == "dialogue" for line in cues)
+    all_offscreen = is_empty_cast(visible) or (mode == "voiceover" and all(line.kind == "dialogue" for line in cues))
     return [
         line._replace(kind="offscreen")
         if line.kind == "dialogue" and (all_offscreen or (visible and line.speaker and line.speaker not in visible))
@@ -551,6 +594,8 @@ def align_shot_voice_directions(prompt: str, cues: list[SpeechLine], speaker: st
     if cues:
         spoken = any(cue.kind == "dialogue" for cue in cues)
         offscreen = any(cue.kind != "dialogue" for cue in cues)
+    elif no_voice_requested(prompt):
+        spoken = offscreen = False
     else:
         spoken = mode == "dialogue" or bool(speaker and not mode)
         offscreen = mode == "voiceover"

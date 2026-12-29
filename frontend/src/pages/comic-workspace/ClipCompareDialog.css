@@ -50,6 +50,9 @@
   border-radius: 50%;
 }
 .sh-compare-track input { min-width: 0; flex: 1; accent-color: #977bff; cursor: pointer; }
+.sh-take-comparison .sh-compare-track > span { white-space: nowrap; }
+.sh-take-comparison .sh-compare-track small { margin-right: 6px; color: #b7b7c5; font-size: 12px; }
+.sh-take-comparison :is(select, input, button, summary):focus-visible { outline: 2px solid #baafff; outline-offset: 2px; }
 .sh-compare-tools { flex-wrap: wrap; gap: 10px 16px; }
 .sh-compare [role="group"] { gap: 4px; }
 .sh-compare-tools > button { margin-left: auto; }
@@ -97,4 +100,26 @@
   .sh-cut-nav .sh-compare-status { display: none; }
   .sh-compare button { font-size: 12px; padding: 4px 7px; }
   .sh-compare video, .sh-compare:has(.sh-compare-marks) video { height: clamp(88px, 100dvh - 260px, 245px); }
+}
+/* 视频对照与接戏对照共用播放器样式，下面仅分配视频对照的可用高度。 */
+@media (max-width: 700px) and (orientation: portrait) {
+  .sf-modal:has(.sh-take-comparison) .sf-modal-head { padding: 6px 12px; }
+  .sf-modal:has(.sh-take-comparison) .sf-modal-body { padding: 8px 10px; }
+  .sh-take-comparison:not(:has(.sh-compare-marks)) video { height: clamp(100px, min(53vw, 50dvh - 174px), 270px); }
+  .sh-take-comparison .sh-compare-track small { display: block; margin: 0; text-align: right; }
+}
+@media (max-height: 500px) and (orientation: landscape) and (max-width: 499px) {
+  .sf-mask:has(.sh-take-comparison) { padding: 5px; }
+  .sf-modal:has(.sh-take-comparison) { max-height: calc(100dvh - 10px); }
+  .sf-modal:has(.sh-take-comparison) .sf-modal-head { padding: 5px 10px; }
+  .sf-modal:has(.sh-take-comparison) .sf-modal-body { padding: 5px 8px; }
+  .sh-take-comparison .sh-compare-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sh-take-comparison, .sh-take-comparison .sh-compare-tools, .sh-take-comparison .sh-compare-label { gap: 5px; }
+  .sh-take-comparison :is(button, select) { font-size: 12px; padding-inline: 6px; }
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  .sh-take-comparison:not(:has(.sh-compare-marks)) video { height: clamp(88px, 100dvh - 206px, 245px); }
+}
+@media (max-height: 500px) and (orientation: landscape) and (max-width: 555px) {
+  .sh-take-comparison:has(.sh-compare-tools > button):not(:has(.sh-compare-marks)) video { height: clamp(80px, 100dvh - 238px, 220px); }
 }

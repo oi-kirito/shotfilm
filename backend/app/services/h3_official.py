@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import re
 from itertools import groupby
+from math import isfinite
 from pathlib import Path
 
 from app.services import style_presets as _sp
 from app.services.asset_aliases import DIALOGUE_TAG
-from app.services.dialogue import SpeechLine, fragment_speech_lines, speech_lines, split_inline_speech
+from app.services.dialogue import (
+    SpeechLine, fragment_speech_lines, no_voice_requested, nonverbal_only, speech_lines, split_inline_speech,
+)
 
 _DATA = Path(__file__).resolve().parents[1] / "data"
 MODES = ("official", "fast")
@@ -34,7 +37,7 @@ PLATFORM_RULES = """## ShotFilm 平台适配（本节各条与上文母提示词
 1. 输出格式与文末「标准输出示例」一致：先写平台头部 Scene / Characters / Objects / Style / Duration / H3 Mode / Scene Layout（每项一行），空一行后依次写 integrated_multimodal_description（含 [Shot N] 逐镜段落）、overall_soundscape、non_diegetic_music。可以带 _::~OUTPUT_START::~_ 等分隔符和项目标识行（系统会去掉）；不输出代码围栏、分析过程或检查报告。
 2. 写稿时按「无实际参考素材」处理：H3 Mode 写 T2VA，正文不写 <Picture N>、<Subject N>、<Audio N>，也不写 subject_definitions 等 Ref2VA 段落。信息库里的角色、场景、物品一律写 @名称（与信息库完全一致，不翻译、不加空格）；信息库里没有的人物或物品用原文名称的准确英文译名作为普通文字，不加 @。压缩篇幅时 @名称 不能省成代词：每个 [Shot N] 第一次提到某个角色或物品仍写 @名称。系统提交时会把 @名称 换成实际上传的参考图编号，并在最前面加一句中文对照（例如「<Picture 1> 是场景X，<Picture 2> 是角色Y。」）。
 3. 首帧 / 尾帧由工作流单独输入：用户消息说明本段接上一段时，Shot 1 开场的人物位置、姿态、朝向与持物必须与【上一镜结束状态】一致。例外见第 8 条：雨伞、雨衣、帽子这类随场景变化的状态，按第 8 条的常识处理，不算不一致。
-4. 时长、画幅按用户消息【平台适配（本片段）】执行；原文台词逐字保留在 <d>[Chinese]…</d> 里；参考音频（如有）由系统提交时绑定，正文不写。
+4. 时长、画幅按用户消息【平台适配（本片段）】执行。每句台词按原文语言逐字保留，中文用 <d>[Chinese]…</d>，英文用 <d>[English]…</d>，其他语言用对应标签。下文的 [Chinese] 是中文示例。中外语混说保留原词和顺序，不翻译。对白、旁白、广播和心声只在所属 [Shot N] 内按原顺序各写一次，不提前到上一镜、不移到听者反应镜或声场段。无台词的镜头不加人声。参考音频（如有）由系统提交时绑定，正文不写。
 5. 服装、道具颜色以【角色信息】和【物品信息】为准，写进 integrated_multimodal_description 或角色出场的 [Shot N]：本片段出场、没有定妆图的角色写出服装款式、颜色与长短；有定妆图的角色服装颜色以定妆图为准，款式也以定妆图为准：不写颜色，也不写具体衣物名称（coat、shirt、tee、jeans、sneakers 这类），只靠第 12 条那句服装锁，避免文字和定妆图打架；本片段出现的物品写出颜色与材质，标注「无参考图」的物品只能靠这段文字确定外观，不得省略或改色。服装和物品外观全段只写一次，后面的镜头不重复。
 6. 篇幅：从 Scene 到 non_diegetic_music 合计控制在 7000 字符以内（上文「不超过20000个字符」以本条为准）；这是上限不是目标，短片段照实写短，不要为凑字数扩写。参考预算：头部到 Scene Layout 约 1500，integrated_multimodal_description 开头总述约 600，每个 [Shot N] 平均约 700，6 镜及以上约 600，overall_soundscape 与 non_diegetic_music 合计约 400。省字只靠去重复，不删字段、不删台词、不删颜色，Closed Cast Lock 和每镜的人数名单永远保留：
    - 每镜人数名单用短句，例如 `Exactly two people are visible: @A and @B.`；只有 wide、medium-wide、门口或窗外构图才再补一句 no one else in the background。名单里的数字等于冒号后列出的人数，且不超过 Closed Cast Lock 的总人数；只露手、肩、后脑的人也算可见，写进名单并注明只露哪部分（例如 `Exactly one person is visible: @A, hands only.`）。
@@ -272,6 +275,22 @@ def _card_clip(text: str, limit: int = 360) -> str:
     return value if len(value) <= limit else value[:limit] + "…"
 
 
+def _planned_cuts(durations: list[float]) -> list[int]:
+    """分镜卡与返修共用的累计切点（毫秒），只采信完整的逐镜时长。"""
+    if len(durations) < 2 or not all(isfinite(d) and d > 0 for d in durations):
+        return []
+    cuts, elapsed = [], 0.0
+    for seconds in durations[:-1]:
+        elapsed += seconds
+        cuts.append(round(elapsed * 1000))
+    return cuts
+
+
+def _cut_stamp(milliseconds: int) -> str:
+    minutes, ms = divmod(milliseconds, 60000)
+    return f"{minutes:02}:{ms / 1000:06.3f}"
+
+
 def card_text(members, *, header: str = "", clip_limit: int = 360, names: set[str] | None = None) -> str:
     """当前剧本卡片：镜头1（4秒）：原文…（台词原样）。
 
@@ -280,11 +299,13 @@ def card_text(members, *, header: str = "", clip_limit: int = 360, names: set[st
     （只写状态，不重复台词）。不调模型，只把拆镜已经写好的字段带给母提示词。"""
     rows = [header.strip()] if (header or "").strip() else []
     detailed = bool(rows)
+    durations = []
     for index, item in enumerate(members, 1):
-        seconds, body = item[0], item[1]
+        seconds, body = float(item[0] or 0), item[1]
+        durations.append(seconds if len(item) >= 4 else 0)
         frame = str(item[2] or "").strip() if len(item) > 2 else ""
         video = str(item[3] or "").strip() if len(item) > 3 else ""
-        rows.append(f"镜头{index}（{float(seconds or 0):g}秒）：{(body or '').strip() or '（本镜没有正文）'}")
+        rows.append(f"镜头{index}（{seconds:g}秒）：{(body or '').strip() or '（本镜没有正文）'}")
         if index == 1 and frame:
             rows.append(f"  【开场站位·构图：{_card_clip(frame, clip_limit)}】")
             detailed = True
@@ -307,6 +328,10 @@ def card_text(members, *, header: str = "", clip_limit: int = 360, names: set[st
             if m:
                 rows.append(f"  【配音指令：{m.group(1)}｜状态：{m.group(2)}｜对白：见本镜原文，不重复】")
                 detailed = True
+    # 正式写稿的四项分镜卡可有半秒切点。两项旧卡保持原样，时长缺失时不猜切点。
+    if planned := _planned_cuts(durations):
+        cuts = [f"[Shot {index}] At {_cut_stamp(ms)}" for index, ms in enumerate(planned, 2)]
+        rows.append("【镜头切点按下列时间逐镜写入，优先于母提示词的整数秒要求，不取整：" + "；".join(cuts) + "】")
     if detailed:
         rows.append(CARD_DETAIL_NOTE)
     return "\n".join(rows)
@@ -593,7 +618,7 @@ def _voice_patterns(names: set[str]):
 
 _SOLO_REPLY = re.compile(r"(?:^|(?<=[.!?\n]))\s*(He|She) (?:replies|answers|says|asks|whispers)\s*:\s*$", re.I)
 _VOICE_PREFIX = re.compile(
-    r"^(?:[\s,:;.]+|is the ACTIVE SPEAKER|(?:says|speaks|whispers)\b|audio[- ]only|lip-sync: none|"
+    r"^(?:[\s,:：;.]+|is the ACTIVE SPEAKER|(?:says|speaks|whispers|asks|replies|answers)\b|audio[- ]only|lip-sync: none|"
     r"(?:inner|internal) (?:monologue|voice|speech))+", re.I)
 
 
@@ -627,6 +652,43 @@ def _align_turns(lines: list[SpeechLine], words: list[str]) -> list[SpeechLine]:
     return matched if len(matched) == len(words) else []
 
 
+_DIRECTED_ID = re.compile(r"(?m)^(" + "|".join(_AUDIO_ONLY.values()) + r")(?: \((S\d+)\))?(?=, audio only)")
+
+
+def _align_audio_only_ids(text: str, ordered: list[SpeechLine]) -> str:
+    """同一人的心声和对白共用其 S 编号，不能沿用听者的编号或按音色槽位猜。"""
+    if not ordered or _VOICEOVER_START not in text:
+        return text
+    parts = re.split(r"(<d>[^<]+</d>)", text)
+    if len(parts) != 2 * len(ordered) + 1:
+        return text
+    # 只相信逐句核对过的画内发言。多人共用编号或同一人有多个编号时不据此改稿。
+    ids: dict[str, set[str]] = {}
+    speakers: dict[str, set[str]] = {}
+    for line, before in zip(ordered, parts[::2]):
+        if line.kind != "dialogue" or not line.speaker or before.count("ACTIVE SPEAKER") != 1:
+            continue
+        if marker := re.search(r"@" + re.escape(line.speaker) + r" \((S\d+)\) is the ACTIVE SPEAKER\b", before):
+            ids.setdefault(line.speaker, set()).add(marker[1])
+            speakers.setdefault(marker[1], set()).add(line.speaker)
+    confirmed = {who: number for who, numbers in ids.items() for number in numbers
+                 if len(numbers) == 1 and len(speakers[number]) == 1}
+    if not confirmed:
+        return text
+    for index, line in enumerate(ordered):
+        prefix, marker, turn = parts[index * 2].rpartition(_VOICEOVER_START)
+        if not marker or not (label := _DIRECTED_ID.search(turn)):
+            continue
+        number = confirmed.get(line.speaker) if line.kind in {"inner", "offscreen", "dialogue"} else None
+        if not number and label[2] not in confirmed.values():
+            continue
+        # 广播等独立声源撞号时只解除错绑，保留逐句音色和语气。
+        suffix = f" ({number})" if number else ""
+        turn = turn[:label.end(1)] + suffix + turn[label.end():]
+        parts[index * 2] = prefix + marker + turn
+    return "".join(parts)
+
+
 def direct_voiceovers(text: str, bodies: list[str | list[SpeechLine]], refs: list[tuple[str, str]]) -> str:
     """按原文校准发声角色。遇到并镜或拆镜，只在全部台词逐句吻合时跨镜对齐。"""
     shots = [shot for _, shot in _shots(text)]
@@ -640,16 +702,23 @@ def direct_voiceovers(text: str, bodies: list[str | list[SpeechLine]], refs: lis
             count = shot.count("<d>")
             lines.append(ordered[offset:offset + count])
             offset += count
-    return direct_voice_groups(text, list(zip(shots, lines)), refs)
+    directed = direct_voice_groups(text, list(zip(shots, lines)), refs, verified_order=bool(ordered))
+    return _align_audio_only_ids(directed, ordered)
 
 
 def direct_voice_groups(
     text: str, groups: list[tuple[str, list[SpeechLine]]], refs: list[tuple[str, str]],
+    *, verified_order: bool = False,
 ) -> str:
     """工作台逐镜匹配，画布按已校验的整段台词顺序匹配。"""
     audio = {who: i for i, (who, _) in enumerate(refs, 1)}
     known = {name.lstrip("@") for name in _header_names(text, "Characters")} | set(audio)
     tag, face, source_pattern = _voice_patterns(known | {line.speaker for _, lines in groups for line in lines})
+    active_turn = re.compile(rf"({tag})(?=(?: \(S\d+\))? is the ACTIVE SPEAKER\b)")
+    compact_turn = re.compile(
+        rf"(?:^|(?<=[.!?。！？\n]))\s*({tag})(?P<slot> \(S\d+\))?\s+"
+        r"(?P<verb>says|replies|answers|asks|whispers)\s*[:：]\s*$", re.I,
+    )
     voices = {}
     for shot, lines in groups:
         if not lines:
@@ -659,18 +728,32 @@ def direct_voice_groups(
             continue
         visible = _HEADCOUNT.search(parts[0])
         cast = set(re.findall(tag, visible[4])) if visible and visible[4] else set()
+        clear_cast = (bool(cast) and _count_word(visible[1]) == len(cast)
+                      and not _HIDDEN_MOUTH.search(visible[4]) and not _INSERT_SHOT.search(visible[4]))
         for i, line in enumerate(lines):
             words = re.sub(r"^<d>\s*(?:\[[^\]]+\])?|</d>$", "", parts[2 * i + 1])
             if _norm(words) != _norm(line.text):
                 continue
-            before = parts[2 * i]
+            before = parts[2 * i].replace(_OLD_VOICEOVER_START, _VOICEOVER_START)
             reaction = False
+            # 反打在剧本里仍是普通对白。再次提交已校准的反打稿时，也要随音色增删和排序重绑。
+            if (line.kind == "dialogue" and verified_order and clear_cast and "@" + line.speaker not in cast
+                    and _VOICEOVER_START in before
+                    and (directed := _DIRECTED_ID.search(before.rpartition(_VOICEOVER_START)[2]))
+                    and directed[1] == _AUDIO_ONLY["offscreen"]):
+                line = line._replace(kind="offscreen")
             if line.kind == "dialogue":
                 actor = "@" + line.speaker
-                active = re.search(rf"({tag})(?=(?: \(S\d+\))? is the ACTIVE SPEAKER\b)", before)
+                active = active_turn.search(before)
+                # 母模板也用「@姓名 (S1) says:」。原话按序对齐，真正的发言人只在画外时沿用反打处理。
+                if (verified_order and not active and clear_cast and (actor in cast or line.speaker in known)
+                        and not re.search(r"active speaker|voice[- ]?over|off[- ]?screen|no lip-sync", before, re.I)
+                        and (turn := compact_turn.search(before)) and turn["slot"] and turn[1] in cast):
+                    before = before[:turn.start("verb")] + "is the ACTIVE SPEAKER; " + before[turn.start("verb"):]
+                    parts[2 * i] = before
+                    active = active_turn.search(before)
                 # “She replies:” 漏标了人名。只在唯一可见角色与原句归属都确定时补回。
-                if (not active and cast == {actor} and _count_word(visible[1]) == 1
-                        and not _HIDDEN_MOUTH.search(visible[4]) and not _INSERT_SHOT.search(visible[4])
+                if (not active and clear_cast and cast == {actor}
                         and not re.search(r"active speaker|voice[- ]?over|off[- ]?screen|no lip-sync", before, re.I)
                         and (reply := _SOLO_REPLY.search(before))):
                     parts[2 * i] = before[:reply.start(1)] + actor + " is the ACTIVE SPEAKER;" + before[reply.end(1):]
@@ -679,7 +762,14 @@ def direct_voice_groups(
                         or _HIDDEN_MOUTH.search(visible[4]) or _INSERT_SHOT.search(visible[4])):
                     continue
                 if actor in cast:
-                    parts[2 * i] = before[:active.start()] + actor + before[active.end():]
+                    prefix = before[:active.start()]
+                    # 发言者和听者写反时，只移交紧邻发言的独立闭口指令，不改起幅和其他动作。
+                    if verified_order and clear_cast:
+                        prefix = re.sub(
+                            r"(^|[.!?。！？\n]\s*)" + re.escape(actor) + r"(?=['’]s lips stay closed and jaw still\.\s*$)",
+                            lambda match: match[1] + active[1], prefix,
+                        )
+                    parts[2 * i] = prefix + actor + before[active.end():]
                     continue
                 # 明确只拍听者的反打，原话从画外传来。别把听者的 S 编号沿用给真正的发言者。
                 if line.speaker not in known or _count_word(visible[1]) != len(cast):
@@ -693,7 +783,6 @@ def direct_voice_groups(
             number = audio.get(owner or "旁白")
             track = f" using <Audio {number}> for timbre only" if number else ""
             # 旧稿已写过闭口指令，音色却可能改过顺序或被移除。只重绑这句自动生成的音色标记。
-            before = before.replace(_OLD_VOICEOVER_START, _VOICEOVER_START)
             if _VOICEOVER_START in before:
                 prefix, _, turn = before.rpartition(_VOICEOVER_START)
                 turn = re.sub(r", audio only(?: using <Audio \d+> for timbre only)?,", f", audio only{track},", turn, count=1)
@@ -712,7 +801,12 @@ def direct_voice_groups(
                 tone = _VOICE_PREFIX.sub("", before[source.end():]).strip(" :")
                 if re.search(r"\b(?:mouth|lips?|jaw|whispers?|speaks?|says|lip-sync)\b", tone, re.I):
                     tone = ""
+                elif not tone and re.search(r"\bwhispers\s*[:：]\s*$", before, re.I):
+                    tone = "in a whisper"
                 before = before[:source.start()]
+            elif verified_order and (short := compact_turn.search(before) or _SOLO_REPLY.search(before)):
+                # 确认是心声等仅声音的句子时，消除紧邻它的无编号发言提示，保留前面的独立动作。
+                before = before[:short.start(1)]
             delivery = {"inner": "private, close and dry, heard by the audience alone",
                         "broadcast": "filtered through a distant PA loudspeaker"}.get(line.kind, "off camera")
             if tone:
@@ -892,6 +986,7 @@ def _shots(text: str) -> list[tuple[str, str]]:
 
 _ACTIVE_FACE = re.compile(r"(<Picture \d+>)(?: \((S\d+)\))? is the ACTIVE SPEAKER\b", re.I)
 _HIDDEN_MOUTH = re.compile(r"['’]s (?:hand|arm|forearm|shoulder|back)\b|\bback of (?:the )?head\b", re.I)
+_LIPS_CLOSE = re.compile(r"\s*[.!?。！？]?\s*(?:His|Her|(<Picture \d+>)['’]s) lips close\b", re.I)
 
 
 def pin_speaking_turns(text: str, refs: list[tuple[str, str]], *, first_frame: bool = False) -> str:
@@ -938,7 +1033,8 @@ def pin_speaking_turns(text: str, refs: list[tuple[str, str]], *, first_frame: b
             if speaker not in people or _HIDDEN_MOUTH.match(visible[4].partition(speaker)[2]):
                 break
             if previous and previous[0] == i - 1:
-                if speaker == previous[1] or not re.match(r"\s*(?:His|Her) lips close\b", before, re.I):
+                closed = _LIPS_CLOSE.match(before)
+                if speaker == previous[1] or not closed or (closed[1] and closed[1] != previous[1]):
                     break
             previous = (i, speaker)
             voice = f" using <Audio {audio[speaker]}>" if speaker in audio else ""
@@ -1344,6 +1440,32 @@ _LETTERING = re.compile(
     r"labell?ed|titled|the (?:words?|characters?|text|name))\b[^.\n]{0,24}?[\"“「『'‘]([^\"”」』'’\n]{1,40})[\"”」』'’]",
     re.IGNORECASE)
 _DURATION_LINE = re.compile(r"(?m)^[ \t]*Duration[ \t]*[：:][ \t]*(\d+(?:\.\d+)?)")
+_SHOT_CUT = re.compile(r"^\[Shot \d+\]\s+At\s+(\d{1,3}):(\d{2}(?:\.\d+)?)(?=[,，\s]|$)", re.I)
+
+
+def _shot_cut_issue(shots: list[tuple[str, str]], duration: float, durations: list[float]) -> str:
+    """只核对镜头开头明确写出的切点。首镜从零开始，旧稿未标时的镜头不推算。"""
+    planned = _planned_cuts(durations)
+    if len(durations) != len(shots) or round(sum(durations), 2) != round(duration, 2):
+        planned = []
+    previous = 0.0
+    shifted = []
+    for index, (name, body) in enumerate(shots[1:]):
+        match = _SHOT_CUT.match(body)
+        if not match:
+            continue
+        seconds = float(match[2])
+        cut = int(match[1]) * 60 + seconds
+        if seconds >= 60 or cut <= previous or (duration > 0 and cut >= duration):
+            return (f"[{name}] 的切点 {match[1]}:{match[2]} 无效。按分镜卡累计时长写切点，"
+                    "从 00:00 起严格递增，最后一镜须在片段结束前开始，保留原镜头和台词顺序。")
+        previous = cut
+        # 旧稿仅写到整秒时不推断偏差。精确切点允许半秒内的取整和节奏微调。
+        if planned and "." in match[2] and abs(round(cut * 1000) - planned[index]) > 500:
+            shifted.append(f"[{name}] {match[1]}:{match[2]} 改为 {_cut_stamp(planned[index])}")
+    if shifted:
+        return "镜头切点偏离分镜卡，请恢复各镜头的时间，保留台词和动作顺序：" + "；".join(shifted)
+    return ""
 
 
 def _costume_mentions(text: str, pictured, characters) -> dict[str, list[str]]:
@@ -1393,11 +1515,51 @@ def _unsourced_text(text: str, source: str) -> list[tuple[str, str]]:
     return out
 
 
+def _turn_issue(text: str, shots: list[tuple[str, str]], lines: list[str],
+                source: str | list[str], names: set[str]) -> str:
+    """逐镜剧本可检查台词切点。只有整段原文的旧稿仍按整段核对。"""
+    bodies = source if isinstance(source, list) else [source]
+    words = _spoken_words(text)
+    if words and len(bodies) == len(shots):
+        # 不让「旧稿可有无标签旁白」把明确无人声的画面说明读出来。只核对当前镜头。
+        muted = [str(i) for i, (body, (_, shot)) in enumerate(zip(bodies, shots), 1)
+                 if no_voice_requested(body) and _spoken_words(shot) and not fragment_speech_lines(body, names=names)]
+        if muted:
+            return f"镜头 {'、'.join(muted)} 已标明无人声。删除这些镜头的 <d> 人声，保留画面动作和环境声。"
+    if not lines:
+        # 旧稿可能只有无标签的旁白原文。画面栏、道具文字与音效不提供朗读依据。
+        if not words or not any(body.strip() for body in bodies):
+            return ""
+        original = _turn_key("".join(row for body in bodies for row in body.splitlines()
+                                     if not nonverbal_only(row)))
+        if any(_turn_key(word) not in original for word in words):
+            return "分镜卡没有这些台词，删除自行添加的 <d> 人声，保留原有动作和环境声。"
+        return ""
+    groups = [fragment_speech_lines(body, names=names) for body in bodies]
+    script = [line for group in groups for line in group]
+    if [line.text for line in script] != lines:
+        return ""
+    if not _align_turns(script, words):
+        return ("台词顺序或发声人分段与分镜不符。按原顺序逐句写 <d>，"
+                "换人、心声转对白、广播转对白都要另起一句，不要增写台词。")
+    if not isinstance(source, list) or len(shots) != len(groups) or not all(body.strip() for body in bodies):
+        return ""
+    by_shot = [_spoken_words(body) for _, body in shots]
+    if sum(map(len, by_shot)) != len(words):
+        return "台词写在了镜头之外。把每句 <d> 移回分镜卡对应的 [Shot N]，总述和声场段不重复台词。"
+    wrong = [str(i) for i, (group, spoken) in enumerate(zip(groups, by_shot), 1)
+             if (group or spoken) and not _align_turns(group, spoken)]
+    if wrong:
+        return f"镜头 {'、'.join(wrong)} 的台词和分镜卡对不上。把每句 <d> 放回原镜头，保留发声人和切点。"
+    return ""
+
+
 def repair_issues(text: str, *, lines: list[str] | None = None, card_shots: int = 0, duration: float = 0.0,
-                  pictured=(), characters=(), source: str = "") -> list[tuple[str, str]]:
+                  pictured=(), characters=(), source: str | list[str] = "",
+                  shot_durations: list[float] | None = None) -> list[tuple[str, str]]:
     """写稿后的「必须修」清单：[(类别, 发回给写稿模型的一句话)]。空列表 = 不用返修。
 
-    类别：structure 格式缺段 / shots 镜头数和分镜卡对不上 / duration 时长对不上 / dialogue 台词没写全 /
+    类别：structure 格式缺段 / shots 镜头数、顺序或切点错误 / duration 时长对不上 / dialogue 台词没写全 /
     picture 写了 <Picture N> / cast 人数锁矛盾 / costume 有定妆图的角色写了衣物 / text 画面里写了原文没有的字 /
     fake_speech 没台词的镜头张嘴。只认平台头部格式（官方 H3）的稿。
     烧字幕不在这里查（12-09 用户定：是 U24 工作流的问题，暂时不靠改稿处理）。"""
@@ -1411,22 +1573,29 @@ def repair_issues(text: str, *, lines: list[str] | None = None, card_shots: int 
     if "Closed Cast Lock" not in value:
         issues.append(("structure", "Scene Layout 缺少 Closed Cast Lock 人数锁（第 6 条）"))
     shots = _shots(value)
+    head = _DURATION_LINE.search(value)
     if not shots:
         issues.append(("structure", "缺少逐镜的 [Shot N] 段落（第 1 条）"))
     elif card_shots and len(shots) != card_shots:
         issues.append(("shots", f"分镜卡有 {card_shots} 个镜头，英文稿写了 {len(shots)} 个 [Shot N]：按分镜卡一镜写一个 [Shot N]，"
                                 f"顺序和切点不变，不合并、不拆分、不新增（第 13 条）"))
-    head = _DURATION_LINE.search(value)
-    if duration and head and abs(float(head.group(1)) - float(duration)) > 0.5:
-        issues.append(("duration", f"Duration 写成了 {float(head.group(1)):g} 秒，本片段是 {float(duration):g} 秒（第 4 条）"))
+    elif any(name != f"Shot {i}" for i, (name, _) in enumerate(shots, 1)):
+        issues.append(("shots", "镜头编号有跳号、重复或错序。按分镜卡顺序从 [Shot 1] 开始连续编号。"))
+    elif empty := [name for name, body in shots if not body.partition("]")[2].strip()]:
+        issues.append(("shots", "以下镜头只有编号，按对应分镜卡补齐画面和动作：" + "、".join(empty)))
+    elif reason := _shot_cut_issue(shots, float(duration or (head[1] if head else 0)), shot_durations or []):
+        issues.append(("shots", reason))
+    if duration:
+        if not head:
+            issues.append(("duration", f"缺少有效的片段时长，请在头部写 Duration: {float(duration):g} seconds。"))
+        elif abs(float(head.group(1)) - float(duration)) > 0.5:
+            issues.append(("duration", f"Duration 写成了 {float(head.group(1)):g} 秒，本片段是 {float(duration):g} 秒（第 4 条）"))
     missing = missing_dialogue(value, lines or [])
     if missing:
-        issues.append(("dialogue", "以下原文台词没有逐字出现在 <d>[Chinese]…</d> 里，补齐（第 4 条）：" + "；".join(missing)))
-    elif lines and source:
-        script = fragment_speech_lines(source, names=set(characters))
-        if [line.text for line in script] == lines and not _align_turns(script, _spoken_words(value)):
-            issues.append(("turns", "台词顺序或发声人分段与分镜不符。按原顺序逐句写 <d>，"
-                           "换人、心声转对白、广播转对白都要另起一句，不要增写台词。"))
+        issues.append(("dialogue", "以下台词没有逐字出现在 <d> 里，请按原文语言选用对应标签并补齐（第 4 条）：" + "；".join(missing)))
+    elif lines is not None and source:
+        if reason := _turn_issue(value, shots, lines, source, set(characters)):
+            issues.append(("turns", reason))
     if re.search(r"<(?:Picture|Subject|Audio) \d+>", value):
         issues.append(("picture", "正文写了 <Picture N> / <Subject N> / <Audio N>：写稿时只用 @名称，编号由系统提交时换（第 2 条）"))
     for hint in cast_hints(value, shots):
@@ -1436,7 +1605,7 @@ def repair_issues(text: str, *, lines: list[str] | None = None, card_shots: int 
         where = "；".join(f"{name}：{'、'.join(words[:4])}" for name, words in worn.items())
         issues.append(("costume", f"有定妆图的角色写了具体衣物（{where}）：服装以定妆图为准，删掉这些衣物名称、颜色和款式，"
                                   f"只保留第一次出场那一句服装锁（第 5、12 条）"))
-    stray = _unsourced_text(value, source)
+    stray = _unsourced_text(value, "\n".join(source) if isinstance(source, list) else source)
     if stray:
         where = "；".join(f"{name}「{snippet}」" for name, snippet in stray[:5])
         issues.append(("text", f"画面里写了原文没有的文字（{where}）：可写字的表面原文没给字就写 blank / unlettered，"

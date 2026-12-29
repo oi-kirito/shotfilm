@@ -43,14 +43,28 @@ export function inSpokenLine(text: string, at: number) {
   return start >= 0 && start > text.lastIndexOf('</d>', at)
 }
 
-// 仅解除图片绑定。保留人物、场景和道具在正文中的名称，避免改写动作和台词。
-export function unlinkClipAsset(text: string, assets: ProjectAsset[], assetId: string) {
+// 新增和移除都按同一套规则识别正文引用，保留同名前缀、歧义别名和逐字口播。
+function mapClipMentions(text: string, assets: ProjectAsset[], visit: (id: string, marker: string) => string) {
   const names = clipMentionNames(assets)
   const longestFirst = [...names.keys()].sort((a, b) => b.length - a.length)
   return text.replace(/@|\[creative-asset:([^\]]+)\]/g, (at, id: string | undefined, index: number) => {
     if (inSpokenLine(text, index)) return at
-    if (id) return id === assetId ? '' : at
+    if (id) return visit(id, at)
     const name = longestFirst.find(key => text.startsWith(key, index + 1))
-    return name && names.get(name)?.id === assetId ? '' : at
+    const owner = name && names.get(name)
+    return owner ? visit(owner.id, at) : at
   })
+}
+
+export function unlinkClipAsset(text: string, assets: ProjectAsset[], assetId: string) {
+  return mapClipMentions(text, assets, (id, marker) => id === assetId ? '' : marker)
+}
+
+export function clipMentionIds(text: string, assets: ProjectAsset[]) {
+  const ids = new Set<string>()
+  mapClipMentions(text, assets, (id, marker) => {
+    ids.add(id)
+    return marker
+  })
+  return ids
 }

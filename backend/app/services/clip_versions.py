@@ -2,54 +2,99 @@
 
 import logging
 import re
+from collections import defaultdict
+from types import SimpleNamespace
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.models.asset import Asset
 from app.models.project import (
     ProjectAsset,
     ProjectClip,
     ProjectClipVersion,
+    ProjectEpisode,
     ProjectFragment,
 )
 from app.services.asset_aliases import official_mention_ids
+from app.services.clip_looks import effective_image_url, visual_reference_ids
 
 
 _ASSET_MARK_RE = re.compile(r"\[creative-asset:([^\]]+)\]")
 logger = logging.getLogger(__name__)
 
 
-async def invalidate_asset_visuals(session: AsyncSession, asset: ProjectAsset) -> None:
-    """资产换图后只废弃相关自动首帧，旧成片保留为过期版本。"""
+def discard_auto_first_frame(fragment: ProjectFragment) -> None:
+    """视觉参考变动时只清派生的首帧，保留手选构图、首尾帧策略和旧成片。"""
+    if not fragment.first_frame_url or getattr(fragment, "first_frame_origin", "auto") == "manual":
+        return
+    fragment.first_frame_url = None
+    if fragment.status == "framed":
+        fragment.status = "pending"
+
+
+def asset_image_state(asset: ProjectAsset) -> SimpleNamespace:
+    """换图前保留选图需要的字段。形象与规划写入时都用新列表替换。"""
+    return SimpleNamespace(
+        id=asset.id, kind=getattr(asset, "kind", ""), image_url=asset.image_url,
+        looks=getattr(asset, "looks", None), look_plans=getattr(asset, "look_plans", None),
+    )
+
+
+async def invalidate_asset_visuals(
+    session: AsyncSession, asset: ProjectAsset, *, previous: SimpleNamespace | None = None,
+) -> None:
+    """只清除实发图片发生变化的自动首帧。整项资产删除时不传 previous。"""
     clips = (
         await session.execute(
             select(ProjectClip).where(
                 ProjectClip.project_id == asset.project_id,
                 ProjectClip.is_current.is_(True),
-            )
+            ).options(load_only(
+                ProjectClip.id, ProjectClip.episode_id, ProjectClip.referenced_asset_ids,
+                ProjectClip.asset_looks, ProjectClip.prompt, ProjectClip.version,
+                ProjectClip.video_url, ProjectClip.video_status,
+            ))
         )
     ).scalars().all()
+    if not clips:
+        return
+    # 手选角色不一定在提示词的引用清单中。一次加载当前片段的成员，避免逐片段查询。
+    by_clip = defaultdict(list)
+    fragments = await session.execute(
+        select(ProjectFragment).join(ProjectClip, ProjectClip.id == ProjectFragment.clip_id).where(
+            ProjectClip.project_id == asset.project_id, ProjectClip.is_current.is_(True),
+            ProjectFragment.project_id == asset.project_id,
+        ).options(load_only(
+            ProjectFragment.clip_id, ProjectFragment.character_asset_ids, ProjectFragment.status,
+            ProjectFragment.video_url, ProjectFragment.first_frame_url, ProjectFragment.first_frame_origin,
+        ))
+    )
+    for member in fragments.scalars().all():
+        by_clip[member.clip_id].append(member)
+    indices = {}
+    if previous and (previous.look_plans or asset.look_plans):
+        indices = dict((await session.execute(
+            select(ProjectEpisode.id, ProjectEpisode.index).where(ProjectEpisode.project_id == asset.project_id)
+        )).all())
     for clip in clips:
-        refs = set(clip.referenced_asset_ids or []) | set(
-            _ASSET_MARK_RE.findall(clip.prompt or "")
-        )
-        if asset.id not in refs:
+        members = by_clip[clip.id]
+        refs = visual_reference_ids(clip, members)
+        if asset.id not in refs and asset.id not in _ASSET_MARK_RE.findall(clip.prompt or ""):
             continue
+        if previous:
+            index = indices.get(clip.episode_id)
+            if effective_image_url(previous, clip, index) == effective_image_url(asset, clip, index):
+                continue
         # 在途视频完成时也要通过版本比对识别旧资产，不能标成当前稿。
         clip.version = int(clip.version or 1) + 1
         clip.last_frame_url = None
-        members = (
-            await session.execute(
-                select(ProjectFragment).where(ProjectFragment.clip_id == clip.id)
-            )
-        ).scalars().all()
         has_video = bool(clip.video_url or any(f.video_url for f in members))
         if has_video and clip.video_status != "rendering":
             clip.video_status = "stale"
         for fragment in members:
-            if fragment.first_frame_origin != "manual":
-                fragment.first_frame_url = None
+            discard_auto_first_frame(fragment)
             if fragment.status != "rendering":
                 fragment.status = (
                     "stale" if has_video else
@@ -93,6 +138,14 @@ async def sync_clip_refs_from_prompt(
         ).scalars().all()
     )
     clip.referenced_asset_ids = [x for x in ref_ids if x in valid]
+
+
+def adjustment_conflict(clip: ProjectClip, version: int, use_current: bool) -> str:
+    if not clip.is_current or clip.version != version:
+        return "片段或提示词已更新，请核对最新稿后再调整"
+    if use_current and (clip.prompt_stale or not (clip.prompt or "").strip()):
+        return "现稿已过期或为空，请按分镜重写"
+    return ""
 
 
 def snapshot_clip(session: AsyncSession, clip: ProjectClip) -> None:
@@ -194,7 +247,9 @@ async def backfill_clip_video_versions(
     return created
 
 
-async def mark_video_stale(session: AsyncSession, clip: ProjectClip) -> bool:
+async def mark_video_stale(
+    session: AsyncSession, clip: ProjectClip, *, clear_auto_frames: bool = False,
+) -> bool:
     """提示词改了：已有成片不再是这一稿，标成 stale（旧片保留、仍可播）。
 
     片段级成片挂在 clip.video_url；单镜片段的成片挂在成员镜上，两处都算。
@@ -204,20 +259,34 @@ async def mark_video_stale(session: AsyncSession, clip: ProjectClip) -> bool:
     # p12：提示词改了但成片（尾帧）还没变 → 只按老的镜头级同场景口径往后标（和以前一样）；
     # 官方模式 / 手动「同机位连续」的长链等这一段真的重出完再标，免得改一个字后面 20 段全变过期
     await invalidate_following_clips(session, clip, tail_changed=False)
-    if clip.video_status == "rendering":
+    if clip.video_status == "rendering" and not clear_auto_frames:
         return False
     members = (
         await session.execute(
             select(ProjectFragment).where(ProjectFragment.clip_id == clip.id)
         )
     ).scalars().all()
-    if not clip.video_url and not any(f.video_url for f in members):
+    # 换装时，即使还没有成片（或正出片），重试也不能再拿上一套衣服的自动首帧。
+    if clear_auto_frames:
+        for member in members:
+            discard_auto_first_frame(member)
+    if clip.video_status == "rendering" or not (clip.video_url or any(f.video_url for f in members)):
         return False
     clip.video_status = "stale"
     # 单镜片段的成片落在镜上：把镜打回可重出（旧 video_url 留着）。
     if len(members) == 1 and members[0].video_url:
         members[0].status = "stale"
     return True
+
+
+def same_scene_for_invalidation(clip: ProjectClip, previous: ProjectClip) -> bool:
+    """同场镜头仍共享连戏状态，分镜开头明确标记 cut 时才断开这条依赖。"""
+    from app.services.tasks.handlers.comic import _same_scene_boundary
+
+    shots = clip.shots or []
+    return _same_scene_boundary(clip, previous) and not (
+        shots and isinstance(shots[0], dict) and shots[0].get("transition_type") == "cut"
+    )
 
 
 async def invalidate_following_clips(
@@ -236,7 +305,7 @@ async def invalidate_following_clips(
     p12 长链拆分 C：用户在时间轴上设了断点的那一段（它和上一段之间断开）不接上一段尾帧，链到它为止，
     两种口径都停（老的镜头级同场景口径也不越过断点）。
     """
-    from app.services.tasks.handlers.comic import _follows_previous_tail, _junction_break_ids, _same_scene_boundary
+    from app.services.tasks.handlers.comic import _follows_previous_tail, _junction_break_ids
 
     if not getattr(source, 'episode_id', None) or getattr(source, 'index', None) is None:
         return 0
@@ -254,12 +323,11 @@ async def invalidate_following_clips(
         members = (await session.execute(select(ProjectFragment).where(
             ProjectFragment.clip_id == clip.id,
         ).order_by(ProjectFragment.index))).scalars().all()
-        shots = clip.shots or []
-        same_scene = _same_scene_boundary(clip, previous) and not (
-            shots and isinstance(shots[0], dict) and shots[0].get("transition_type") == "cut"
-        )
+        same_scene = same_scene_for_invalidation(clip, previous)
+        has_output = bool(clip.video_url or any(member.video_url for member in members) or clip.video_status == 'rendering')
+        cached_opening = not has_output and bool(members and members[0].first_frame_url)
         follows = False
-        if tail_changed and not same_scene:
+        if tail_changed and (not same_scene or cached_opening):
             try:
                 follows = await _follows_previous_tail(session, clip, previous, members)
             except Exception:  # noqa: BLE001 —— 判断失败按「不接」处理：少标不会让出片报错
@@ -267,7 +335,10 @@ async def invalidate_following_clips(
         if not (same_scene or follows):
             break
         previous = clip
-        if not clip.video_url and not any(member.video_url for member in members) and clip.video_status != 'rendering':
+        if not has_output:
+            # 首次出片失败时可能已经缓存了旧尾帧。只有首镜接上一段，后续镜的独立构图不受影响。
+            if cached_opening and follows:
+                discard_auto_first_frame(members[0])
             continue
         if not same_scene and clip.video_status == 'stale':
             continue

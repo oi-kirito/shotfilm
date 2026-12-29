@@ -70,6 +70,7 @@ def _elapsed_seconds(started_at: datetime, now: datetime | None = None) -> float
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 
 VOICE_RULE = "【声音】角色开口只说中文普通话，不要英文；环境音按画面描述来。"
+SOURCE_LANGUAGE_RULE = "【声音】每句按原文语言逐字说出，中文用普通话，保留外语和中途的语言切换，不翻译；环境音按画面描述来。"
 FRAME_CONTINUITY_RULE = (
     "【首帧连续性】本片段必须从给定首帧的同一人物、服装、场景、构图、光线和动作姿态开始，"
     "首帧就是上一片段的真实结束画面，不得换场或重新设计开场。"
@@ -113,9 +114,14 @@ VOICEOVER_MODE_RULE = (
 SILENT_MODE_RULE = "【静音模式】本镜不产生人声、对白、旁白或演唱，嘴唇自然闭合，不出字幕，只保留画面与环境音。"
 
 
-def with_voice_rule(prompt: str) -> str:
-    """中文提示词末尾补一句语言约束；纯英文提示词原样返回。"""
-    return f"{prompt}\n\n{VOICE_RULE}" if _CJK.search(prompt) else prompt
+def with_voice_rule(prompt: str, cues: list[SpeechLine] | None = None) -> str:
+    """中文画面描述默认配普通话，明确给出的外语台词优先。"""
+    if not _CJK.search(prompt):
+        return prompt
+    foreign = any(re.search(r"[A-Za-z]", cue.text) for cue in cues or []) or re.search(
+        r"<d>\s*\[(?!Chinese\])[A-Za-z-]+\]", prompt, re.I,
+    )
+    return f"{prompt}\n\n{SOURCE_LANGUAGE_RULE if foreign else VOICE_RULE}"
 
 
 def _resolved_audio_mode(
@@ -318,7 +324,8 @@ def shot_context_rules(
             "同场：保持本镜场景与上一镜的空间、光线和人物站位连续，"
             "不要无理由换地点或重新构图。"
         )
-    if is_empty_cast(character_names):
+    empty_cast = is_empty_cast(character_names)
+    if empty_cast:
         lines.append("空镜：只拍环境和道具，画面中不出现人物。所有人声仅来自画外。")
     elif character_names:
         lines.append("在场角色：" + "、".join(character_names) + "。每人只出现一次，脸型、发型、服装和手中道具分别跟随本人。")
@@ -333,7 +340,7 @@ def shot_context_rules(
             rule = speech_direction(cue, speaker_text, characters=character_names)
             words = "" if _contains_line(audible, cue.text) else f"：{cue.text}"
             lines.append(f"第{index}句，{rule}{words}")
-    elif audio_mode not in {"silent", "voiceover", "singing"}:
+    elif not empty_cast and audio_mode not in {"silent", "voiceover", "singing"}:
         speaker_text = (cues[0].speaker if cues else "") or speaker_text
         if speaker_text:
             lines.append(
@@ -353,14 +360,27 @@ def shot_context_rules(
     return "\n".join(lines)
 
 
-def task_shot_rules(ctx: TaskContext, prompt: str, audio_mode: str) -> tuple[str, str]:
+def _task_cues(ctx: TaskContext, prompt: str, audio_mode: str) -> list[SpeechLine]:
+    return shot_speech_lines(
+        str(ctx.param("speaker") or "").strip(), str(ctx.param("dialogue") or "").strip(),
+        audio_mode, source=prompt, characters=ctx.param("characters"),
+    )
+
+
+def task_shot_rules(ctx: TaskContext, prompt: str, audio_mode: str, *,
+                    cues: list[SpeechLine] | None = None) -> tuple[str, str]:
     """API 和普通画布工作流共用逐句声源与接戏规则。"""
     speaker = str(ctx.param("speaker") or "").strip()
     dialogue = str(ctx.param("dialogue") or "").strip()
-    cues = shot_speech_lines(speaker, dialogue, audio_mode, source=prompt, characters=ctx.param("characters"))
-    if not cues and audio_mode not in {"silent", "singing"} and (dialogue or nonverbal_only(prompt)):
+    if cues is None:
+        cues = _task_cues(ctx, prompt, audio_mode)
+    if not cues and audio_mode not in {"silent", "singing"}:
         # 旧镜头的台词字段可能回填了场记，过滤后不能再按旧说话人补一条开口指令。
-        audio_mode = "silent"
+        if dialogue or nonverbal_only(prompt):
+            audio_mode = "silent"
+        elif audio_mode != "voiceover" and is_empty_cast(_string_list(ctx.param("characters"))):
+            # 空镜不凭旧说话人添加对白，保留独立音轨或已编好的画外台词。
+            audio_mode = "voiceover" if ctx.param("ref_audio_urls") or "<d>" in prompt else "silent"
     elif any(line.kind != "dialogue" for line in cues):
         # 混合镜头已逐句指定声源，全局对白或画外音规则会覆盖另一种表演。
         audio_mode = "mixed" if any(line.kind == "dialogue" for line in cues) else "voiceover"
@@ -438,11 +458,12 @@ class VideoGenerate:
             speaker=ctx.param("speaker"),
             dialogue=ctx.param("dialogue"),
         )
-        context_rules, audio_mode = task_shot_rules(ctx, prompt, audio_mode)
+        cues = _task_cues(ctx, prompt, audio_mode)
+        context_rules, audio_mode = task_shot_rules(ctx, prompt, audio_mode, cues=cues)
         if audio_mode == "silent":
             prompt = silent_visual_prompt(prompt, str(ctx.param("speaker") or ""), ctx.param("characters"))
         elif audio_mode not in {"voiceover", "mixed"}:
-            prompt = with_voice_rule(prompt)
+            prompt = with_voice_rule(prompt, cues)
         prompt += context_rules
 
         if transition_frame:

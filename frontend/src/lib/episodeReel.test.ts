@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildReel, clock, firstReady, layoutReel, locate, nextReady, partStart, reelStats } from './episodeReel'
+import { buildReel, clock, firstReady, layoutReel, locate, nextReady, partStart, reelFromPlan, reelRanges, reelStats } from './episodeReel'
 import type { Clip, Fragment } from './types'
 
 const clip = (index: number, extra: Partial<Clip> = {}) =>
@@ -21,6 +21,35 @@ describe('整集预览时间轴', () => {
     frag('f4', 4),
   ]
   const segs = buildReel(clips, frags)
+
+  it('按预检选择多镜成片，忽略未出齐片段的残留文件，旧版本号不影响列表位置', () => {
+    const row = { clip_id: 'c2', index: 8, ready: true, parts: 2, stale: true,
+      duration_sec: 10, preview_urls: ['/static/b.mp4', '/static/a.mp4'] }
+    const result = reelFromPlan([row,
+      { ...row, clip_id: 'c7', index: 11, ready: false, reason: '成片文件丢失' }], segs)
+    expect(result[0]).toMatchObject({ sources: row.preview_urls, stale: true, partDurations: [5, 5] })
+    expect(result[1]).toMatchObject({ sources: [], stale: false, reason: '成片文件丢失' })
+    expect(reelStats(result)).toMatchObject({ ready: 1, readySeconds: 10, totalSeconds: 20 })
+    expect(reelRanges(result, s => !s.ready)).toBe('02')
+    expect(reelRanges(result, s => !s.ready || s.stale)).toBe('01–02')
+  })
+
+  it('旧版预检仅按同一片段补齐地址，片数不符时拒绝误播', () => {
+    const row = { clip_id: 'c2', index: 1, ready: true, parts: 2, stale: false }
+    expect(reelFromPlan([row], segs)[0].partDurations).toEqual([2, 3])
+    expect(() => reelFromPlan([{ ...row, parts: 1 }], segs)).toThrow('不一致')
+    expect(() => reelFromPlan([{ ...row, preview_urls: ['', 'a'] }], segs)).toThrow('不一致')
+    expect(() => reelFromPlan([{ ...row, preview_urls: [] }], segs)).toThrow('不一致')
+    expect(() => reelFromPlan([{ ...row, clip_id: 'gone' }], segs)).toThrow('不一致')
+  })
+
+  it('旧项目跳过失效片段，部分成员丢失时不拼接残余分镜', () => {
+    const one = frag('f1', 1, { video_url: '/static/f1.mp4', clip_index: 2 })
+    const list = buildReel([clip(1, { is_current: false }), clip(2, { source_segment_ids: ['f1', 'removed'] }),
+      clip(3, { source_segment_ids: ['missing'] })], [one, { ...one, id: 'orphan', clip_index: 3 }])
+    expect(list.map(s => s.index)).toEqual([2, 3])
+    expect(list.every(s => !s.ready)).toBe(true)
+  })
 
   it('按片段号排序，片段级成片优先，成员全有片才算出片', () => {
     expect(segs.map((s) => s.index)).toEqual([1, 2, 3, 4])

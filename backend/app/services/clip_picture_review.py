@@ -7,7 +7,6 @@ from sqlalchemy import select
 
 from app.models import ComfyWorkflow, ProjectAsset
 from app.services import comfyui, h3_official, model_catalog, storage
-from app.services.asset_aliases import canonical_mentions
 from app.services.clip_looks import apply_clip_looks
 from app.services.tasks.handlers import comic
 from app.services.video_prompt_profiles import AGNES, GENERIC, H3, MUSE, resolve_video_prompt_profile
@@ -32,15 +31,18 @@ async def _target(session, user_id, model):
 
 
 async def check_clip_pictures(session, user_id, project, model, clip, members):
+    if issue := comic._manual_opening_issue(members):
+        raise HTTPException(409, issue)
     name, profile, capacity, fields = await _target(session, user_id, model)
     numbered = profile is H3 and fields is not None and not fields.get("first_frame")
     frame = ""
-    if any(comic._has_manual_first_frame(m) for m in members):
+    if comic._manual_opening(members):
         frame = "manual"
     elif comic._clip_first_frame_mode(members) == "auto":
         previous = await comic._prev_clip_row(session, clip)
         if await comic._follows_previous_tail(session, clip, previous, members):
-            frame = "previous" if previous.video_status == "ready" else "waiting"
+            previous_members = [] if previous.video_url else await comic._clip_members(session, previous.id)
+            frame = "previous" if comic._clip_output_ready(previous, previous_members) else "waiting"
     frame_slot = bool(numbered and frame in ("manual", "previous") and not fields.get("frame_slots"))
     limit = max(0, capacity - int(frame_slot)) if capacity is not None else None
     override = await comic._clip_character_override(session, clip, members)
@@ -52,7 +54,8 @@ async def check_clip_pictures(session, user_id, project, model, clip, members):
                 and h3_official.is_official_prompt(project, clip.prompt)):
             assets = (await session.scalars(select(ProjectAsset).where(ProjectAsset.project_id == project.id))).all()
             clip = SimpleNamespace(**vars(clip))
-            comic._merge_official_mentions(clip, canonical_mentions(clip.prompt, assets), assets)
+            text = comic._official_reference_mentions(clip, clip.prompt, assets)
+            comic._merge_official_mentions(clip, text, assets)
         selected = await comic._h3_reference_assets(
             session, clip, limit=limit, members=members,
             override_character_ids=override, overflow=overflow,

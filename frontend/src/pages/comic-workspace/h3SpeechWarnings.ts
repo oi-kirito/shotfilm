@@ -1,8 +1,12 @@
 import { estimateSpeech } from '../../lib/shotSpeech'
 
+export function hasH3Body(prompt: string) {
+  return /^(?:integrated_multimodal_description|subject_definitions)\s*:/im.test(prompt)
+}
+
 /** 仅读取 H3 正文，旧稿无须重新生成。英文切点优先于中文分镜的计划时长。 */
 export function h3SpeechWarnings(prompt: string, duration: number, shots: Record<string, unknown>[]): string[] {
-  if (!Number.isFinite(duration) || duration <= 0 || !/^(?:integrated_multimodal_description|subject_definitions)\s*:/im.test(prompt)) return []
+  if (!Number.isFinite(duration) || duration <= 0 || !hasH3Body(prompt)) return []
   const blocks = prompt.split(/^overall_soundscape\s*:/im, 1)[0].split(/^[ \t]*\[Shot\s+(\d+)\]/im)
   const parts: string[] = []
   for (let i = 1; i < blocks.length; i += 2) {

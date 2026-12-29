@@ -2,15 +2,21 @@ import { useState } from 'react'
 import { ZoomIn, ZoomOut } from 'lucide-react'
 import { mediaUrl, thumbUrl } from '../../lib/api'
 import { clipLookOf } from '../../lib/clipLooks'
-import type { Clip, ProjectAsset } from '../../lib/types'
+import type { Clip, Fragment, ProjectAsset } from '../../lib/types'
 import './ClipReferenceReview.css'
 
 type Reference = { id: string; kind: string; name: string; url: string }
 
-export function reviewReferences(clip: Clip | undefined, assets: ProjectAsset[], episode?: number): Reference[] {
-  if (!clip?.referenced_asset_ids?.length) return []
+export function reviewReferences(clip: Clip | undefined, assets: ProjectAsset[], episode?: number, fragments: Fragment[] = []): Reference[] {
+  if (!clip) return []
   const byId = new Map(assets.map(a => [a.id, a]))
-  return clip.referenced_asset_ids.flatMap(id => {
+  const ids = new Set(clip.referenced_asset_ids)
+  for (const fragment of fragments) {
+    for (const id of fragment.character_asset_ids || []) {
+      if (byId.get(id)?.kind === 'character') ids.add(id)
+    }
+  }
+  return Array.from(ids).flatMap(id => {
     const asset = byId.get(id)
     if (!asset) return []
     const look = clipLookOf(asset, clip, episode).look

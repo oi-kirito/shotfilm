@@ -121,8 +121,8 @@
 .sh-mark-item.active { background: #201d32; border-color: #7254ca; }
 .sh-mark-item + .sh-mark-item { margin-top: 5px; }
 .sh-mark-item button { background: transparent; border-color: transparent; min-width: 0; }
-.sh-mark-item button:first-child { flex: 1; justify-content: flex-start; min-height: 40px; gap: 10px; }
-.sh-mark-item button:first-child span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #aaaabc; }
+.sh-mark-item button:is(:first-child, .sh-mark-locate) { flex: 1; justify-content: flex-start; min-height: 40px; gap: 10px; }
+.sh-mark-item button:is(:first-child, .sh-mark-locate) span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #aaaabc; }
 .sh-mark-item button.sh-mark-loop { font-size: 12px; color: #c6b8ff; padding-inline: 4px; }
 .sh-mark-item button.sh-mark-loop[aria-pressed=true] { background: #4e399f; color: white; }
 .sh-mark-item textarea {
@@ -202,7 +202,7 @@
 @container sh-mark-side (max-width: 265px) {
   .sh-mark-scope button { padding-inline: 5px; }
   .sh-mark-item button.sh-mark-loop svg { display: none; }
-  .sh-mark-item button:first-child { gap: 4px; padding-inline: 4px; font-size: 12px; }
+  .sh-mark-item button:is(:first-child, .sh-mark-locate) { gap: 4px; padding-inline: 4px; font-size: 12px; }
   .sh-mark-item button[aria-label="删除标记"] { padding-inline: 5px; }
 }
 @container sh-mark-side (max-width: 225px) {
@@ -212,4 +212,56 @@
   .sh-mark-item button.sh-mark-loop span { display: none; }
   .sh-mark-item button.sh-mark-loop svg { display: block; }
   .sh-mark-item button.sh-mark-loop { padding-inline: 6px; }
+}
+.sh-mark-choose {
+  display: flex; align-items: center; gap: 6px; color: #cbbfff; font-size: 12px;
+  border-block: 1px solid #30303c; padding-block: 4px;
+}
+.sh-mark-choose span { margin-right: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sh-mark-choose button { font-size: 12px; padding-inline: 8px; min-height: 30px; }
+.sh-mark-check { display: grid; place-items: center; width: 30px; height: 36px; cursor: pointer; }
+.sh-mark-check input { cursor: pointer; margin: 0; width: 16px; height: 16px; accent-color: #9679ff; }
+.sh-mark-check:focus-within { outline: 2px solid #ad99ff; outline-offset: -2px; border-radius: 7px; }
+.sh-mark-side.is-selecting .sh-mark-locate { padding-left: 0; gap: 6px; }
+.sh-mark-side.is-selecting footer span { font-variant-numeric: tabular-nums; }
+.sh-mark-side.is-selecting .sh-mark-list { scrollbar-width: thin; }
+@media (max-width: 780px) and (min-height: 541px) {
+  .sf-mask:has(.sh-mark-review) { padding: 6px; grid-template-columns: minmax(0, 1fr); }
+  .sf-modal:has(.sh-mark-review) { max-height: calc(100dvh - 12px); }
+  .sf-modal:has(.sh-mark-review) .sf-modal-head { padding: 6px 12px; }
+  .sf-modal-body:has(.sh-mark-review) { padding: 8px; }
+  .sh-mark-review { max-height: calc(100dvh - 72px); gap: 7px; }
+  .sh-mark-list { max-height: none; }
+  .sh-mark-side { padding: 7px; gap: 4px; }
+  .sh-mark-review:has(.sh-mark-side.is-selecting) .sh-mark-screen { max-height: clamp(110px, 100dvh - 450px, 32dvh); }
+}
+@media (max-width: 780px) and (min-height: 541px) and (max-height: 740px) {
+  .sh-mark-tags { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 3px; }
+  .sh-mark-tags button { min-height: 35px; font-size: 12px; padding-inline: 1px; }
+  .sh-mark-controls { margin: 5px 0; }
+  .sh-mark-stage:has(.sh-mark-guide) .sh-mark-screen { max-height: clamp(108px, 100dvh - 476px, 32dvh); }
+  .sh-mark-review:has(.sh-mark-side.is-selecting) .sh-mark-stage:has(.sh-mark-guide) .sh-mark-screen {
+    max-height: clamp(100px, 100dvh - 512px, 32dvh);
+  }
+}
+@media (max-width: 780px) and (max-height: 740px) {
+  .sh-mark-choose { padding-block: 1px; }
+  .sh-mark-item button.sh-mark-locate { min-height: 34px; }
+  .sh-mark-item textarea { padding-block: 5px; margin-bottom: 4px; resize: none; line-height: 1.4; }
+  .sh-mark-item .sh-mark-append { padding-block: 2px; margin-block: 0 2px; min-height: 28px; }
+}
+@media (min-width: 520px) and (max-height: 540px) {
+  .sh-mark-side.is-selecting { gap: 4px; }
+  .sh-mark-side.is-selecting .sh-mark-list { min-height: 98px; }
+}
+@container sh-mark-side (max-width: 290px) {
+  .sh-mark-check { width: 26px; }
+  .sh-mark-item button.sh-mark-loop span { display: none; }
+  .sh-mark-item button.sh-mark-loop svg { display: block; }
+  .sh-mark-choose button { padding-inline: 5px; }
+}
+@container sh-mark-side (max-width: 225px) {
+  .sh-mark-choose { gap: 3px; }
+  .sh-mark-choose button { padding-inline: 3px; background: none; border-color: transparent; color: #ddd2ff; }
+  .sh-mark-side.is-selecting .sh-mark-locate { gap: 3px; }
 }

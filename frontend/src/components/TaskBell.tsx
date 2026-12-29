@@ -14,6 +14,7 @@ import { nextStepLine, taskFailureOf, taskSizeNote } from '../lib/taskFailure'
 import { openSettings } from '../lib/settingsEvents'
 import { useAsk, type AskOpts } from '../lib/store'
 import { retryAllConfirmOf, retryConfirmOf, summarizeRetryCost } from '../lib/taskCost'
+import PromptRetryDialog, { isPromptRetry } from '../pages/comic-workspace/PromptRetryDialog'
 import './TaskBell.css'
 
 /*
@@ -298,6 +299,7 @@ export default function TaskBell({ feed }: { feed: TaskFeed }) {
   const ask = useAsk()
   /* 重试确认框开着时：面板别因为点到框上（在面板外）、按 Esc 而收起 */
   const askingRef = useRef(false)
+  const [promptRetry, setPromptRetry] = useState<Task | null>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
   const bellRef = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
@@ -594,7 +596,7 @@ export default function TaskBell({ feed }: { feed: TaskFeed }) {
   const inlineConfirmRef = useRef(false)
   inlineConfirmRef.current = !!confirmCancel
   useEffect(() => {
-    if (!open) return
+    if (!open || promptRetry) return
     const onDown = (e: PointerEvent) => {
       if (askingRef.current) return
       if (!wrapRef.current?.contains(e.target as Node)) closePanel()
@@ -614,7 +616,7 @@ export default function TaskBell({ feed }: { feed: TaskFeed }) {
       document.removeEventListener('pointerdown', onDown, true)
       document.removeEventListener('keydown', onKey)
     }
-  }, [open])
+  }, [open, promptRetry])
 
   /* 打开后把焦点移进面板（当前标签上），键盘可以直接 ← → 切换、Tab 往下走；关闭时 closePanel(true) 还给铃铛 */
   const panelRef = useRef<HTMLDivElement>(null)
@@ -706,6 +708,10 @@ export default function TaskBell({ feed }: { feed: TaskFeed }) {
   /** 单条「重试」（G2）：出图、出片、配音、云机这类花钱的先确认，不花钱的直接重试 */
   async function askRetry(task: Task) {
     if (retryingRef.current.has(task.id)) return
+    if (isPromptRetry(task)) {
+      setPromptRetry(task)
+      return
+    }
     const confirm = retryConfirmOf(task, taskName(task))
     if (confirm && !(await askConfirm({ ...confirm, danger: true }))) return
     await retry(task)
@@ -869,7 +875,7 @@ export default function TaskBell({ feed }: { feed: TaskFeed }) {
           ) : null}
           {!nested && (task.status === 'failed' || task.status === 'canceled') ? (
             <button type="button" className={`tb-btn${task.status === 'failed' && !fix ? ' primary' : ''}`} disabled={!!retrying[task.id]}
-              title="按原来的参数重新提交一次" onClick={() => void askRetry(task)}>
+              title={isPromptRetry(task) ? '核对待重试的片段和调整要求' : '按原来的参数重新提交一次'} onClick={() => void askRetry(task)}>
               {retrying[task.id] ? '提交中…' : '重试'}
             </button>
           ) : null}
@@ -1044,6 +1050,18 @@ export default function TaskBell({ feed }: { feed: TaskFeed }) {
           </div>
         </div>
       ) : null}
+      {promptRetry && <PromptRetryDialog task={promptRetry} textModel="" beforeSubmit={async () => ''}
+        onClose={() => setPromptRetry(null)}
+        onSubmitted={(accepted) => {
+          const id = promptRetry.id
+          setPromptRetry(null)
+          setRetrying((m) => ({ ...m, [id]: true }))
+          setRowErr((m) => omit(m, id))
+          setNotices((list) => list.filter((n) => n.task.id !== id))
+          setLocal((m) => ({ ...m, [accepted.id]: accepted }))
+          setTab('active')
+          void feed.reload(accepted)
+        }} />}
     </div>
   )
 }

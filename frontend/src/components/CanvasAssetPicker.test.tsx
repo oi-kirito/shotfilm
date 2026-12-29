@@ -57,7 +57,7 @@ it('finds a setting by its prompt, alias or description without querying the rem
   openPicker()
   await screen.findByRole('option', { name: /人物原图/ })
   fireEvent.click(screen.getByRole('tab', { name: /角色/ }))
-  const input = screen.getByRole('textbox', { name: '搜索素材' })
+  const input = screen.getByRole('searchbox', { name: '搜索素材' })
   vi.mocked(get).mockClear()
   for (const value of ['warm light', '小林', '白色背心']) {
     fireEvent.change(input, { target: { value } })
@@ -73,7 +73,7 @@ it('clears an unmatched local search without losing the category, selection or k
   const category = screen.getByRole('tab', { name: /角色/ })
   fireEvent.click(category)
   fireEvent.click(screen.getByRole('option', { name: /林逸/ }))
-  const input = screen.getByRole('textbox', { name: '搜索素材' })
+  const input = screen.getByRole('searchbox', { name: '搜索素材' })
   fireEvent.change(input, { target: { value: '无关人物' } })
   expect(screen.queryByRole('option')).toBeNull()
   expect(screen.queryByText('去素材设定')).toBeNull()
@@ -121,7 +121,7 @@ it('cancels pending search during IME composition and returns focus after cleari
     vi.mocked(get).mockReset().mockResolvedValue({ items: [] })
     render(<CanvasAssetPicker projectId="p" projectTitle="项目" projectAssets={[]} onCanvasAssetIds={new Set()}
       onClose={vi.fn()} onConfirm={vi.fn()} onOpenSettings={vi.fn()} onImport={vi.fn()} />)
-    const input = screen.getByRole('textbox', { name: '搜索素材' })
+    const input = screen.getByRole('searchbox', { name: '搜索素材' })
     fireEvent.change(input, { target: { value: 'A' } })
     fireEvent.compositionStart(input)
     await act(async () => vi.advanceTimersByTimeAsync(300))

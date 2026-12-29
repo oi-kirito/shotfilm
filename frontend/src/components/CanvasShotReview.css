@@ -112,7 +112,16 @@
   color: #ffca8f; line-height: 1.6; overflow-wrap: anywhere;
 }
 .sf-run-ref-warning > div { display: grid; gap: 6px; overflow-y: auto; max-height: 24dvh; scrollbar-width: thin; }
-.sf-ask-top:has(.sf-run-ref-warning, .sf-batch-sequence) { max-height: calc(100dvh - 124px); overflow: auto; }
+.sf-run-upstream {
+  display: grid; gap: 3px; border: 1px solid #444054; border-radius: 9px;
+  padding: 10px 12px; background: #211f2b; color: #c2bad6; font-size: 12px;
+}
+.sf-run-upstream strong { color: #eee9ff; font-size: 13px; }
+.sf-run-upstream ul { list-style: none; margin: 5px 0 0; padding: 4px 0 0; border-top: 1px solid #403d4b; }
+.sf-run-upstream li { display: flex; gap: 8px; padding-top: 4px; color: #e1dfea; }
+.sf-run-upstream li span:first-child { flex: none; color: #b3a2f9; }
+.sf-run-upstream li span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.sf-ask-content :is(.sf-run-ref-warning, .sf-batch-sequence) + * { margin-top: 10px; }
 .sf-batch-sequence {
   display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 5px 8px; align-items: center;
   border: 1px solid var(--border); border-radius: 10px; padding: 10px; cursor: pointer; color: var(--text);
@@ -122,14 +131,23 @@
 .sf-batch-sequence small { color: #bcb5cb; }
 .sf-batch-sequence:hover, .sf-batch-sequence:focus-within { border-color: #9580ee; }
 .sf-batch-sequence:has(:checked) { background: #8970ff1a; border-color: #9983ff; }
-.sf-batch-sequence + .sf-run-ref-warning { margin-top: 10px; }
 .sf-resume-sequence { color: #ddd6ff; overflow-wrap: anywhere; }
-.sf-ask:has(.sf-batch-sequence) { max-width: 460px; }
+/* 矮屏中正文和核对清单共用一个滚动区，操作按钮始终在可见范围内。 */
+.sf-ask:has(.sf-batch-sequence, .sf-run-upstream, .sf-run-ref-warning) {
+  display: flex; flex-direction: column; max-width: 460px; max-height: calc(100dvh - 44px);
+}
+.sf-ask-top:has(.sf-batch-sequence, .sf-run-upstream, .sf-run-ref-warning) {
+  min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+}
+.sf-ask-top:has(.sf-batch-sequence, .sf-run-upstream, .sf-run-ref-warning) .sf-ask-tt { flex: 1; overflow-wrap: anywhere; }
+.sf-ask-top:has(.sf-batch-sequence, .sf-run-upstream, .sf-run-ref-warning) :is(.sf-ask-tt p, .sf-ask-content, .sf-run-ref-warning > div) {
+  max-height: none; overflow: visible;
+}
+.sf-ask:has(.sf-batch-sequence, .sf-run-upstream, .sf-run-ref-warning) .sf-ask-foot { flex: none; }
 @media (max-height: 400px), (max-width: 430px) {
-  .sf-ask:has(.sf-batch-sequence) { padding: 12px 14px; }
-  .sf-ask-top:has(.sf-batch-sequence) { max-height: calc(100dvh - 118px); }
-  .sf-ask-top:has(.sf-batch-sequence) .sf-ask-ic { display: none; }
-  .sf-ask:has(.sf-batch-sequence) .sf-ask-foot { margin-top: 10px; }
+  .sf-ask:has(.sf-batch-sequence, .sf-run-upstream, .sf-run-ref-warning) { padding: 12px 14px; }
+  .sf-ask-top:has(.sf-batch-sequence, .sf-run-upstream, .sf-run-ref-warning) .sf-ask-ic { display: none; }
+  .sf-ask:has(.sf-batch-sequence, .sf-run-upstream, .sf-run-ref-warning) .sf-ask-foot { margin-top: 10px; }
 }
 .sf-run-ref-warning span { color: #bcb5cb; font-size: 12px; }
 .sf-review-warning:has(button) { align-items: center; }

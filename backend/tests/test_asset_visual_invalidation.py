@@ -28,14 +28,17 @@ async def test_new_asset_image_invalidates_only_dependent_auto_frames(rendering)
         video_status="ready",
     )
     auto = SimpleNamespace(
+        clip_id=clip.id,
         first_frame_url="/old-auto.png", first_frame_origin="auto",
         video_url="/old-member.mp4", status="rendering" if rendering else "ready",
     )
     manual = SimpleNamespace(
+        clip_id=clip.id,
         first_frame_url="/chosen.png", first_frame_origin="manual",
         video_url=None, status="pending",
     )
     disabled = SimpleNamespace(
+        clip_id=clip.id,
         first_frame_url=None, first_frame_origin="none",
         video_url=None, status="pending",
     )
@@ -66,6 +69,7 @@ async def test_inline_asset_marker_invalidates_frame_without_a_video():
         video_status="pending", video_url=None, last_frame_url=None,
     )
     fragment = SimpleNamespace(
+        clip_id=clip.id,
         first_frame_url="/old-frame.png", first_frame_origin="auto",
         video_url=None, status="framed",
     )

@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.projects import _clip_submissions, _ensure_episode_render_idle, list_clip_junctions
 from app.models import Asset, Base, Project, ProjectAsset, ProjectClip, ProjectEpisode, ProjectFragment, TaskRun
+from app.services.clip_versions import invalidate_following_clips
 from app.services.tasks.context import HandlerError, TaskContext
 from app.services.tasks.handlers import comic
 
@@ -72,6 +73,30 @@ async def test_silent_reverse_reaction_and_insert_do_not_inherit_the_last_face(e
     assert await comic._requires_previous_frame(db, cur, prev)
     project.config_json = {"h3_prompt_mode": "official", "clip_junctions": {"c2": {"break": True}}}
     assert not await comic._requires_previous_frame(db, cur, prev)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transition,entry,follows,invalidated", [
+    ("", {}, False, True),  # 同场反打不取尾帧，上一段变化仍会使本段过期。
+    ("", {"break": True}, False, False),
+    ("cut", {}, False, False),
+    ("cut", {"override": "continuous"}, True, True),
+])
+async def test_junction_predicts_actual_invalidation_across_reverse_shots(
+    episode, transition, entry, follows, invalidated,
+):
+    db, project, prev, cur = episode
+    project.config_json = {"h3_prompt_mode": "official", "clip_junctions": {cur.id: entry}}
+    prev.shots = [shot("阿澈")]
+    cur.shots = [shot("小夏", transition_type=transition)]
+    cur.video_status, cur.video_url = "ready", "/cur.mp4"
+    await db.flush()
+    report = (await list_clip_junctions("p", "e", SimpleNamespace(id="u"), db))["items"][cur.id]
+    assert report["follows_previous"] is follows
+    assert report["invalidated_by_previous"] is invalidated
+    assert cur.video_status == "ready"
+    await invalidate_following_clips(db, prev)
+    assert (cur.video_status == "stale") is invalidated
 
 
 @pytest.mark.asyncio

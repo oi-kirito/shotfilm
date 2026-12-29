@@ -378,6 +378,8 @@ def clip_render_version_out(v: ProjectClipVersion) -> dict[str, Any]:
         "last_frame_url": v.last_frame_url,
         # 这次成片当时的提示词：预览区切历史版本时可以一起看、一起恢复
         "prompt": v.prompt,
+        # 老成片没有存引用（null），与当时明确没选图（[]）分开。
+        "referenced_asset_ids": v.referenced_asset_ids,
         "created_at": _iso(v.created_at),
     }
 
@@ -390,5 +392,6 @@ def clip_current_render_version_out(c: ProjectClip) -> dict[str, Any]:
         "video_url": getattr(c, "video_url", None),
         "last_frame_url": getattr(c, "last_frame_url", None),
         "prompt": getattr(c, "prompt", None),
+        "referenced_asset_ids": c.referenced_asset_ids or [],
         "created_at": _iso(c.updated_at),
     }

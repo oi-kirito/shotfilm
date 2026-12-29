@@ -109,9 +109,14 @@ async def export_plan(project_id: str, episode_id: str, user: CurrentUser, sessi
     segments = await collect_episode_segments(session, ep)
     st = await run_in_threadpool(ffmpeg_status)
     running = await _active_export(session, user.id, ep.id)
+    # 预览与提交共用一次选片结果。缺镜段可能仍有部分文件，整段跳过时不能拿来连播。
+    snapshot = snapshot_segments(segments)
+    summary = export_summary(segments, st)
+    for row, saved in zip(summary["segments"], sorted(snapshot, key=lambda s: s["index"]), strict=True):
+        row["preview_urls"] = saved["paths"] if row["ready"] else []
     return {
-        **export_summary(segments, st),
-        "plan_version": snapshot_version(snapshot_segments(segments), ratio=_project_ratio(p.config_json)),
+        **summary,
+        "plan_version": snapshot_version(snapshot, ratio=_project_ratio(p.config_json)),
         "episode": {"id": ep.id, "index": ep.index, "title": getattr(ep, "title", "") or ""},
         "ratio": _project_ratio(p.config_json),
         "active_task": task_out(running) if running is not None else None,

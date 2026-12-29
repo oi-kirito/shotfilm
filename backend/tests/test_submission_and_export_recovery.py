@@ -198,6 +198,32 @@ async def test_runtime_tracks_video_submission_outcome(sessions, monkeypatch, re
 
 
 @pytest.mark.asyncio
+async def test_preview_uses_the_export_snapshot_including_the_same_gaps(sessions, monkeypatch, tmp_path):
+    from app.api import episode_export
+    from app.models import Project
+    from app.services.episode_export import snapshot_segments, snapshot_version
+
+    segments = [
+        Segment(1, clip_id="current", paths=[tmp_path / "v3.mp4"], stale=True),
+        Segment(4, clip_id="gap", paths=[tmp_path / "partial.mp4"], reason="部分分镜未出片"),
+        Segment(7, clip_id="shots", paths=[tmp_path / "b.mp4", tmp_path / "a.mp4"]),
+    ]
+    monkeypatch.setattr(storage, "public_url", lambda p: "/static/" + p.name)
+    monkeypatch.setattr(episode_export, "collect_episode_segments", AsyncMock(return_value=segments))
+    monkeypatch.setattr(episode_export, "ffmpeg_status", lambda: {"ok": True})
+    async with sessions.begin() as session:
+        session.add(Project(id="p", user_id="u", config_json={"ratio": "9:16"}))
+        session.add(ProjectEpisode(id="e", project_id="p"))
+    async with sessions.begin() as session:
+        plan = await episode_export.export_plan("p", "e", SimpleNamespace(id="u"), session)
+    assert plan["plan_version"] == snapshot_version(snapshot_segments(segments), ratio="9:16")
+    assert [row["preview_urls"] for row in plan["segments"]] == [
+        ["/static/v3.mp4"], [], ["/static/b.mp4", "/static/a.mp4"],
+    ]
+    assert plan["missing"] == [4] and plan["stale_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_export_rechecks_ratio_and_both_retry_routes(sessions, monkeypatch, tmp_path):
     from app.api import admin, episode_export, tasks
     from app.models import Project

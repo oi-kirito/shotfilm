@@ -60,6 +60,9 @@ async def assemble_episode(session, project, episode, body=None, *, require_comp
     }
     if require_complete and missing:
         raise HTTPException(status.HTTP_409_CONFLICT, "整集缺少完整成片：" + "；".join(warns))
+    if require_complete and stale:
+        indices = "、".join(str(seg.index) for seg in segments if seg.stale)
+        raise HTTPException(status.HTTP_409_CONFLICT, f"第 {indices} 段仍是旧稿成片")
     if body and body.preflight:
         return preflight
     if no_ffmpeg:

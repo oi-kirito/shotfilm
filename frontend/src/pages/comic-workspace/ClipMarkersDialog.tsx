@@ -12,6 +12,7 @@ import { useShotLoop, type LoopRange } from '../../lib/useShotLoop'
 import { useVoiceCheck, type Review } from './useVoiceCheck'
 import ClipReferenceReview, { reviewReferences } from './ClipReferenceReview'
 import { kinds, markKey, readMarks, stamp, subtitleSpans, type Mark } from './clipMarks'
+import { ADJUSTMENT_LIMIT, composeReview, markId, mergeReview, shotAt, speakingNote, type Adjustment, type ReviewShot } from './reviewAdjustment'
 import './ClipMarkersDialog.css'
 
 type Take = { clipId: string; url: string; label: string }
@@ -23,37 +24,9 @@ type Props = Take & {
   guide?: { lines: ShotLine[]; scriptText?: string }
   plans?: { clip?: Clip; fragments: Fragment[] }[]
   assets?: ProjectAsset[]
-  onAdjust?: (instruction: string) => void
+  adjustmentDraft?: Adjustment
+  onAdjust?: (draft: Adjustment) => void
   onDraft?: (checklist: string) => void
-}
-
-type Shot = { start: number; end: number; label: string; lines: ShotLine[] }
-
-function shotAt(shots: Shot[], at: number) {
-  // 跳过空缺、重叠的时间段，避免把上一镜的说话人指派给下一镜。
-  const matches = shots.filter(s => at >= s.start && at < s.end)
-  return matches.length === 1 ? matches[0] : null
-}
-
-function speakingNote(shot: Shot | null) {
-  if (!shot?.lines.length) return ''
-  const rules = shot.lines.map(line => (line.speaker || '旁白') + '（' + cueLabels[line.kind] + '）')
-  return shot.label + '：' + rules.join(' → ') + '。其余人闭口，保留原声，不出字幕。'
-}
-
-function adjustment(marks: Mark[]) {
-  const hints: Record<string, string> = {
-    口型: '每句只让分镜指定的说话人开口，听者闭口。心声、旁白与广播保留声音，画中人闭口。',
-    角色: '按本镜角色参考保持同一张脸、发型和服装，不增加路人。',
-    场景: '核对本镜地点、光向、人物站位与道具位置，换场时移除上一场陈设。',
-    道具: '以参考图为准，保持同一道具的外观、数量和持有关系连续。',
-    动作: '对照相邻镜头衔接动作方向、视线与持物手。',
-    字幕: '画面不出现对白字幕或叠字。',
-    声音: '逐句核对声源与角色音色，不串声或重复朗读。',
-  }
-  const notes = marks.map(m => stamp(m.at) + ' ' + m.kind + (m.note.trim() ? ' · ' + m.note.trim() : ''))
-  const rules = [...new Set(marks.map(m => hints[m.kind]))].filter(Boolean)
-  return ['请按片内时间修正样片中的问题，保留原台词和未标记的内容。', ...notes, ...rules].join('\n')
 }
 
 export default function ClipMarkersDialog(props: Props) {
@@ -82,13 +55,15 @@ export default function ClipMarkersDialog(props: Props) {
   const row = useRef<HTMLDivElement>(null)
   const lineList = useRef<HTMLDivElement>(null)
   const ready = status === 'ready'
-  const plan = plans?.find(p => p.clip?.id === clipId && p.clip.video_url === url && !p.clip.prompt_stale)
+  const plan = plans?.find(p => p.clip?.id === clipId && p.clip.video_url === url && !p.clip.prompt_stale
+    && p.clip.video_status !== 'stale')
   const subtitles = subtitleSpans(plan?.clip)
   const [referenceId, setReferenceId] = useState('')
-  const references = useMemo(() => reviewReferences(plan?.clip, props.assets || [], episode), [plan?.clip, props.assets, episode])
+  const references = useMemo(() => reviewReferences(plan?.clip, props.assets || [], episode, plan?.fragments),
+    [plan?.clip, props.assets, episode, plan?.fragments])
   const reference = references.find(item => item.id === referenceId)
   const { review, error, retry } = useVoiceCheck<Review>(plan ? '/projects/' + projectId + '/clips/' + clipId + '/voice-check' : '', props.model || '')
-  const shots: Shot[] = []
+  const shots: ReviewShot[] = []
   const length = video.current?.duration
   if (props.guide?.lines.length && length && Number.isFinite(length)) {
     shots.push({ start: 0, end: Math.round(length * 100), label: '本镜', lines: props.guide.lines })
@@ -121,6 +96,28 @@ export default function ClipMarkersDialog(props: Props) {
   const next = shots.find(s => s.start > position)
   const markedShot = active && shotAt(shots, active.at)
   const note = speakingNote(markedShot)
+  // 选择只影响带入调整的内容，不修改本地标记或复制出的完整清单。
+  const canAdjust = !wide && !reference && !unsaved && marks.length > 0 &&
+    clipId === props.clipId && url === props.url && !!props.onAdjust
+  const draft = props.adjustmentDraft ?? { text: '' }
+  const [omitted, setOmitted] = useState(() => {
+    const last = draft.selection
+    return new Set(last?.take === key ? marks.map(markId).filter(id => !last.ids.includes(id)) : [])
+  })
+  const selectable = canAdjust && marks.length > 1
+  const picks = canAdjust ? marks.filter(m => !selectable || !omitted.has(markId(m))) : []
+  const reviewText = composeReview(picks, shots)
+  const mergedText = mergeReview(draft, reviewText)
+  const excess = mergedText.length - ADJUSTMENT_LIMIT
+  function toggleMark(mark: Mark) {
+    const id = markId(mark)
+    setOmitted(previous => {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
   useShotLoop(video, loop, setLoop)
   useEffect(() => () => request.current?.abort(), [])
 
@@ -364,7 +361,7 @@ export default function ClipMarkersDialog(props: Props) {
             </section>
           )}
         </div>
-        <section className="sh-mark-side">
+        <section className={'sh-mark-side' + (selectable ? ' is-selecting' : '')}>
           <header>
             <div role="group" aria-label="返修清单范围" className="sh-mark-scope">
               <button type="button" aria-label="本版标记" aria-pressed={!wide && !reference} onClick={showTake}>
@@ -386,6 +383,15 @@ export default function ClipMarkersDialog(props: Props) {
           </header>
           {reference ? <ClipReferenceReview items={references} selected={reference} onSelect={setReferenceId}
             ready={ready} onMark={capture} /> : <>
+          {selectable && <div className="sh-mark-choose" role="group" aria-label="选择带入 AI 调整的标记">
+            <span aria-live="polite">已选 {picks.length}/{marks.length}</span>
+            {active && <button type="button" onClick={() => setOmitted(new Set(marks.filter(m => m !== active).map(markId)))}>
+              仅选当前
+            </button>}
+            <button type="button" onClick={() => setOmitted(new Set(picks.length === marks.length ? marks.map(markId) : []))}>
+              {picks.length === marks.length ? '全不选' : '全选'}
+            </button>
+          </div>}
           <div key={wide ? 'episode' : 'take'} className="sh-mark-list">
             {!wide && subtitles.length > 0 && (
               <div className="sh-mark-flags" role="group" aria-label="疑似字幕">
@@ -438,7 +444,11 @@ export default function ClipMarkersDialog(props: Props) {
             </div>}
             {!wide && marks.map(m => (
               <div key={m.at + m.kind} ref={active === m ? row : undefined} className={'sh-mark-item' + (active === m ? ' active' : '')}>
-                <button type="button" aria-label={'定位到 ' + stamp(m.at) + ' ' + m.kind}
+                {selectable && <label className="sh-mark-check" title="选入 AI 调整">
+                  <input type="checkbox" aria-label={'选入 ' + stamp(m.at) + ' ' + m.kind}
+                    checked={!omitted.has(markId(m))} onChange={() => toggleMark(m)} />
+                </label>}
+                <button type="button" className="sh-mark-locate" aria-label={'定位到 ' + stamp(m.at) + ' ' + m.kind}
                   aria-pressed={active === m} onClick={() => { setActive(m); seek(m.at) }}>
                   <time>{stamp(m.at)}</time><b>{m.kind}</b>{m !== active && <span>{m.note}</span>}
                 </button>
@@ -466,13 +476,20 @@ export default function ClipMarkersDialog(props: Props) {
             ))}
           </div>
           <footer>
-            {(wide || !removed || unsaved) && <span role="status" className={unsaved ? 'error' : ''}>
+            {canAdjust && !removed && (selectable || excess > 0) ? <span role="status" className={excess > 0 ? 'error' : ''}
+              title="包括已写好的调整要求和所选标记。标记仅保存在当前浏览器。">
+              {!picks.length ? '未选标记' : excess > 0 ? '超出 ' + excess + ' 字' : mergedText.length + ' / ' + ADJUSTMENT_LIMIT}
+            </span> : (wide || !removed || unsaved) && <span role="status" className={unsaved ? 'error' : ''}>
               {unsaved ? '未保存，请先复制清单' : '仅保存在当前浏览器'}
             </span>}
             {!wide && removed && <button type="button" onClick={() => { insert(removed); seek(removed.at) }}><RotateCcw size={13} />撤销删除</button>}
-            {!wide && !unsaved && !!marks.length && clipId === props.clipId && url === props.url && props.onAdjust && (
-              <button type="button" className="sh-mark-adjust" title="填入本片段的调整要求，确认后再生成"
-                onClick={() => { video.current?.pause(); props.onAdjust?.(adjustment(marks)) }}>带入 AI 调整</button>
+            {canAdjust && (
+              <button type="button" className="sh-mark-adjust" disabled={!picks.length}
+                title={excess > 0 ? '可减少勾选，或带入后继续精简，内容不会截断' : '仅填入所选标记，确认后再生成'}
+                onClick={() => {
+                  video.current?.pause()
+                  props.onAdjust?.({ ...draft, text: mergedText, review: reviewText, selection: { take: key, ids: picks.map(markId) } })
+                }}>带入 AI 调整</button>
             )}
             {!wide && !unsaved && !!marks.length && props.onDraft && (
               <button type="button" className="sh-mark-adjust" title="复用原镜头设置，在草稿旁放一张返修清单"

@@ -242,7 +242,7 @@ async def test_first_frame_uses_full_character_sheets(monkeypatch, hold_frame):
     )
 
     assert result is None
-    assert calls == [{"crop_bust": False}, {"crop_bust": False}]
+    assert calls == [{"crop_bust": False, "override_character_ids": None}, {"crop_bust": False}]
 
 
 @pytest.mark.asyncio
@@ -938,6 +938,7 @@ async def test_image_mode_can_force_a_new_first_frame_without_previous_frame(
         raise AssertionError("new mode must ignore the previous clip frame")
 
     monkeypatch.setattr(comic_mod, "_synth_first_frame_gated", fake_synth)
+    monkeypatch.setattr(comic_mod, "_clip_members", AsyncMock(return_value=[fragment]))
     monkeypatch.setattr(comic_mod, "_prev_clip_row", unexpected_prev)
     monkeypatch.setattr(comic_mod, "_prev_clip_last_frame", unexpected_prev)
 

@@ -9,8 +9,9 @@ from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api import projects
-from app.models import Base, ComfyWorkflow, Project, ProjectAsset, ProjectClip, ProjectEpisode, ProjectFragment
+from app.models import Base, ComfyWorkflow, Project, ProjectAsset, ProjectClip, ProjectEpisode, ProjectFragment, TaskRun
 from app.services import model_catalog, storage
+from app.services.tasks.context import TaskContext
 from app.services.tasks.handlers import comic, h3_precompile
 
 
@@ -50,6 +51,183 @@ async def shot():
 
 async def check(db, model=None):
     return await projects.clip_picture_check("p", "c", SimpleNamespace(id="u"), db, model)
+
+
+async def submit(db, monkeypatch):
+    """执行出片处理器，截获交给 ComfyUI 子任务的实参。"""
+    task = TaskRun(id="task", user_id="u", domain="comic", task_type="render_episode", status="running",
+                   payload={"project_id": "p", "episode_id": "e", "render_parent_id": "parent", "fragment_ids": ["f"]})
+    db.add_all([task, TaskRun(id="parent", user_id="u", domain="comic", task_type="render_episode", status="running")])
+    await db.flush()
+    queue = AsyncMock(return_value=SimpleNamespace(id="child"))
+    monkeypatch.setattr(comic, "create_task_run", queue)
+    monkeypatch.setattr(comic, "pick_model", AsyncMock(side_effect=AssertionError("已有官方稿，不应调用模型")))
+    monkeypatch.setattr(comic, "_prev_clip_scene_frame", AsyncMock(return_value=None))
+    await comic.ComicRenderEpisode()._run(TaskContext(session=db, task=task, user=SimpleNamespace(id="u")))
+    queue.assert_awaited_once()
+    return queue.call_args.kwargs["payload"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dynamic", [True, False])
+async def test_manual_opening_repeated_in_extras_never_takes_two_slots(shot, monkeypatch, dynamic):
+    db, clip, frag, workflow = shot
+    workflow.field_map = {**workflow.field_map, "frame_slots": dynamic}
+    frag.first_frame_origin = "manual"
+    frag.first_frame_url = "https://example.invalid/opening.jpg"
+    frag.character_asset_ids = ["green"]
+    frag.ref_image_urls = [frag.first_frame_url, frag.first_frame_url]
+    clip.prompt = "Scene：@车厢\nCharacters：@青禾\nObjects：@背包\nH3 Mode：T2VA\nintegrated_multimodal_description:\n[Shot 1] On the train."
+    await db.flush()
+    preview = await check(db)
+    payload = await submit(db, monkeypatch)
+    assert payload["first_frame_url"] == frag.first_frame_url
+    assert payload["reference_image_urls"] == [
+        storage.absolute_url(u) for u in (["/coat.png", "/train.png", "/bag.png"] if dynamic else ["/coat.png", "/train.png"])
+    ]
+    assert preview["extras"] == 0
+    assert [storage.absolute_url(item["url"]) for item in preview["selected"]] == payload["reference_image_urls"]
+    assert f"Characters：<Picture {1 if dynamic else 2}>" in payload["prompt"]
+    assert f"Scene：<Picture {2 if dynamic else 3}>" in payload["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_member_video_tail_occupies_picture_one_in_review_and_submission(shot, monkeypatch):
+    db, clip, frag, workflow = shot
+    clip.index = frag.index = 2
+    frag.character_asset_ids = ["green"]
+    workflow.field_map = {**workflow.field_map, "frame_slots": False}
+    clip.prompt = "Scene：@车厢\nCharacters：@青禾\nObjects：@背包\nH3 Mode：T2VA\nintegrated_multimodal_description:\n[Shot 1] On the train."
+    tail = "https://example.invalid/last.jpg"
+    db.add_all([
+        ProjectClip(id="prior", index=1, project_id="p", episode_id="e", video_status="pending"),
+        ProjectFragment(id="first", index=1, project_id="p", episode_id="e", clip_id="prior", status="ready",
+                        video_url="https://example.invalid/first.mp4", last_frame_url=tail),
+    ])
+    await db.flush()
+    monkeypatch.setattr(comic, "_requires_previous_frame", AsyncMock(return_value=True))
+    preview = await check(db)
+    payload = await submit(db, monkeypatch)
+    assert payload["first_frame_url"] == tail and "Characters：<Picture 2>" in payload["prompt"]
+    assert preview["frame"] == "previous" and preview["frame_slot"] is True
+    assert [storage.absolute_url(item["url"]) for item in preview["selected"]] == payload["reference_image_urls"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edited,expected", [(False, "night"), (True, "day")])
+async def test_old_header_review_uses_saved_shot_lighting_until_manually_edited(shot, monkeypatch, edited, expected):
+    db, clip, _, _ = shot
+    clip.prompt = "Scene：@候车亭·日\nCharacters：@青禾\nObjects：@背包\nH3 Mode：T2VA\nintegrated_multimodal_description:\n[Shot 1] Under the shelter."
+    clip.prompt_edited = edited
+    clip.shots = [{**clip.shots[0], "scene_name": "候车亭·夜", "scene_time": "夜"}]
+    clip.referenced_asset_ids = []
+    db.add_all([ProjectAsset(id=aid, project_id="p", kind="scene", name=label, image_url=f"/{aid}.png")
+                for aid, label in (("day", "候车亭·日"), ("night", "候车亭·夜"))])
+    await db.flush()
+    preview = await check(db)
+    assert not clip.referenced_asset_ids and not db.dirty
+    payload = await submit(db, monkeypatch)
+    assert [item["id"] for item in preview["selected"] if item["kind"] == "scene"] == [expected]
+    assert storage.absolute_url(f"/{expected}.png") in payload["reference_image_urls"]
+    assert [storage.absolute_url(item["url"]) for item in preview["selected"]] == payload["reference_image_urls"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clip_status,member_status", [("stale", "ready"), ("ready", "pending")])
+async def test_legacy_tail_waits_for_a_complete_current_video(shot, monkeypatch, clip_status, member_status):
+    db, clip, frag, workflow = shot
+    clip.index = frag.index = 3
+    workflow.field_map = {**workflow.field_map, "frame_slots": False}
+    db.add_all([
+        ProjectClip(id="prior", index=1, project_id="p", episode_id="e", video_status=clip_status),
+        ProjectFragment(id="first", index=1, project_id="p", episode_id="e", clip_id="prior", status=member_status,
+                        video_url="https://example.invalid/old.mp4"),
+        ProjectFragment(id="last", index=2, project_id="p", episode_id="e", clip_id="prior", status="ready",
+                        video_url="https://example.invalid/ok.mp4", last_frame_url="https://example.invalid/last.jpg"),
+    ])
+    await db.flush()
+    monkeypatch.setattr(comic, "_requires_previous_frame", AsyncMock(return_value=True))
+    preview = await check(db)
+    assert preview["frame"] == "waiting" and preview["frame_slot"] is False
+    sampled = []
+    monkeypatch.setattr(storage, "local_path", sampled.append)
+    await comic._prev_clip_scene_frame(db, None, clip)
+    assert sampled == []
+    assert await comic._prev_clip_last_frame(db, clip) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_current,legacy_next", [(False, True), (True, False)])
+async def test_first_last_submits_next_opening_across_legacy_and_clip_video(shot, monkeypatch, legacy_current, legacy_next):
+    from app.services import clip_repair
+
+    db, clip, frag, _ = shot
+    clip.prompt = "Scene：@车厢\nCharacters：@青禾\nObjects：@背包\nH3 Mode：T2VA\nintegrated_multimodal_description:\n[Shot 1] On the train."
+    clip.duration_sec = frag.duration_sec = 5
+    frag.index = 1
+    frag.first_frame_origin = "first_last"
+    if legacy_current:
+        frag.video_url = "https://example.invalid/old.mp4"
+    next_video = "https://example.invalid/next.mp4"
+    opening = "https://example.invalid/opening.jpg"
+    db.add_all([
+        ProjectClip(id="next", index=2, project_id="p", episode_id="e",
+                    video_status="pending" if legacy_next else "ready", video_url=None if legacy_next else next_video),
+        ProjectFragment(id="second", index=2, project_id="p", episode_id="e", clip_id="next", status="ready",
+                        video_url=next_video if legacy_next else None),
+    ])
+    extract = AsyncMock(return_value=opening)
+    monkeypatch.setattr(clip_repair, "extract_boundary", extract)
+    payload = await submit(db, monkeypatch)
+    assert payload["last_frame_url"] == opening
+    extract.assert_awaited_once_with("u", next_video, last=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last,slots", [(False, True), (True, True), (True, False)])
+async def test_only_terminal_legacy_shot_uses_next_manual_opening_in_frame_slots(shot, monkeypatch, last, slots):
+    from app.services import clip_repair
+
+    db, clip, frag, workflow = shot
+    workflow.field_map = {**workflow.field_map, "frame_slots": slots, "prompt_optimizer": "workbench"}
+    clip.shots = [{**clip.shots[0], "shot_number": n, "start_sec": (n - 1) * 5, "end_sec": n * 5}
+                  for n in (1, 2)]
+    frag.index = 2 if last else 1
+    frag.duration_sec = 5
+    frag.first_frame_origin = "first_last"
+    opening = "https://example.invalid/chosen.jpg"
+    db.add_all([
+        ProjectFragment(id="sibling", index=3 - frag.index, clip_id=clip.id, project_id="p", episode_id="e",
+                        status="ready", video_url="https://example.invalid/sibling.mp4"),
+        ProjectClip(id="next", index=2, project_id="p", episode_id="e", video_status="stale",
+                    video_url="https://example.invalid/old.mp4"),
+        ProjectFragment(id="third", index=3, project_id="p", episode_id="e", clip_id="next",
+                        first_frame_origin="manual", first_frame_url=opening),
+    ])
+    extract = AsyncMock()
+    monkeypatch.setattr(clip_repair, "extract_boundary", extract)
+    payload = await submit(db, monkeypatch)
+    assert payload["last_frame_url"] == (opening if last and slots else None)
+    extract.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_next_clip_never_supplies_an_interior_shot_as_its_opening(shot, monkeypatch):
+    from app.services import clip_repair
+
+    db, clip, _, _ = shot
+    db.add_all([
+        ProjectClip(id="next", index=2, project_id="p", episode_id="e", video_status="ready"),
+        ProjectFragment(id="second", index=2, project_id="p", episode_id="e", clip_id="next", status="pending"),
+        ProjectFragment(id="third", index=3, project_id="p", episode_id="e", clip_id="next", status="ready",
+                        video_url="https://example.invalid/interior.mp4"),
+    ])
+    await db.flush()
+    extract = AsyncMock(return_value="https://example.invalid/wrong.jpg")
+    monkeypatch.setattr(clip_repair, "extract_boundary", extract)
+    ctx = SimpleNamespace(task=SimpleNamespace(user_id="u"))
+    assert await comic._next_clip_opening_frame(ctx, db, clip) is None
+    extract.assert_not_awaited()
 
 
 @pytest.mark.asyncio

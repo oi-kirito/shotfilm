@@ -22,6 +22,18 @@ export type ReelSegment = {
   stale: boolean
 }
 
+export type ExportSegment = {
+  index: number
+  clip_id: string
+  title?: string
+  duration_sec?: number
+  ready: boolean
+  stale: boolean
+  reason?: string | null
+  parts: number
+  preview_urls?: string[]
+}
+
 const FALLBACK_SEC = 4
 
 const positive = (n: unknown) => {
@@ -29,14 +41,13 @@ const positive = (n: unknown) => {
   return Number.isFinite(v) && v > 0 ? v : 0
 }
 
+/** 老后端没有随预检返回地址时才按分镜推算。 */
 export function buildReel(clips: Clip[], fragments: Fragment[]): ReelSegment[] {
-  const ordered = [...clips].sort((a, b) => a.index - b.index)
+  const ordered = clips.filter(c => c.is_current !== false).sort((a, b) => a.index - b.index)
   return ordered.map((c) => {
     /* 成员分镜：后端按 clip_id 现算好放在 source_segment_ids；老数据没有时按片段号分组 */
     const ids = new Set(c.source_segment_ids || [])
-    const byId = ids.size ? fragments.filter((f) => ids.has(f.id)) : []
-    const members = (byId.length ? byId : fragments.filter((f) => f.clip_index === c.index))
-      .slice()
+    const members = fragments.filter(f => ids.size ? ids.has(f.id) : f.clip_index === c.index)
       .sort((a, b) => a.index - b.index)
     const declared =
       positive(c.duration_sec) || members.reduce((s, f) => s + positive(f.duration_sec), 0) || FALLBACK_SEC
@@ -44,7 +55,7 @@ export function buildReel(clips: Clip[], fragments: Fragment[]): ReelSegment[] {
     if (c.video_url) {
       return { ...base, sources: [c.video_url], partDurations: [declared], ready: true, reason: null, stale: c.video_status === 'stale' }
     }
-    if (members.length && members.every((f) => !!f.video_url)) {
+    if (members.length && (!ids.size || members.length === ids.size) && members.every((f) => !!f.video_url)) {
       const even = declared / members.length
       return {
         ...base,
@@ -64,6 +75,39 @@ export function buildReel(clips: Clip[], fragments: Fragment[]): ReelSegment[] {
       stale: false,
     }
   })
+}
+
+/** 用预检选定的文件、顺序和状态连播。旧版接口只按同一片段 ID 补地址，不跨段借片。 */
+export function reelFromPlan(rows: ExportSegment[], legacy: ReelSegment[] = []): ReelSegment[] {
+  const byId = new Map(legacy.map(s => [s.clipId, s]))
+  return rows.map(row => {
+    const old = byId.get(row.clip_id)
+    const sources = row.ready ? row.preview_urls ?? old?.sources ?? [] : []
+    if (row.ready && (!sources.length || sources.length !== row.parts || sources.some(url => !url?.trim()))) {
+      throw new Error('片段和预检结果不一致，请刷新清单')
+    }
+    const count = sources.length || 1
+    const duration = positive(row.duration_sec) || FALLBACK_SEC
+    return {
+      clipId: row.clip_id, index: row.index, title: row.title || '', sources,
+      partDurations: !row.preview_urls && old?.partDurations.length === count ? old.partDurations : Array(count).fill(duration / count),
+      ready: row.ready, reason: row.ready ? null : row.reason || '未出片', stale: row.ready && !!row.stale,
+    }
+  })
+}
+
+export const reelNumber = (i: number) => String(i + 1).padStart(2, '0')
+
+/** 和工作台一样按位置编号，合并连续范围，给确认框留出操作空间。 */
+export function reelRanges(segments: ReelSegment[], include: (segment: ReelSegment) => boolean) {
+  const ranges: string[] = []
+  for (let i = 0; i < segments.length; i++) {
+    if (!include(segments[i])) continue
+    const start = i
+    while (i + 1 < segments.length && include(segments[i + 1])) i++
+    ranges.push(reelNumber(start) + (i > start ? '–' + reelNumber(i) : ''))
+  }
+  return ranges.length > 5 ? ranges.slice(0, 5).join('、') + ' 等' : ranges.join('、')
 }
 
 /** 某段第 p 条成片的时长：播过 / 预加载过就用真实时长，否则用声明值 */

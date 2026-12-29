@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent } from 'react'
+import { useRef, useState, type CSSProperties, type PointerEvent } from 'react'
 import { ArrowLeftRight, ChevronsLeftRight, RotateCcw } from 'lucide-react'
 import Modal from './Modal'
 import './CanvasImageCompare.css'
@@ -6,10 +6,10 @@ import './CanvasImageCompare.css'
 export type CompareImage = { id: string; label: string; url: string }
 
 const center = { x: 50, y: 50 }
-const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)))
+const clamp = (n: number) => Math.max(0, Math.min(100, n))
 
 export default function CanvasImageCompare({ images, onClose }: { images: CompareImage[]; onClose: () => void }) {
-  const [sizes, setSizes] = useState<Record<string, string>>({})
+  const [sizes, setSizes] = useState<Record<string, { width: number; height: number } | null>>({})
   const [tries, setTries] = useState<Record<string, number>>({})
   const [reference, setReference] = useState(images[0])
   const [swapped, setSwapped] = useState(false)
@@ -17,7 +17,7 @@ export default function CanvasImageCompare({ images, onClose }: { images: Compar
   const [split, setSplit] = useState(50)
   const [zoom, setZoom] = useState(1)
   const [focus, setFocus] = useState(center)
-  const pan = useRef({ x: 0, y: 0 })
+  const pan = useRef({ x: 0, y: 0, width: 0, height: 0, start: center })
   const result = images[images.length - 1]
   const pair = swapped ? [result, reference] : [reference, result]
   const ready = pair.every(image => sizes[image.id])
@@ -32,13 +32,14 @@ export default function CanvasImageCompare({ images, onClose }: { images: Compar
   function move(event: PointerEvent<HTMLDivElement>) {
     const pane = event.currentTarget
     if (!pane.hasPointerCapture(event.pointerId)) return
-    const box = pane.getBoundingClientRect()
     if (zoom === 1 && sliding) {
-      setSplit(clamp(100 * (event.clientX - box.left) / box.width))
+      const box = pane.getBoundingClientRect()
+      setSplit(Math.round(clamp(100 * (event.clientX - box.left) / box.width)))
     } else if (zoom > 1) {
+      const { start, x, y, width, height } = pan.current
       setFocus({
-        x: clamp(pan.current.x - event.clientX * 100 / (box.width * (zoom - 1))),
-        y: clamp(pan.current.y - event.clientY * 100 / (box.height * (zoom - 1))),
+        x: width > 0 ? clamp(start.x + (x - event.clientX) * 100 / width) : start.x,
+        y: height > 0 ? clamp(start.y + (y - event.clientY) * 100 / height) : start.y,
       })
     }
   }
@@ -63,7 +64,7 @@ export default function CanvasImageCompare({ images, onClose }: { images: Compar
         </div>
         <div className="sf-image-pair-captions">
           {pair.map(({ label, id }, i) => (
-            <div key={id}><b>{i ? 'B' : 'A'}</b>
+            <div key={id === result.id ? 'result' : 'reference'}><b>{i ? 'B' : 'A'}</b>
               {id === reference.id && images.length > 2 ? (
                 <select aria-label="选择对照参考图" title={label} value={id}
                   onChange={e => setReference(images[e.currentTarget.selectedIndex])}>
@@ -72,14 +73,15 @@ export default function CanvasImageCompare({ images, onClose }: { images: Compar
                   ))}
                 </select>
               ) : <strong title={label}>{label}</strong>}
-              {sizes[id] === '' ? <button type="button" aria-label={'重试加载 ' + label} onClick={() => {
+              {sizes[id] === null ? <button type="button" aria-label={'重试加载 ' + label} onClick={() => {
                 setTries({ ...tries, [id]: (tries[id] || 0) + 1 })
                 setSizes(old => { const next = { ...old }; delete next[id]; return next })
-              }}>加载失败 · 重试</button> : <small>{sizes[id] || '加载中…'}</small>}
+              }}>加载失败 · 重试</button> : <small>{sizes[id] ? sizes[id].width + ' × ' + sizes[id].height : '加载中…'}</small>}
             </div>
           ))}
         </div>
-        <div className="sf-image-pair-stage" data-wipe={!!sliding} data-zoom={zoom > 1}>
+        <div className="sf-image-pair-stage" data-wipe={!!sliding} data-zoom={zoom > 1}
+          style={{ '--scale': zoom, '--pan-x': 0.5 - focus.x / 100, '--pan-y': 0.5 - focus.y / 100 } as CSSProperties}>
           {pair.map(({ id, url, label }, i) => (
             <div key={id} className="sf-image-pair-pane"
               style={sliding && i === 1 ? { clipPath: 'inset(0 0 0 ' + split + '%)' } : undefined}
@@ -87,24 +89,26 @@ export default function CanvasImageCompare({ images, onClose }: { images: Compar
                 if (e.button !== 0 || !e.isPrimary || (!sliding && zoom === 1)) return
                 e.currentTarget.setPointerCapture(e.pointerId)
                 if (zoom === 1) return move(e)
+                // 同步两图的相对位置；拖动距离取实际放大后超出窗口的部分，不把黑边算进去。
                 const box = e.currentTarget.getBoundingClientRect()
-                pan.current = { x: focus.x + e.clientX * 100 / (box.width * (zoom - 1)),
-                  y: focus.y + e.clientY * 100 / (box.height * (zoom - 1)) }
+                const image = e.currentTarget.querySelector('img')!.getBoundingClientRect()
+                pan.current = { x: e.clientX, y: e.clientY, start: focus,
+                  width: image.width - box.width, height: image.height - box.height }
               }}
               onPointerMove={move}
               onDoubleClick={e => {
                 if (zoom > 1) return reset()
-                const box = e.currentTarget.getBoundingClientRect()
+                const box = e.currentTarget.querySelector('img')!.getBoundingClientRect()
                 setFocus({ x: clamp(100 * (e.clientX - box.left) / box.width), y: clamp(100 * (e.clientY - box.top) / box.height) })
                 setZoom(2)
               }}>
               <img key={tries[id] || 0} src={url} alt={label} draggable={false}
-                style={{ transform: 'scale(' + zoom + ')', transformOrigin: focus.x + '% ' + focus.y + '%' }}
+                style={sizes[id] ? { '--ratio': sizes[id].width / sizes[id].height } as CSSProperties : undefined}
                 onLoad={e => {
-                  const img = e.currentTarget
-                  setSizes(old => ({ ...old, [id]: img.naturalWidth + ' × ' + img.naturalHeight }))
+                  const { naturalWidth: width, naturalHeight: height } = e.currentTarget
+                  setSizes(old => ({ ...old, [id]: { width, height } }))
                 }}
-                onError={() => setSizes(old => ({ ...old, [id]: '' }))} />
+                onError={() => setSizes(old => ({ ...old, [id]: null }))} />
             </div>
           ))}
           {sliding && (
@@ -115,7 +119,7 @@ export default function CanvasImageCompare({ images, onClose }: { images: Compar
               onPointerMove={e => {
                 if (!e.currentTarget.hasPointerCapture(e.pointerId)) return
                 const box = e.currentTarget.parentElement!.getBoundingClientRect()
-                setSplit(clamp(100 * (e.clientX - box.left) / box.width))
+                setSplit(Math.round(clamp(100 * (e.clientX - box.left) / box.width)))
               }}
               onKeyDown={e => {
                 const step = e.shiftKey ? 10 : 1

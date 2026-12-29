@@ -300,12 +300,15 @@ export type ComicCard = {
   episode_count: number
   asset_total: number
   asset_ready: number
+  /** 只统计缺图的素材，有旧图但待更新的不计入。 */
+  asset_image_missing?: number
   voice_total: number
   voice_ready: number
   fragment_total: number
   fragment_ready: number
-  /** 没写提示词的片段数（后端 _comic_cards，老后端没有这个字段） */
+  /** 缺少可用提示词的片段数，包含已有稿但过期的片段。 */
   clip_prompt_missing?: number
+  clip_prompt_stale?: number
   progress: number
   stage: string
 }
@@ -874,6 +877,7 @@ export type ClipRenderVersion = {
   last_frame_url: string | null
   /* 这次成片当时的提示词（新后端才有） */
   prompt?: string | null
+  referenced_asset_ids?: string[] | null
   created_at: string | null
 }
 
