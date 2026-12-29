@@ -87,6 +87,7 @@ function unavailableReason(m: ModelItem): string {
 }
 
 function reasonHint(reason: string): string {
+  if (reason === '请先登录 Gemini') return '到「模型服务 → Gemini 内置」中登录 Google 账号'
   if (reason === '未配置') return '这个渠道还没填 API Key，到「管理模型服务」里配置后就能用'
   if (reason === '渠道已停用') return '这个渠道已停用，到「管理模型服务」里启用后就能用'
   return reason ? '当前不可用' : ''
@@ -452,6 +453,14 @@ function SceneModelPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scene, reloadKey])
 
+  const hasDesktopGemini = data?.models.some(model => model.provider_key === 'gemini-desktop')
+  useEffect(() => {
+    if (!hasDesktopGemini) return
+    const refresh = () => setReloadKey(k => k + 1)
+    window.addEventListener(REFRESH_MODELS_EVENT, refresh)
+    return () => window.removeEventListener(REFRESH_MODELS_EVENT, refresh)
+  }, [hasDesktopGemini])
+
   useEffect(() => {
     const outputType = scene.includes('video') ? 'video' : scene.includes('image') ? 'image' : ''
     if (!includeComfyWorkflows || !outputType) {
@@ -482,7 +491,8 @@ function SceneModelPicker({
      同一个模型一次会话只提示一次；没有任何能用的模型时不乱换，保持原值，由浮层顶部的警告说明。 */
   useEffect(() => {
     if (preserveUnavailable || !data || !value || !data.models.length) return
-    if (value.startsWith(COMFY_WORKFLOW_VALUE_PREFIX)) return
+    // 登录过期时保留用户选择，禁止把原本发给 Gemini 的内容自动转到其他渠道。
+    if (value.startsWith(COMFY_WORKFLOW_VALUE_PREFIX) || value.startsWith('gemini-desktop:')) return
     if (extraOptions.some((option) => option.value === value)) return
     const hit = data.models.find((model) => model.model_str === value)
     if (hit && isUsableModel(hit)) return

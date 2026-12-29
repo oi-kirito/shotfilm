@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from app.models import Asset, Conversation
 from app.services.ark import generate_image, get_ark_client
 from app.services import storage
+from app.services import desktop_gemini
 from app.services.tasks.context import HandlerError, TaskContext, TaskOutcome
 from app.services.tasks.handlers._shared import (
     check_canvas_model,
@@ -61,7 +62,9 @@ class ImageGenerate:
         if not prompt:
             raise HandlerError("提示词不能为空")
 
-        total = max(1, min(int(ctx.param("count", 1) or 1), 8))
+        entry = await pick_model(ctx, "image_generation")
+        builtin = entry.provider_key == desktop_gemini.KEY
+        total = max(1, min(int(ctx.param("count", 1) or 1), 10 if builtin else 8))
         done_count = int(
             (
                 await session.execute(
@@ -71,7 +74,6 @@ class ImageGenerate:
             or 0
         )
 
-        entry = await pick_model(ctx, "image_generation")
         client = get_ark_client(entry.provider_key)
         check_canvas_model(ctx, entry, client)
         size = size_for(ctx.param("size"), ctx.param("ratio"))
@@ -94,7 +96,9 @@ class ImageGenerate:
         await session.commit()
 
         async def generate_one():
-            async with image_slot(model_, ctx.task.id, ctx.task.progress or 0), ProgressTicker(ctx.task.id, compute, floor=ctx.task.progress or 0) as ticker:
+            async with image_slot(
+                model_, ctx.task.id, ctx.task.progress or 0, provider_key=entry.provider_key,
+            ), ProgressTicker(ctx.task.id, compute, floor=ctx.task.progress or 0) as ticker:
                 result = await generate_image(
                     client,
                     model=model_,
@@ -110,7 +114,8 @@ class ImageGenerate:
                 )
                 return result, ticker
 
-        count = min(GEMINI_WEB_CONCURRENCY, total - done_count) if model_ == "gemini-web-image" else 1
+        parallelism = desktop_gemini.slots.limit if builtin else GEMINI_WEB_CONCURRENCY
+        count = min(parallelism, total - done_count) if model_ == "gemini-web-image" else 1
         if count > 1:
             results = await asyncio.gather(*(generate_one() for _ in range(count)), return_exceptions=True)
         else:

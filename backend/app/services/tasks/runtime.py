@@ -29,6 +29,7 @@ from sqlalchemy.orm import load_only
 from app.config import get_settings
 from app.db import engine, session_scope
 from app.models import ProjectAsset, TaskEvent, TaskRun, User
+from app.services import desktop_gemini
 
 # 续租周期数：连续这么多轮 stage / progress 都没变，就停止续租。
 # lease=180s 时一轮 60s，即约 12 分钟无进展 → 停止续租 → 租约 180s + 宽限 30s 后回收。
@@ -209,10 +210,14 @@ class TaskRuntime:
         while not self._stop.is_set():
             try:
                 free = settings.task_runtime_max_concurrency - len(self._running)
+                # 额外名额只给明确指定了内置 Gemini 的任务，其他模型仍遵守原并发数。
+                gemini_only = free <= 0 and desktop_gemini.installed(settings)
+                if gemini_only:
+                    free = desktop_gemini.slots.limit - len(self._running)
                 if free <= 0:
                     await self._sleep(0.5)
                     continue
-                claimed = await self._claim_pending(free)
+                claimed = await self._claim_pending(free, gemini_only=gemini_only)
                 if not claimed:
                     await self._sleep(1.0)
                     continue
@@ -226,7 +231,7 @@ class TaskRuntime:
                 logger.exception("调度循环异常，1s 后继续")
                 await self._sleep(1.0)
 
-    async def _claim_pending(self, limit: int) -> list[str]:
+    async def _claim_pending(self, limit: int, *, gemini_only: bool = False) -> list[str]:
         """原子领取。SKIP LOCKED 是这里的关键 —— 多进程不会抢到同一条。"""
         if limit <= 0:
             return []
@@ -254,6 +259,12 @@ class TaskRuntime:
                 .limit(limit)
                 .with_for_update(skip_locked=True)
             )
+            if gemini_only:
+                stmt = stmt.where(
+                    TaskRun.payload["model_str"].as_string().in_((desktop_gemini.IMAGE, desktop_gemini.TEXT)),
+                    TaskRun.domain.in_(("comic", "image", "text", "chat")),
+                    TaskRun.task_type.not_in(("render_episode", "render_fragment")),
+                )
             if self._running:
                 stmt = stmt.where(TaskRun.id.not_in(self._running))
             rows = (await session.execute(stmt)).scalars().all()

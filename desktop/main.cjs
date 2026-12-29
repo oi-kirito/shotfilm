@@ -9,6 +9,7 @@ const { autoUpdater } = require('electron-updater')
 const { ComfyAgent } = require('./agent.cjs')
 const { DesktopUpdater, appendUpdateLog } = require('./updater.cjs')
 const { saveDownload } = require('./downloads.cjs')
+const { DesktopGemini } = require('./gemini.cjs')
 
 const userDataOverride = String(process.env.SHOTFILM_USER_DATA_DIR || '').trim()
 const legacyProfile = path.join(app.getPath('appData'), 'shotfilm-desktop')
@@ -45,6 +46,7 @@ const devUrl = !app.isPackaged && process.env.SHOTFILM_DEV_URL
 let backendStopping = false
 let backendRestartTimer = null
 let updater = null
+let gemini = null
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 
 if (!hasSingleInstanceLock) app.quit()
@@ -259,6 +261,19 @@ function ensureLocalBackend() {
 async function startLocalBackend() {
   const dataDir = app.getPath('userData')
   fs.mkdirSync(dataDir, { recursive: true })
+  gemini ??= new DesktopGemini(dataDir)
+  // 用户关掉设置页后，登录和会话失效仍需同步到本机模型目录。
+  gemini.onSessionChange = () => {
+    if (!localApiUrl || backendStopping) return
+    void fetch(localApiUrl + '/api/v1/models/desktop-gemini', {
+      method: 'POST', signal: AbortSignal.timeout(5000), redirect: 'error',
+      headers: { Authorization: 'Bearer ' + localSessionToken, 'Content-Type': 'application/json' },
+      body: '{"action":"status"}',
+    }).then(response => {
+      if (response.ok && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('gemini:session')
+    }).catch(() => {})
+  }
+  await gemini.start().catch(() => console.warn('Gemini 内置服务暂不可用'))
   const mcpKey = mcpApiKey()
 
   const port = localApiUrl ? new URL(localApiUrl).port : await findFreePort()
@@ -281,6 +296,8 @@ async function startLocalBackend() {
     STATIC_DIR: path.join(dataDir, 'static'),
     SECRET_KEY: desktopSecret(),
     DESKTOP_MODE: 'true',
+    GEMINI_DESKTOP_PORT: String(gemini.server?.address()?.port || 0),
+    GEMINI_DESKTOP_TOKEN: gemini.secret,
     DESKTOP_SESSION_TOKEN: localSessionToken,
     DEBUG: 'false',
     HOST: '127.0.0.1',
@@ -412,7 +429,7 @@ async function requestAppShutdown(installUpdate = false, installerPath = '') {
   if (!canClose) return
   cleanupStarted = true
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide()
-  void Promise.allSettled([agent.stop(), stopLocalBackend()]).then(async () => {
+  void Promise.allSettled([agent.stop(), stopLocalBackend(), gemini?.stop()]).then(async () => {
     cleanupComplete = true
     if (!installUpdate) {
       app.quit()

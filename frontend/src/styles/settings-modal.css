@@ -482,6 +482,26 @@
 }
 .sh-set-card-head b { font-size: 14.5px; font-weight: 700; color: #fff; }
 
+.sh-gemini .sh-set-card-head { margin-bottom: 10px; }
+.sh-gemini .sh-set-card-head > svg { color: #a28dff; }
+.sh-gemini-hint { margin: 0; color: #afafbb; line-height: 1.65; font-size: 12px; }
+.sh-gemini-line { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.sh-gemini-limit { margin-top: 16px; padding: 16px 0; border-top: 1px solid #303037; font-variant-numeric: tabular-nums; }
+.sh-gemini-limit .sh-gemini-line span { color: #afafbb; font-size: 12px; }
+.sh-gemini-limit strong { margin-left: 6px; color: #b6a8ff; }
+.sh-gemini-steps { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 4px; margin: 10px 0 8px; }
+.sh-gemini-steps button {
+  font: inherit; font-weight: 600; min-width: 0; min-height: 32px; padding: 0; cursor: pointer;
+  color: #d6d6de; background: #26262e; border: 1px solid transparent; border-radius: 6px;
+}
+.sh-gemini-steps button:hover:not(:disabled) { border-color: #8b6bff; }
+.sh-gemini-steps button:focus-visible { outline: 2px solid #b6a8ff; outline-offset: 1px; }
+.sh-gemini-steps button[aria-pressed=true] { background: #7452ed; color: white; }
+.sh-gemini-steps button:disabled { cursor: wait; }
+.sh-gemini-model { min-height: 50px; padding: 9px 0; border-top: 1px solid #303037; }
+.sh-gemini-current { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: #8fe8b8; }
+@media (max-width: 680px) { .sh-gemini-steps { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+
 /* ComfyUI 本地 / 云端 */
 .sh-set-comfy { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .sh-set-comfycard {

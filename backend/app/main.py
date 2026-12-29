@@ -39,6 +39,7 @@ from app.services import cms_seed, model_settings, prompt_templates, providers
 from app.services import cms_seed, model_settings, prompt_templates, providers, thumbs, video_previews
 from app.services.canvas_runtime import start_canvas_runtime, stop_canvas_runtime
 from app.services.desktop_defaults import ensure_desktop_agnes, ensure_desktop_codex, ensure_desktop_music
+from app.services.desktop_gemini import ensure_provider as ensure_desktop_gemini
 from app.services.model_catalog import ensure_ace_music, seed_defaults
 from app.services.schema_health import apply_postgres_patches, check_schema_columns
 from app.services.task_recovery import recover_interrupted_tasks
@@ -435,6 +436,7 @@ async def lifespan(app: FastAPI):
         if settings.desktop_mode:
             await ensure_desktop_agnes(session)
             await ensure_desktop_codex(session, settings)
+            await ensure_desktop_gemini(session, settings)
         await ensure_ace_music(session)
         if settings.desktop_mode:
             await ensure_desktop_music(session)

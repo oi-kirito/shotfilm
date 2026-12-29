@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.config import get_settings
+from app.services import desktop_gemini
 from app.services.providers import get_provider_conf
 
 logger = logging.getLogger(__name__)
@@ -285,6 +286,10 @@ class ArkClient:
         )
         active = active or {}
         self.provider_key: str | None = active.get("key")
+        if provider_key == desktop_gemini.KEY and (
+            self.provider_key != provider_key or active.get("base_url") != desktop_gemini.BASE
+        ):
+            raise ArkError("请先在模型服务中登录 Gemini 内置")
         self.protocol: str = active.get("protocol") or "ark"
         resolved_url = base_url or active.get("base_url") or settings.ark_base_url
         resolved_key = api_key if api_key is not None else (active.get("api_key") or settings.ark_api_key)
@@ -378,6 +383,10 @@ class ArkClient:
         retry_on_timeout: bool = True,
     ) -> dict[str, Any]:
         """带重试的 JSON 请求。返回解析后的 dict。"""
+        if self.provider_key == desktop_gemini.KEY and self.base_url == desktop_gemini.BASE:
+            if method != "POST" or path not in ("/chat/completions", "/images/generations"):
+                raise ArkError("Gemini 内置只支持文本和文生图")
+            return await desktop_gemini.generate(path, json_body or {})
         last_err: Exception | None = None
         retried_400 = False
         for attempt in range(retries):

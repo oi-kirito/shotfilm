@@ -112,6 +112,8 @@ async def pick_model(ctx: TaskContext, scene: str) -> ModelEntry:
         ctx.session, scene_model or ctx.param("model_str"), scene=scene
     )
     if entry is None:
+        if str(scene_model or ctx.param("model_str") or "").startswith("gemini-desktop:"):
+            raise HandlerError("请在桌面版「模型服务 → Gemini 内置」中登录后重试")
         label = {
             "text_generation": "文本",
             "image_generation": "图像",

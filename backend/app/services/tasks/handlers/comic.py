@@ -7228,7 +7228,9 @@ class ComicExtractAssets:
             ctx.task.result.pop("project_asset_id", None)
         await session.commit()
         try:
-            async with image_slot(entry.upstream_model, ctx.task.id, ctx.task.progress or 0), ProgressTicker(
+            async with image_slot(
+                entry.upstream_model, ctx.task.id, ctx.task.progress or 0, provider_key=entry.provider_key,
+            ), ProgressTicker(
                 ctx.task.id, compute, floor=ctx.task.progress or 0,
                 result_patch=lambda: {"item_progress": item["value"]},
             ) as ticker:

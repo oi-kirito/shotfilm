@@ -1,9 +1,10 @@
 """模型目录：按场景下发可用模型（前端模型选择器用）。"""
 
 import logging
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.config import get_settings
@@ -14,7 +15,8 @@ from app.schemas import ModelEntryPatch, ModelEntryQuickIn, ProviderIn
 from app.services.ark_image_size import GENERATION_FIELD, SEEDREAM_GENERATIONS, normalize_generation
 from app.services import providers
 from app.services import model_cleanup
-from app.services.ark import get_ark_client
+from app.services.ark import ArkError, get_ark_client
+from app.services import desktop_gemini
 from app.services.model_catalog import (
     TIER_NAMES,
     create_entry,
@@ -77,6 +79,24 @@ async def available(scene: str, user: CurrentUser, session: SessionDep) -> dict:
     data["scene"] = scene
     data["scene_label"] = SCENE_LABELS.get(scene, scene)
     return data
+
+
+class GeminiDesktopAction(BaseModel):
+    action: Literal["status", "login", "check"] = "status"
+    limit: int | None = Field(default=None, ge=1, le=10, strict=True)
+
+
+@router.post("/desktop-gemini", summary="管理本机 Gemini 登录和并发")
+async def desktop_gemini_settings(body: GeminiDesktopAction, admin: AdminUser, session: SessionDep) -> dict:
+    if not desktop_gemini.installed(get_settings()):
+        raise HTTPException(404, "仅桌面版可用")
+    row = await providers.get_provider(session, desktop_gemini.KEY)
+    if not row or row.base_url != desktop_gemini.BASE:
+        raise HTTPException(404, "未启用内置 Gemini")
+    try:
+        return await desktop_gemini.control(session, row, body.action, body.limit)
+    except ArkError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get("/providers", summary="渠道列表（不含密钥）")

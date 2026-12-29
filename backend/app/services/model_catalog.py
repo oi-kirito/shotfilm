@@ -1022,6 +1022,20 @@ async def discover_upstream_models(
     from app.services.providers import normalize_mock_mode
 
     base = (provider.base_url or "").strip()
+    if provider.key == "gemini-desktop" and base == "shotfilm://gemini":
+        from app.services import desktop_gemini
+
+        if not desktop_gemini.installed(get_settings()):
+            return {"ok": False, "items": [], "error": "请使用 ShotFilm 桌面版"}
+        if ignore_mock:
+            try:
+                info = await desktop_gemini.call("/check")
+            except ArkError as exc:
+                return {"ok": False, "items": [], "error": str(exc)}
+            if info["state"] != "connected":
+                return {"ok": False, "items": [], "error": info.get("detail") or "请先登录 Gemini 内置"}
+        items = _normalize_models(["gemini-web", "gemini-web-image"])
+        return {"ok": True, "count": len(items), "items": items, "source": "desktop"}
     if not base:
         return {"ok": False, "error": "这条渠道还没填 Base URL", "items": [], "tried": []}
     if not (provider.api_key_enc or "").strip():
@@ -1398,6 +1412,8 @@ def model_availability(
         return False, False, "渠道已删除"
     if not getattr(row, "enabled", True):
         return True, False, "渠道已停用"
+    if pk == "gemini-desktop" and row.base_url == "shotfilm://gemini":
+        return True, False, "请先登录 Gemini"
     return True, False, "未配置"
 
 
@@ -1540,6 +1556,11 @@ async def resolve(session: AsyncSession, model_str: str | None, *, scene: str | 
                 )
             )
         ).scalar_one_or_none()
+        if provider_key == "gemini-desktop" and (
+            not row or provider_key not in usable or (scene and row.scene != scene)
+        ):
+            # 不把未登录、被停用或用错场景的内置 Gemini 请求发给其他渠道。
+            return None
         if is_usable(row):
             # 场景对不上就不能用：查模型是按 provider + upstream 查的，不认场景。
             # 调用方把别的场景的模型传进来时（例如「生成本集」只带了一个 video_model），

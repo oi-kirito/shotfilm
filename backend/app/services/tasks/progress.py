@@ -223,9 +223,10 @@ _gemini_image_slot = asyncio.Semaphore(GEMINI_WEB_CONCURRENCY)
 
 
 @contextlib.asynccontextmanager
-async def image_slot(model: str, task_id: str, floor: int):
+async def image_slot(model: str, task_id: str, floor: int, *, provider_key: str | None = None):
     """普通图片和素材共享 Gemini 网页并发上限。领取位置后才启动图片耗时估算。"""
-    if model != "gemini-web-image":
+    # 内置渠道的文、图由 desktop_gemini 统一排队，不占外部插件的名额。
+    if model != "gemini-web-image" or provider_key == "gemini-desktop":
         yield
         return
     def queued(elapsed, _real):

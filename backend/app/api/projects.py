@@ -104,7 +104,7 @@ from app.schemas import (
     VoiceRecommendIn,
     VoiceSynthIn,
 )
-from app.services import model_catalog, tasks as task_svc
+from app.services import desktop_gemini, model_catalog, providers, tasks as task_svc
 from app.services import qa_candidates as qa_pool
 from app.services import storage
 from app.services.ark import ArkError, get_ark_client
@@ -3120,6 +3120,8 @@ _ASSET_TASK_PARALLELISM = 4
 def _asset_parallelism(model_str: str | None) -> int:
     """11-28：本机 Codex 出图一次只能出一张（codex_image 的锁，等 45 秒就报「正忙」/ 超时），
     4 路并行时 4 个素材全失败（「第一章 宿命相逢」实测）。这类渠道只开一路，其余照旧 4 路。"""
+    if model_str == desktop_gemini.IMAGE:
+        return desktop_gemini.slots.limit
     return 1 if str(model_str or "").strip().lower().startswith("codex-local") else _ASSET_TASK_PARALLELISM
 
 
@@ -3154,6 +3156,10 @@ async def _create_asset_tasks(
     if not effective_model:
         project = await session.get(Project, project_id)
         effective_model = ((getattr(project, "config_json", None) or {}).get("image_model")) if project else None
+    if not effective_model and desktop_gemini.KEY in providers.usable_channel_keys():
+        default = await model_catalog.resolve(session, None, scene="image_generation")
+        if default and default.provider_key == desktop_gemini.KEY:
+            effective_model = default.model_str
     for batch in _split_asset_rows(rows, _asset_parallelism(effective_model)):
         task = await task_svc.create_task(
             session,

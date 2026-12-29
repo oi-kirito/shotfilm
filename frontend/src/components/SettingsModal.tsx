@@ -52,6 +52,7 @@ import ChipSelect from './ChipSelect'
 import ChannelModelsSection, { OrphanModelsCleanup } from './ChannelModelsSection'
 import { useProviderDelete } from './useProviderDelete'
 import ComfySettings from './ComfySettings'
+import GeminiSettings from './GeminiSettings'
 import ChenyuCloudControls, { type ChenyuCloudState } from './ChenyuCloudControls'
 import CloudAccountBar from './CloudAccountBar'
 import pkg from '../../package.json'
@@ -1799,7 +1800,8 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
       badge: down ? (winner.unavailable_reason || '不可用') : mock ? '演示素材' : '可用',
       name: nameOf(winner),
       runtimeLabel: typeof runtime === 'string' ? runtime.trim() || undefined : undefined,
-      sub: down ? `${providerName} · ${provider && !provider.has_key ? '还没填 API Key' : '暂时用不了'}` : mock ? `${providerName} · 只返回演示素材` : providerName,
+      sub: down && provider?.base_url === 'shotfilm://gemini' ? '到 Gemini 内置中登录'
+        : down ? `${providerName} · ${provider && !provider.has_key ? '还没填 API Key' : '暂时用不了'}` : mock ? `${providerName} · 只返回演示素材` : providerName,
       vendor: provider ? `provider:${provider.key}` : firstVendorFor(scene),
       choices,
       value: winner.model_str,
@@ -1818,6 +1820,7 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
     const test = tests[provider.key]
     if (test?.testing) return { tone: 'muted', text: '测试中' }
     if (!provider.enabled) return { tone: 'muted', text: '已停用' }
+    if (provider.base_url === 'shotfilm://gemini' && !provider.has_key) return { tone: 'warn', text: '待登录' }
     if (!provider.has_key && provider.protocol !== 'muse2api') return { tone: 'warn', text: '缺 Key' }
     if (test?.result && !test.result.ok) return { tone: 'bad', text: '未通过' }
     return { tone: 'ok', text: '可用' }
@@ -1923,7 +1926,14 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
         </nav>
 
         <div ref={detailRef} className="sh-set-vdetail">
-          {selected?.kind === 'provider' ? (
+          {localDesktop && selected?.kind === 'provider' && selected.provider.base_url === 'shotfilm://gemini' ? (
+            <GeminiSettings
+              connected={selected.provider.has_key}
+              defaults={{ text: sceneUse('text').value, image: sceneUse('image').value }}
+              onDefault={setDefault}
+              onChanged={refreshAll}
+            />
+          ) : selected?.kind === 'provider' ? (
             <ProviderPanel
               key={selected.provider.key}
               provider={selected.provider}

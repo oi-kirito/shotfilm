@@ -101,10 +101,16 @@ class ImageGenIn(BaseModel):
     model_str: str | None = None
     size: str = "2K"
     ratio: str = "1:1"
-    count: int = Field(default=1, ge=1, le=8)
+    count: int = Field(default=1, ge=1, le=10)
     ref_asset_ids: list[str] = Field(default_factory=list)
     conversation_id: str | None = None
     project_id: str | None = None
+
+    @model_validator(mode="after")
+    def _check_image_count(self) -> "ImageGenIn":
+        if self.count > 8 and self.model_str != "gemini-desktop:gemini-web-image":
+            raise ValueError("当前模型一次最多生成 8 张图片")
+        return self
 
 
 class VideoGenIn(BaseModel):

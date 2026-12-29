@@ -5,7 +5,7 @@ import { get } from '../lib/api'
 import { ToastProvider } from '../lib/store'
 import ModelPicker from './ModelPicker'
 
-vi.mock('../lib/settingsEvents', () => ({ openSettings: vi.fn() }))
+vi.mock('../lib/settingsEvents', () => ({ openSettings: vi.fn(), REFRESH_MODELS_EVENT: 'shuo:refresh-models' }))
 
 vi.mock('../lib/api', () => ({
   get: vi.fn((path: string) => {
@@ -48,6 +48,20 @@ afterEach(() => {
 const trigger = () => screen.getByRole('button', { name: /^选择模型/ }) as HTMLButtonElement
 
 describe('ModelPicker', () => {
+  it('keeps a signed-out Gemini selection and rechecks it when the session changes', async () => {
+    const model = { model_str: 'gemini-desktop:gemini-web', provider_key: 'gemini-desktop', name: 'Gemini 内置文本' }
+    const other = { model_str: 'other:text', provider_key: 'other', name: 'Other', is_winner: true }
+    vi.mocked(get).mockResolvedValueOnce({ models: [other, { ...model, available: false, unavailable_reason: '请先登录 Gemini' }] })
+      .mockResolvedValueOnce({ models: [other, { ...model, available: true }] })
+    const onChange = vi.fn()
+    render(<ModelPicker scene="text_generation" value={model.model_str} onChange={onChange} />)
+    await waitFor(() => expect(trigger().classList.contains('is-unavailable')).toBe(true))
+    fireEvent(window, new Event('shuo:refresh-models'))
+    await waitFor(() => expect(trigger().classList.contains('is-unavailable')).toBe(false))
+    expect(trigger().textContent).toContain(model.name)
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
   it('shows the selected workflow without waiting for a delayed model list', async () => {
     vi.mocked(get).mockImplementationOnce(() => new Promise(() => {}))
     const onChange = vi.fn()

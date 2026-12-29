@@ -1,5 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
+ipcRenderer.on('gemini:session', () => window.dispatchEvent(new Event('shuo:refresh-models')))
+
 const editors = new Set()
 async function flushEditors() {
   const results = await Promise.allSettled([...editors].map(async (save) => save()))
