@@ -3,6 +3,7 @@ import { enterDemoWorkspace } from './auth'
 
 test('adds multiple cloud machines using only ComfyUI addresses', async ({ page }) => {
   const instances: Array<{ id: string; name: string; base_url: string; scope: string }> = []
+  const scans: string[] = []
   await page.route('**/api/v1/**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname
@@ -22,17 +23,30 @@ test('adds multiple cloud machines using only ComfyUI addresses', async ({ page 
       }
       return route.fulfill({ json: { items: instances } })
     }
+    if (path.endsWith('/comfy/workflows/discover')) {
+      const id = new URL(request.url()).searchParams.get('instance_id')!
+      scans.push(id)
+      return route.fulfill({ json: { items: [
+        { name: id, path: 'workflows/' + '子目录/'.repeat(25) + id + '.json', importable: true, output_type: 'video' },
+      ] } })
+    }
     return route.fulfill({ json: { items: [], entries: [], models: [], routes: [] } })
   })
   await page.goto('/settings')
   for (const host of ['cloud-a.example.com', 'cloud-b.example.com']) {
-    await page.getByRole('button', { name: /^(添加 ComfyUI 机器|再添加一台)$/ }).click()
-    const form = page.locator('.sh-set-addrow')
+    if (instances.length) await page.getByRole('button', { name: '再添加一台' }).click()
+    const form = page.locator('.sh-comfy-address')
     await expect(form.getByRole('textbox')).toHaveCount(1)
-    await form.getByLabel('新机器地址').fill(`https://${host}/`)
+    await form.getByLabel('新机器地址').fill(instances.length ? host : `https://${host}/`)
     await form.getByRole('button', { name: '连接', exact: true }).click()
     await expect(page.locator('.sh-set-machine').filter({ hasText: host })).toBeVisible()
+    const scan = page.locator('.sf-comfy-form')
+    await expect(scan.getByText(instances.at(-1)!.id, { exact: true })).toBeVisible()
+    await expect(scan).toHaveCSS('background-color', 'rgb(18, 18, 22)')
+    await expect(scan.getByRole('combobox')).toHaveCSS('color-scheme', 'dark')
+    expect(await scan.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
   }
+  expect(scans).toEqual(['cloud-1', 'cloud-2'])
   expect(instances.map(({ name, scope, base_url }) => ({ name, scope, base_url }))).toEqual([
     { name: 'cloud-a.example.com', scope: 'remote', base_url: 'https://cloud-a.example.com' },
     { name: 'cloud-b.example.com', scope: 'remote', base_url: 'https://cloud-b.example.com' },

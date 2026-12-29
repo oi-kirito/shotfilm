@@ -52,6 +52,7 @@ import ChipSelect from './ChipSelect'
 import ChannelModelsSection, { OrphanModelsCleanup } from './ChannelModelsSection'
 import { useProviderDelete } from './useProviderDelete'
 import ComfySettings from './ComfySettings'
+import { comfyAddress, DEFAULT_COMFY_ADDRESS } from '../lib/comfyAddress'
 import GeminiSettings from './GeminiSettings'
 import ChenyuCloudControls, { type ChenyuCloudState } from './ChenyuCloudControls'
 import CloudAccountBar from './CloudAccountBar'
@@ -1458,7 +1459,7 @@ function useComfyData() {
 /** ComfyUI 测试失败：把后端透传的英文异常翻成一句原因 + 一句怎么办 */
 function explainComfyFailure(raw: string | undefined, isLocal: boolean): { reason: string; fix: string } {
   const text = String(raw || '')
-  const localFix = '先启动本机 ComfyUI（确认端口是 8188，浏览器能打开这个地址），再点「测试连接」'
+  const localFix = '请启动本机 ComfyUI，核对上方端口与启动窗口显示的端口一致，再点「测试连接」'
   const cloudFix = '在云平台确认机器已开机、ComfyUI 已启动；云机重新开机后地址可能会变（例如 gz15 变成 gz14），复制最新地址后点「改地址」'
   const fix = isLocal ? localFix : cloudFix
   if (!text) return { reason: isLocal ? '本机 ComfyUI 没有响应' : '云端 ComfyUI 没有响应', fix }
@@ -1467,7 +1468,7 @@ function explainComfyFailure(raw: string | undefined, isLocal: boolean): { reaso
   if (/timeout|timed out|超时/i.test(text)) return { reason: '连接超时：几秒内没有响应', fix: isLocal ? localFix : '云机可能还在启动或网络较慢，等一会儿再测；地址变了请粘贴新的' }
   if (!isLocal && /\b404\b|not found/i.test(text)) return { reason: '云平台返回 404：机器可能已关机，或访问地址已过期', fix: cloudFix }
   if (/\b404\b|not found/i.test(text)) return { reason: '地址能打开，但不是 ComfyUI 接口（404）', fix: '地址只保留到端口即可，例如 http://127.0.0.1:8188，不要带 /prompt 之类的路径' }
-  if (/\b40[13]\b|unauthori|forbidden/i.test(text)) return { reason: '访问被拒绝：需要登录或令牌', fix: '在云平台开启对外访问，或使用平台给的带令牌的完整地址' }
+  if (/\b40[13]\b|unauthori|forbidden/i.test(text)) return { reason: '访问被拒绝：需要登录或令牌', fix: '请确认 ShotFilm 可以访问该接口。地址栏不会保存网址中的登录参数。' }
   if (/\b50[234]\b|bad gateway|service unavailable|gateway/i.test(text)) return { reason: '云平台网关返回错误：ComfyUI 可能还没启动完', fix: cloudFix }
   if (/ssl|certificate|tls/i.test(text)) return { reason: 'HTTPS 证书校验失败', fix: '确认地址是 https 且证书有效，或改用平台提供的另一个地址' }
   if (/getaddrinfo|name or service|nodename|name resolution|dns/i.test(text)) return { reason: '域名解析失败：找不到这个地址', fix: isLocal ? '检查地址拼写' : '检查地址拼写；云机重新开机后地址可能会变（例如 gz15 变成 gz14），复制最新地址后点「改地址」' }
@@ -1493,16 +1494,6 @@ const SCENE_FROM_ENTRY: Record<string, SceneKey> = {
   image_generation: 'image',
   video_generation: 'video',
   audio_generation: 'audio',
-}
-
-function isLocalUrl(url: string) {
-  try {
-    const host = new URL(url).hostname
-    return host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' ||
-      /^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-  } catch {
-    return false
-  }
 }
 
 /** 渠道连接测试失败时：一句原因 + 一句怎么办（按「先排除自己这边，再看厂商」的顺序判断） */
@@ -1964,7 +1955,12 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
             />
           ) : null}
           {selected?.kind === 'comfy' ? (
-            <ComfyPanel instances={instances} workflows={workflows} reload={loadComfy} />
+            comfy.error && !instances.length ? (
+              <div className="sh-set-note bad">
+                读取 ComfyUI 配置失败，{comfy.error}
+                <button className="sh-set-btn sm" type="button" disabled={!comfy.loaded} onClick={loadComfy}>重新读取</button>
+              </div>
+            ) : <ComfyPanel instances={instances} workflows={workflows} reload={loadComfy} loading={!comfy.loaded} />
           ) : null}
         </div>
       </div>
@@ -2259,19 +2255,22 @@ function PresetPanel({
 
 type ComfyTest = { testing?: boolean; ok?: boolean; error?: string; version?: string; at?: number; ms?: number }
 
-function normalizeComfyUrl(url: string) {
-  const parsed = new URL(url.trim())
-  if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('bad')
-  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`
-}
-
-function ComfyPanel({ instances, workflows, reload }: { instances: ComfyInstance[]; workflows: ComfyWorkflowLite[]; reload: () => Promise<void> }) {
+function ComfyPanel({ instances, workflows, reload, loading }: {
+  instances: ComfyInstance[]
+  workflows: ComfyWorkflowLite[]
+  reload: () => Promise<void>
+  loading: boolean
+}) {
   const ask = useAsk()
   const toast = useToast()
   const [tests, setTests] = useState<Record<string, ComfyTest>>({})
   const [editing, setEditing] = useState('')
   const [adding, setAdding] = useState(false)
   const [newUrl, setNewUrl] = useState('')
+  const [scanRequest, setScanRequest] = useState<ComfyInstance>()
+  const draft = comfyAddress(newUrl)
+  const canConnectLocal = localDesktop || comfyAddress(location.origin).kind === '本机'
+  const hasDefault = instances.some(item => comfyAddress(item.base_url).address === DEFAULT_COMFY_ADDRESS)
   const [busy, setBusy] = useState(false)
   /* 打磨 8：晨羽智云账号级 Key 填没填（undefined = 老后端，卡片退回实例级 Key） */
   const [chenyuKeySet, setChenyuKeySet] = useState<boolean | undefined>(undefined)
@@ -2279,7 +2278,7 @@ function ComfyPanel({ instances, workflows, reload }: { instances: ComfyInstance
   const [cloudStates, setCloudStates] = useState<Record<string, ChenyuCloudState>>({})
 
   const running = useRef(new Set<string>())
-  const test = useCallback(async (instance: ComfyInstance) => {
+  const test = useCallback(async (instance: ComfyInstance, scan = false) => {
     if (running.current.has(instance.id)) return
     running.current.add(instance.id)
     const started = performance.now()
@@ -2287,6 +2286,7 @@ function ComfyPanel({ instances, workflows, reload }: { instances: ComfyInstance
     try {
       const out = await withTimeout(post<{ ok: boolean; error?: string; version?: string }>(`/comfy/instances/${instance.id}/test`), 20000)
       setTests((current) => ({ ...current, [instance.id]: { ok: out.ok, error: out.error, version: out.version, at: Date.now(), ms: performance.now() - started } }))
+      if (out.ok && scan) setScanRequest({ ...instance })
     } catch (error) {
       setTests((current) => ({ ...current, [instance.id]: { ok: false, error: errorText(error), at: Date.now(), ms: performance.now() - started } }))
     } finally {
@@ -2295,59 +2295,36 @@ function ComfyPanel({ instances, workflows, reload }: { instances: ComfyInstance
     await reload()
   }, [reload])
 
-  async function saveAddress(instance: ComfyInstance, value: string) {
-    const problem = checkUrl(value)
-    if (problem) throw new Error(`地址${problem}`)
-    let address: string
-    try {
-      address = normalizeComfyUrl(value)
-    } catch {
-      throw new Error('地址格式不对，例如 http://127.0.0.1:8188')
-    }
-    if (address === (instance.base_url || '').replace(/\/+$/, '')) {
-      setEditing('')
-      return
-    }
-    await patch(`/comfy/instances/${instance.id}`, {
-      name: instance.name,
-      scope: instance.scope,
-      base_url: address,
-      enabled: instance.enabled,
-      tags: instance.tags || [],
-    })
+  function closeAddress() {
+    setAdding(false)
     setEditing('')
-    await reload()
-    void test({ ...instance, base_url: address })
+    setNewUrl('')
   }
 
-  async function addMachine() {
+  async function connect(value: string, machine?: ComfyInstance) {
     if (busy) return
-    if (checkUrl(newUrl)) {
-      toast.err(`地址${checkUrl(newUrl)}`)
+    const { address, kind, error } = comfyAddress(value)
+    if (error) {
+      toast.err(error)
       return
     }
-    let address: string
-    try {
-      address = normalizeComfyUrl(newUrl)
-    } catch {
-      toast.err('请粘贴完整的 ComfyUI 地址，以 http:// 或 https:// 开头')
-      return
-    }
-    if (instances.some((item) => (item.base_url || '').replace(/\/+$/, '') === address)) {
-      toast.warn('这台机器已经添加过了')
-      return
-    }
-    const local = isLocalUrl(address)
-    /* 云机重新开机后地址常会变（例如 gz15 变成 gz14）：和已有云机只差数字的，先问是不是改原来那台 */
-    const sameMachine = local ? undefined : instances.find((item) => {
-      if (!item.base_url || isLocalUrl(item.base_url)) return false
-      try {
-        const before = new URL(item.base_url).host
-        const after = new URL(address).host
-        return before !== after && before.replace(/\d+/g, '#') === after.replace(/\d+/g, '#')
-      } catch {
-        return false
+    const existing = instances.find(item => comfyAddress(item.base_url).address === address)
+    if (existing) {
+      if (machine && existing.id !== machine.id) {
+        toast.warn('这台机器已经添加过了')
+        return
       }
+      closeAddress()
+      await test(existing, true)
+      return
+    }
+    /* 云机重新开机后地址常会变，先问是不是改原来那台 */
+    const sameMachine = !machine && kind === '云端' && instances.find((item) => {
+      const before = comfyAddress(item.base_url)
+      if (before.kind !== '云端') return false
+      const host = new URL(before.address).host
+      const next = new URL(address).host
+      return host !== next && host.replace(/\d+/g, '#') === next.replace(/\d+/g, '#')
     })
     if (sameMachine) {
       const yes = await ask.confirm({
@@ -2356,36 +2333,30 @@ function ComfyPanel({ instances, workflows, reload }: { instances: ComfyInstance
         okText: '改原来那台',
         cancelText: '另加一台',
       })
-      if (yes) {
-        setBusy(true)
-        try {
-          await saveAddress(sameMachine, address)
-          setAdding(false)
-          setNewUrl('')
-          toast.ok(`已把「${sameMachine.name}」改成新地址，正在测试连接…`)
-        } catch (error) {
-          toast.err(errorText(error))
-        } finally {
-          setBusy(false)
-        }
-        return
-      }
+      if (yes) machine = sameMachine
     }
     setBusy(true)
     try {
-      /* 本机、局域网、云端都由服务端直接连接，所以 scope 一律 remote（和原来一致）；名字按地址自动起 */
-      const out = await post<{ instance: ComfyInstance }>('/comfy/instances', {
-        name: local ? '本机 ComfyUI' : new URL(address).host,
-        scope: 'remote',
-        base_url: address,
-        enabled: true,
-        tags: [],
-      })
-      setAdding(false)
-      setNewUrl('')
+      /* 这里由 ShotFilm 后端直连，scope=remote 是传输方式，与地址位于本机或局域网无关。 */
+      const name = kind === '本机' ? '本机 ComfyUI' : new URL(address).host
+      const previous = machine && comfyAddress(machine.base_url).address
+      const autoNamed = machine && (machine.name === '本机 ComfyUI' || (previous && machine.name === new URL(previous).host))
+      const out = machine
+        ? await patch<{ instance: ComfyInstance }>(`/comfy/instances/${machine.id}`, {
+          name: autoNamed ? name : machine.name, scope: machine.scope, base_url: address, enabled: machine.enabled, tags: machine.tags || [],
+        })
+        : await post<{ instance: ComfyInstance }>('/comfy/instances', {
+          name, scope: 'remote', base_url: address, enabled: true, tags: [],
+        })
+      closeAddress()
+      const saved = out.instance
+      setTests(current => ({ ...current, [saved.id]: {} }))
       await reload()
-      if (out.instance.status === 'online') toast.ok(local ? '本机 ComfyUI 已连接' : '云端 ComfyUI 已连接')
-      else toast.warn(local ? '地址已保存，但现在连不上：先启动本机 ComfyUI，再点「测试连接」' : '地址已保存，但现在连不上：确认云机已开机、ComfyUI 已启动，再点「测试连接」')
+      if (saved.status === 'online') {
+        setScanRequest(saved)
+      } else {
+        toast.warn('已保存地址，暂时无法连接。启动 ComfyUI 后再点「测试连接」')
+      }
     } catch (error) {
       toast.err(errorText(error))
     } finally {
@@ -2393,6 +2364,38 @@ function ComfyPanel({ instances, workflows, reload }: { instances: ComfyInstance
     }
   }
 
+  function editAddress(instance: ComfyInstance) {
+    setAdding(false)
+    setEditing(instance.id)
+    setNewUrl(instance.base_url)
+  }
+
+  function addressForm(machine?: ComfyInstance) {
+    return (
+      <div className="sh-comfy-address">
+        <div className="sh-set-input">
+          <input className={`mono${newUrl && draft.error ? ' bad' : ''}`} autoFocus={Boolean(machine || adding)}
+            value={newUrl} disabled={busy} spellCheck={false} autoComplete="off"
+            placeholder="端口、局域网 IP 或云端网址" aria-label={machine ? 'ComfyUI 地址' : '新机器地址'}
+            data-esc-local={machine || adding || newUrl ? '1' : undefined}
+            onChange={event => setNewUrl(event.target.value.trim())}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing) return
+              if (event.key === 'Enter' && !draft.error) void connect(newUrl, machine)
+              if (event.key === 'Escape') closeAddress()
+            }} />
+        </div>
+        <button type="button" className="sh-set-btn primary" disabled={busy || Boolean(draft.error)} onClick={() => void connect(newUrl, machine)}>
+          {busy ? <Spin size={13} /> : <Link2 size={13} />}{busy ? '连接中…' : machine ? '保存并连接' : '连接'}
+        </button>
+        {machine || instances.length ? <button type="button" className="sh-set-btn" disabled={busy} onClick={closeAddress}>取消</button> : null}
+        <small className={newUrl && draft.error ? 'err' : ''} aria-live="polite">
+          {!newUrl ? '例如 8188、192.168.1.8:8188 或 https://comfy.example.com'
+            : draft.error || `${draft.kind} · ${draft.address}`}
+        </small>
+      </div>
+    )
+  }
   async function removeMachine(instance: ComfyInstance) {
     const yes = await ask.confirm({
       title: `删除机器「${instance.name}」？`,
@@ -2403,6 +2406,7 @@ function ComfyPanel({ instances, workflows, reload }: { instances: ComfyInstance
     if (!yes) return
     try {
       await del(`/comfy/instances/${instance.id}`)
+      if (editing === instance.id) closeAddress()
       toast.ok('已删除')
       await reload()
     } catch (error) {
@@ -2440,7 +2444,7 @@ function ComfyPanel({ instances, workflows, reload }: { instances: ComfyInstance
 
       <div className="sh-set-sub">
         <b>机器</b>
-        <small>本机和云端都填在这里，粘贴地址后自动判断；云机按时长计费，出完片记得关机</small>
+        <small>{canConnectLocal ? '连接成功后自动扫描已保存的工作流' : '由 ShotFilm 服务器连接，请填写服务器能访问的地址'}</small>
       </div>
       {online > 1 ? (
         <small className="sh-set-muted" style={{ display: 'block', margin: '-2px 0 6px' }}>
@@ -2453,7 +2457,8 @@ function ComfyPanel({ instances, workflows, reload }: { instances: ComfyInstance
           {instances.map((instance) => {
             const result = tests[instance.id]
             const isOnline = instance.status === 'online'
-            const local = isLocalUrl(instance.base_url)
+            const kind = comfyAddress(instance.base_url).kind || '云端'
+            const local = kind !== '云端'
             const passed = result?.at ? Boolean(result.ok) : isOnline
             const failed = !result?.testing && !passed
             const cloud = instance.chenyu ? cloudStates[instance.id] : null
@@ -2462,53 +2467,41 @@ function ComfyPanel({ instances, workflows, reload }: { instances: ComfyInstance
                 <div className="top">
                   {local ? <Monitor size={14} /> : <Cloud size={14} />}
                   <b title={instance.name}>{instance.name}</b>
-                  <span className="kind">{local ? '本机' : '云端'}</span>
+                  <span className="kind">{kind}</span>
                   {result?.testing ? <Badge tone="muted"><Spin size={11} />测试中…</Badge>
                     : cloud && !cloud.running ? <Badge tone={cloud.stopped ? 'warn' : 'muted'}>{cloud.stopped ? '云机已关机' : cloud.text}</Badge>
                     : passed ? <Badge tone="ok">在线</Badge>
                       : <Badge tone="bad">连不上</Badge>}
                   <span className="sh-grow" />
-                  <button type="button" className="sh-set-btn sm" disabled={result?.testing} onClick={() => void test(instance)}>
+                  <button type="button" className="sh-set-btn sm" disabled={busy || result?.testing} onClick={() => void test(instance, !workflows.length)}>
                     {result?.testing ? <Spin size={12} /> : <Link2 size={12} />}{result?.testing ? '测试中…' : '测试连接'}
                   </button>
-                  <button type="button" className="sh-set-btn sm icon danger" title="删除这台机器" aria-label="删除这台机器"
+                  <button type="button" className="sh-set-btn sm icon danger" title="删除这台机器" aria-label="删除这台机器" disabled={busy || result?.testing}
                     onClick={() => void removeMachine(instance)}>
                     <Trash2 size={13} />
                   </button>
                 </div>
-                {editing === instance.id ? (
-                  <div className="addr editing">
-                    <AutoInput
-                      key={instance.id}
-                      label="ComfyUI 地址"
-                      mono
-                      value={instance.base_url}
-                      placeholder={local ? 'http://127.0.0.1:8188' : '粘贴云平台给的 ComfyUI 访问地址'}
-                      debounce={1500}
-                      validate={(value) => (value ? checkUrl(value) : '地址不能为空')}
-                      onSave={(value) => saveAddress(instance, value)}
-                    />
-                    <button type="button" className="sh-set-btn sm" onClick={() => setEditing('')}>完成</button>
-                  </div>
-                ) : (
+                {editing === instance.id ? addressForm(instance) : (
                   <div className="addr">
                     <code title={instance.base_url}>{instance.base_url || '还没填地址'}</code>
                     <button type="button" className="sh-set-btn xs icon" title="复制地址" aria-label="复制地址"
                       disabled={!instance.base_url} onClick={() => void copyAddress(instance.base_url)}>
                       <Copy size={12} />
                     </button>
-                    <button type="button" className="sh-set-btn xs" onClick={() => setEditing(instance.id)}>改地址</button>
+                    <button type="button" className="sh-set-btn xs" disabled={busy || result?.testing} onClick={() => editAddress(instance)}>改地址</button>
                   </div>
                 )}
                 <small className="hint">
-                  {isOnline ? `当前排队 ${instance.queue_length || 0}` : local ? '由本机后端直接连接' : failed ? '' : '云机重新开机后地址可能会变（例如 gz15 变成 gz14），点「改地址」换成新的即可'}
+                  {isOnline ? `当前排队 ${instance.queue_length || 0}` : local ? '由 ShotFilm 后端直接连接' : failed ? '' : '云机地址变化后，点「改地址」即可'}
                   {!isOnline && instance.last_seen_at ? ` · 上次在线 ${formatTime(instance.last_seen_at)}` : ''}
                 </small>
                 {failed ? (() => {
                   /* p12ui1：平台已经告诉我们云机关着，就直说「关机了，点开机」，不再让新手去云平台确认 */
                   const explain = cloud?.stopped
                     ? { reason: '云机已关机', fix: '点这张卡片下面晨羽智云那一行的「开机」（开机后开始计费），显示「可以出片」后再点「测试连接」' }
-                    : explainComfyFailure(result?.error, local)
+                    : kind === '局域网' && !/后端/.test(result?.error || '')
+                      ? { reason: '局域网中的 ComfyUI 没有响应', fix: '确认两台电脑在同一网络，ComfyUI 已开启局域网访问，并核对 IP 和端口' }
+                      : explainComfyFailure(result?.error, local)
                   return (
                     <div className={`sh-set-note ${cloud?.stopped ? 'warn' : 'bad'}`} title={result?.error || undefined}>
                       <div><b>{cloud?.stopped ? '现在用不了：' : '没连上：'}</b>{explain.reason}</div>
@@ -2523,58 +2516,38 @@ function ComfyPanel({ instances, workflows, reload }: { instances: ComfyInstance
                 {/* 打磨 7/8：晨羽智云云机的真实状态 + 开机 / 关机过程（Key 在顶部「晨羽智云账号」） */}
                 {instance.chenyu ? (
                   <ChenyuCloudControls instance={instance} accountKeySet={chenyuKeySet} onChanged={reload}
-                    onEditAddress={() => setEditing(instance.id)}
+                    onEditAddress={() => editAddress(instance)}
                     onCloudState={(state) => setCloudStates((current) => (current[instance.id] === state ? current : { ...current, [instance.id]: state }))} />
                 ) : null}
               </div>
             )
           })}
         </div>
-      ) : (
-        <div className="sh-set-empty-card">
-          <Server size={18} />
-          <b>还没有 ComfyUI 机器</b>
-          <small>本机默认地址是 http://127.0.0.1:8188；云平台的机器，粘贴平台给的访问地址。</small>
-        </div>
-      )}
+      ) : null}
 
-      {adding ? (
-        <div className="sh-set-addrow">
-          <div className="sh-set-input">
-            <input className={`mono${newUrl && checkUrl(newUrl) ? ' bad' : ''}`} autoFocus value={newUrl}
-              placeholder="http://127.0.0.1:8188 或 https://xxxx.gz15.chenyu.cn"
-              aria-label="新机器地址"
-              data-esc-local="1"
-              onChange={(event) => setNewUrl(event.target.value.trim())}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.nativeEvent.isComposing) void addMachine()
-                if (event.key === 'Escape') setAdding(false)
-              }} />
-            {/* q1126z：「连接」灰着时用看得见的小字说原因（灰按钮的悬停提示很多浏览器不显示）；地址不对时直接写哪里不对 */}
-            {!newUrl ? <small className="sh-set-keystate">粘贴地址后才能点「连接」</small>
-              : checkUrl(newUrl) ? <small className="err">地址{checkUrl(newUrl)}</small>
-                : <small className="sh-set-keystate">将作为{isLocalUrl(newUrl) ? '本机' : '云端'}机器添加</small>}
-          </div>
-          <button type="button" className="sh-set-btn primary sm" disabled={busy || !newUrl} onClick={() => void addMachine()}
-            title={busy ? '正在添加…' : !newUrl ? '先粘贴云机地址' : undefined}>
-            {busy ? <Spin size={12} /> : null}{busy ? '连接中…' : '连接'}
-          </button>
-          <button type="button" className="sh-set-btn sm" onClick={() => {
-            setAdding(false)
-            setNewUrl('')
-          }}>取消</button>
+      {loading && !instances.length ? <div className="sh-set-loading"><Spin />正在读取机器…</div> : !editing && (adding || !instances.length) ? (
+        <div className="sh-comfy-setup">
+          {canConnectLocal && !hasDefault ? (
+            <div className="sh-comfy-quick">
+              <Monitor size={17} />
+              <div><b>本机 ComfyUI</b><small>先启动 ComfyUI，默认端口 8188</small></div>
+              <button type="button" className="sh-set-btn sm" disabled={busy} onClick={() => void connect(DEFAULT_COMFY_ADDRESS)}>
+                连接本机
+              </button>
+            </div>
+          ) : null}
+          {addressForm()}
         </div>
-      ) : (
-        <button type="button" className={`sh-set-btn sm${instances.length ? '' : ' primary'}`} onClick={() => setAdding(true)}>
-          <Plus size={12} />{instances.length ? '再添加一台' : '添加 ComfyUI 机器'}
+      ) : !editing ? (
+        <button type="button" className="sh-set-btn sm" onClick={() => setAdding(true)}>
+          <Plus size={12} />再添加一台
         </button>
-      )}
-
+      ) : null}
       <div className="sh-set-sub">
         <b>工作流</b>
         <small>导入后在节点和项目的模型选择里出现；视频项目在项目设置里选用</small>
       </div>
-      <div className="sh-set-legacy"><ComfySettings workflowsOnly onChanged={reload} /></div>
+      <div className="sh-set-legacy"><ComfySettings workflowsOnly machines={instances} scanRequest={scanRequest} onChanged={reload} /></div>
     </div>
   )
 }

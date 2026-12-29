@@ -843,6 +843,43 @@ button.sh-member { font: inherit; font-size: 12px; cursor: pointer; }
 .sh-set-legacy .sf-workflow-row .sf-iconbtn { margin-left: auto; }
 .sh-set-legacy .sf-cs-label { white-space: nowrap; }
 .sh-set-legacy .sf-hint { color: #8a8a95; }
+.sh-comfy-cloud summary { width: fit-content; cursor: pointer; color: #b9a6ff; font-size: 12px; }
+.sh-comfy-cloud summary:hover { color: #ded6ff; }
+.sh-comfy-cloud[open] summary { margin-bottom: 8px; }
+.sh-comfy-setup { padding: 14px; border: 1px solid #2e2e36; border-radius: 12px; background: #16161b; }
+.sh-comfy-quick { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px solid #2a2a31; }
+.sh-comfy-quick > svg { color: #b9a6ff; }
+.sh-comfy-quick > div { display: grid; flex: 1 1 140px; gap: 3px; font-size: 13px; }
+.sh-comfy-quick .sh-set-btn { color: #d1c5ff; background: #28223f; border-color: #443a64; }
+.sh-comfy-quick small, .sh-comfy-address small { color: #a4a4b0; font-size: 11.5px; line-height: 1.5; }
+.sh-comfy-address { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.sh-comfy-address .sh-set-input { min-width: 0; flex: 1 1 170px; }
+.sh-comfy-address .sh-set-btn { height: 38px; }
+.sh-comfy-address small { flex: 1 1 100%; overflow-wrap: anywhere; }
+.sh-comfy-address small.err { color: #ff9f9f; }
+.sh-set-legacy .sf-comfy-workflows > .sf-row, .sh-set-legacy .sf-comfy-workflow-actions { flex-wrap: wrap; gap: 7px; }
+.sh-set-legacy .sf-comfy-form {
+  margin: 12px 0 0;
+  border: 1px solid #303039;
+  border-radius: 10px;
+  background: #121216;
+  color: #ececf1;
+  color-scheme: dark;
+  scroll-margin-block: 12px;
+}
+.sh-set-legacy .sf-comfy-source { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.sh-set-legacy .sf-comfy-source .sf-input { flex: 1 1 160px; min-width: 0; height: 34px; padding: 0 9px; background: #1f1f25; text-overflow: ellipsis; }
+.sh-set-legacy .sf-comfy-source option { background: #1f1f25; color: #ececf1; }
+.sh-set-legacy .sf-scan-status { display: flex; align-items: center; gap: 7px; margin-top: 10px; color: #acacba; overflow-wrap: anywhere; }
+.sh-set-legacy .sf-discovered-list { max-height: min(38vh, 340px); margin-top: 8px; scrollbar-width: thin; scrollbar-color: #454552 transparent; }
+.sh-set-legacy .sf-discovered-list .sf-workflow-row { flex-wrap: nowrap; gap: 12px; border-color: #292931; padding: 10px 4px; }
+.sh-set-legacy .sf-discovered-list .sf-workflow-row > div:first-child { flex: 1; grid-template-columns: minmax(0, 1fr); }
+.sh-set-legacy .sf-discovered-list b, .sh-set-legacy .sf-scan-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh-set-legacy .sf-discovered-list .sf-workflow-row:hover { background: #1b1b22; }
+.sh-set-legacy .sf-discovered-list .sf-workflow-row span { color: #a4a4b0; overflow-wrap: anywhere; }
+.sh-set-legacy .sf-discovered-list .sf-workflow-row > :last-child { flex: none; }
+.sh-set-legacy .sf-discovered-list .sf-workflow-row .sf-scan-done { color: #8fe8b8; }
+.sh-set-legacy .sf-discovered-list .sf-workflow-row .sf-scan-error, .sh-set-legacy .sf-scan-status.error { color: #ffc876; }
 
 /* 底部：空闲时「自动保存」只是一行淡字，有动作时才变成状态胶囊 */
 .sh-set-status.idle { border-color: transparent; padding-left: 0; color: #8e8e99; }

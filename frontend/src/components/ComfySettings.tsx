@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { del, get, patch, post } from '../lib/api'
+import { api, del, get, patch, post } from '../lib/api'
+import { comfyAddress } from '../lib/comfyAddress'
+import { RefreshCw, ScanLine } from 'lucide-react'
 import { useAsk, useToast } from '../lib/store'
 import ChipSelect from './ChipSelect'
 import { IconClose, IconEdit, IconPlus, IconUpload } from './Icons'
@@ -73,6 +75,8 @@ type DiscoveredWorkflow = {
   error?: string
 }
 
+type ScanResult = { items?: DiscoveredWorkflow[]; error?: string }
+
 const SCOPE_LABEL: Record<Instance['scope'], string> = {
   local: '本机',
   lan: '局域网',
@@ -102,10 +106,28 @@ function comfyErrText(error: unknown): string {
   return msg ? `操作失败：${msg.slice(0, 120)}` : '操作失败，请稍后重试'
 }
 
-export default function ComfySettings({ workflowsOnly = false, onChanged }: { workflowsOnly?: boolean; onChanged?: () => void } = {}) {
+function scanFailure(error: unknown, address: string) {
+  const message = String((error as Error)?.message || '')
+  if (/后端/.test(message)) return message
+  if (/\b40[13]\b|unauthorized|forbidden/i.test(message)) return '没有读取权限，请检查 ComfyUI 访问权限。'
+  if (/\b404\b/.test(message)) return '未找到工作流目录。请核对地址，在 ComfyUI 中保存工作流后重试。'
+  const { kind } = comfyAddress(address)
+  if (kind === '本机') return '请确认本机 ComfyUI 已启动、端口正确，并在 ComfyUI 中保存工作流。'
+  if (kind === '局域网') return '请核对局域网 IP 和端口，确认另一台电脑已允许局域网访问。'
+  return comfyErrText(error)
+}
+
+export default function ComfySettings({ workflowsOnly = false, machines, scanRequest, onChanged }: {
+  workflowsOnly?: boolean
+  machines?: Instance[]
+  scanRequest?: Instance
+  onChanged?: () => void
+} = {}) {
   const toast = useToast()
   const ask = useAsk()
-  const [instances, setInstances] = useState<Instance[]>([])
+  const [ownInstances, setInstances] = useState<Instance[]>([])
+  const instances = machines ?? ownInstances
+  const managed = machines !== undefined
   const [workflows, setWorkflows] = useState<Workflow[]>([])
   const [addOpen, setAddOpen] = useState(false)
   const [editingId, setEditingId] = useState('')
@@ -115,10 +137,13 @@ export default function ComfySettings({ workflowsOnly = false, onChanged }: { wo
   const [tags, setTags] = useState('')
   const [busy, setBusy] = useState(false)
   const [testingId, setTestingId] = useState('')
-  const [discoverOpen, setDiscoverOpen] = useState(false)
-  const [discoverInstanceId, setDiscoverInstanceId] = useState('')
-  const [discovered, setDiscovered] = useState<DiscoveredWorkflow[]>([])
-  const [scanning, setScanning] = useState(false)
+  const [target, setTarget] = useState<Instance>()
+  const source = target && instances.find(item => item.id === target.id && item.base_url === target.base_url)
+  const [response, setResponse] = useState<ScanResult & { target: Instance }>()
+  const scan: ScanResult = response && response.target === target ? response : {}
+  const [imported, setImported] = useState<Record<string, string>>({})
+  const scanPanel = useRef<HTMLDivElement>(null)
+  const scanning = Boolean(source && !scan.items && !scan.error)
   const [importingPath, setImportingPath] = useState('')
   /* 导入 JSON 进行中：防止连点同一个文件导入两份 */
   const [importingFile, setImportingFile] = useState(false)
@@ -317,23 +342,19 @@ export default function ComfySettings({ workflowsOnly = false, onChanged }: { wo
   const load = useCallback(async () => {
     try {
       const [instanceOut, workflowOut] = await Promise.all([
-        get<{ items: Instance[] }>('/comfy/instances'),
+        managed ? null : get<{ items: Instance[] }>('/comfy/instances'),
         get<{ items: Workflow[] }>('/comfy/workflows'),
       ])
       /* 后端重启中可能回空包：缺字段按空列表处理，不崩 */
-      const instanceItems = Array.isArray(instanceOut?.items) ? instanceOut.items : []
-      setInstances(instanceItems)
+      if (!managed) setInstances(Array.isArray(instanceOut?.items) ? instanceOut.items : [])
       setWorkflows(Array.isArray(workflowOut?.items) ? workflowOut.items : [])
-      setDiscoverInstanceId(
-        (current) => current || instanceItems[0]?.id || '',
-      )
       setLoadErr('')
     } catch (error) {
       const why = comfyErrText(error)
       setLoadErr(why)
       toast.err(`ComfyUI 配置读取失败：${why}`)
     }
-  }, [toast])
+  }, [managed, toast])
   /* 有 Key 的晨羽智云云机：列表加载后自动查一次真实状态（只查列表，不花钱） */
   const cloudAutoRef = useRef<Set<string>>(new Set())
   useEffect(() => {
@@ -611,44 +632,37 @@ export default function ComfySettings({ workflowsOnly = false, onChanged }: { wo
     }
   }
 
-  async function scanSavedWorkflows() {
-    if (!discoverInstanceId || scanning) return
-    setScanning(true)
-    try {
-      const out = await get<{
-        instance: Instance
-        items: DiscoveredWorkflow[]
-      }>('/comfy/workflows/discover', {
-        instance_id: discoverInstanceId,
-      })
-      const found = Array.isArray(out?.items) ? out.items : []
-      setDiscovered(found)
-      const importableCount = found.filter(
-        (item) => item.importable,
-      ).length
-      toast.ok(
-        importableCount
-          ? `找到 ${importableCount} 个可导入工作流`
-          : '扫描完成，但没有兼容的工作流',
-      )
-    } catch (error) {
-      toast.err(comfyErrText(error))
-    } finally {
-      setScanning(false)
-    }
-  }
+  useEffect(() => {
+    if (scanRequest) setTarget(scanRequest)
+  }, [scanRequest])
+
+  useEffect(() => {
+    if (!target || !source?.id) return
+    const controller = new AbortController()
+    const { signal } = controller
+    scanPanel.current?.scrollIntoView?.({ block: 'center' })
+    void api<{ items: DiscoveredWorkflow[] }>('/comfy/workflows/discover', {
+      query: { instance_id: source.id }, signal, retries: 0,
+    }).then(out => {
+      if (!signal.aborted) setResponse({ target, items: Array.isArray(out?.items) ? out.items : [] })
+    }).catch(error => {
+      if (!signal.aborted) setResponse({ target, error: scanFailure(error, target.base_url) })
+    })
+    return () => controller.abort()
+  }, [target, source?.id])
 
   async function importDiscovered(item: DiscoveredWorkflow) {
-    if (!item.importable || importingPath) return
+    if (!source || !item.importable || importingPath) return
     setImportingPath(item.path)
     try {
       const out = await post<{ workflow: Workflow }>(
         '/comfy/workflows/discover/import',
         {
-          instance_id: discoverInstanceId,
+          instance_id: source.id,
           path: item.path,
         },
       )
+      setImported(current => ({ ...current, [source.base_url + ':' + item.path]: out.workflow.id }))
       await load()
       onChanged?.()
       toast.ok(`已导入「${out.workflow.name}」`)
@@ -813,16 +827,17 @@ export default function ComfySettings({ workflowsOnly = false, onChanged }: { wo
           <span className="sf-label" style={{ margin: 0 }}>{workflowsOnly ? `已导入 ${workflows.length} 个` : 'API 工作流'}</span>
           <div className="sf-comfy-workflow-actions">
             <button
+              type="button"
               className="sf-btn sm"
-              onClick={() => setDiscoverOpen((open) => !open)}
-              disabled={instances.length === 0}
-              title={
-                instances.length
-                  ? '扫描 ComfyUI 已保存的工作流'
-                  : '先添加一个 ComfyUI 实例'
-              }
+              aria-expanded={Boolean(source)}
+              disabled={!instances.length || Boolean(importingPath)}
+              title={instances.length ? '扫描 ComfyUI 已保存的工作流' : '先连接 ComfyUI 机器'}
+              onClick={() => {
+                const preferred = instances.find(item => item.enabled && item.status === 'online') || instances[0]
+                setTarget(source ? undefined : { ...preferred })
+              }}
             >
-              扫描已保存
+              <ScanLine size={14} />{source ? '收起扫描' : '扫描已保存'}
             </button>
             <label className={`sf-btn sm sf-upload-label${importingFile ? ' disabled' : ''}`} aria-disabled={importingFile || undefined}>
               {importingFile ? <span className="sf-spin" /> : <IconUpload size={13} />}
@@ -841,77 +856,69 @@ export default function ComfySettings({ workflowsOnly = false, onChanged }: { wo
             </label>
           </div>
         </div>
-        {discoverOpen ? (
-          <div className="sf-comfy-form">
-            <div className="sf-row wrap sf-between" style={{ gap: 8 }}>
+        {source ? (
+          <div className="sf-comfy-form" ref={scanPanel}>
+            <div className="sf-comfy-source">
               <select
                 className="sf-input"
-                value={discoverInstanceId}
-                onChange={(event) => {
-                  setDiscoverInstanceId(event.target.value)
-                  setDiscovered([])
+                value={source.id}
+                disabled={Boolean(importingPath)}
+                onChange={event => {
+                  const next = instances.find(item => item.id === event.target.value)
+                  if (next) setTarget({ ...next })
                 }}
                 aria-label="选择 ComfyUI 实例"
-                style={{ maxWidth: 320 }}
               >
-                {instances.map((instance) => (
+                {instances.map(instance => (
                   <option key={instance.id} value={instance.id}>
-                    {instance.name} · {SCOPE_LABEL[instance.scope]} · {instance.base_url}
+                    {instance.name} · {instance.status === 'online' ? '在线' : '离线'} · {instance.base_url}
                   </option>
                 ))}
               </select>
-              <button
-                className="sf-btn primary sm"
-                disabled={!discoverInstanceId || scanning}
-                onClick={() => void scanSavedWorkflows()}
-              >
-                {scanning ? <span className="sf-spin" /> : null}
-                {scanning ? '扫描中…' : '扫描工作流'}
+              <button type="button" className="sf-btn sm" disabled={scanning || Boolean(importingPath)}
+                onClick={() => setTarget({ ...source })}>
+                <RefreshCw size={13} />重新扫描
               </button>
             </div>
-            <div className="sf-hint" style={{ marginTop: 8 }}>
-              可直接导入 API 格式；普通 UI 格式会按 ComfyUI 节点定义自动转换，包含子图的工作流会标出原因。
+            <div className={`sf-hint sf-scan-status${scan.error ? ' error' : ''}`} role="status">
+              {scanning ? <><span className="sf-spin" />正在扫描已保存的工作流…</>
+                : scan.error ? `扫描失败，${scan.error}`
+                : scan.items?.length ? `共 ${scan.items.length} 个 · ${scan.items.filter(item => item.importable).length} 个兼容`
+                : '没有找到已保存的工作流。在 ComfyUI 中保存后重新扫描，或直接导入 API 格式 JSON。'}
             </div>
-            {discovered.length ? (
+            {scan.items?.length ? (
               <div className="sf-discovered-list">
-                {discovered.map((item) => (
-                  <div key={item.path} className="sf-workflow-row">
-                    <div>
-                      <b>{item.name}</b>
-                      <span>
-                        {item.path}
-                        {item.importable && item.output_type
-                          ? ` · ${item.output_type === 'video' ? '视频' : '图片'}`
-                          : ''}
-                      </span>
-                      {item.error ? <span>{item.error}</span> : null}
+                {scan.items.map(item => {
+                  const id = imported[source.base_url + ':' + item.path]
+                  const done = id && workflows.some(workflow => workflow.id === id)
+                  const sameName = workflows.some(workflow => workflow.name === item.name)
+                  return (
+                    <div key={item.path} className="sf-workflow-row">
+                      <div>
+                        <b title={item.name}>{item.name}</b>
+                        <span className="sf-scan-path" title={item.path}>
+                          {item.importable ? (item.output_type === 'video' ? '视频 · ' : '图片 · ') : ''}
+                          {item.path}
+                        </span>
+                        {item.error ? <span className="sf-scan-error">{item.error}</span> : null}
+                      </div>
+                      {!item.importable ? <span className="sf-scan-unavailable">{item.format === 'ui' ? 'UI 不兼容' : '无法识别'}</span>
+                        : done ? <span className="sf-scan-done">已导入</span>
+                        : <button type="button" className="sf-btn xs" disabled={Boolean(importingPath)}
+                          title={sameName ? '已有同名工作流，导入会保留两份' : undefined}
+                          onClick={() => void importDiscovered(item)}>
+                          {importingPath === item.path ? '导入中…' : sameName ? '另存一份' : '导入'}
+                        </button>}
                     </div>
-                    {item.importable ? (
-                      <button
-                        className="sf-btn xs"
-                        disabled={Boolean(importingPath)}
-                        onClick={() => void importDiscovered(item)}
-                      >
-                        {importingPath === item.path ? '导入中…' : '导入'}
-                      </button>
-                    ) : (
-                      <button
-                        className="sf-btn xs"
-                        disabled
-                        title={item.error || '请先在 ComfyUI 中展开子图或导出 API JSON'}
-                      >
-                        {item.format === 'ui' ? 'UI 不兼容' : '无法识别'}
-                      </button>
-                    )}
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             ) : null}
           </div>
         ) : null}
         {visibleWorkflows.length === 0 && loadErr ? loadErrBox : visibleWorkflows.length === 0 ? (
-          <div className="sf-hint">
-            导入 ComfyUI 的 API 格式 JSON，或点「扫描已保存」从机器上直接导入；系统会自动识别提示词和种子字段。
+          source ? null : <div className="sf-hint">
+            {instances.length ? '扫描机器上已保存的工作流，或直接导入 API 格式 JSON。' : '先连接机器，或直接导入 ComfyUI 的 API 格式 JSON。'}
           </div>
         ) : (
           visibleWorkflows.map((workflow) => (

@@ -307,7 +307,7 @@ export default function CloudAccountBar({
   /* p12ui1：原来 Key 输入框、保存、清除、从平台添加、多开云机挤在一行，窄一点就把「收起多开」挤到下一行；
      输入框直接挂了 .sh-set-input（那是外层容器的类名），显示成浅灰底的原生输入框。
      现在分两行：上面一行填 Key（输入框 + 保存 + 清除），下面一行是两个入口按钮；按钮统一 28px 高。 */
-  return (
+  const account = (
     <div className="sh-set-cloud-account sh-cab">
       <div className="sh-cab-key">
         <b className="sh-cab-label">{label}账号</b>
@@ -345,8 +345,8 @@ export default function CloudAccountBar({
         </button>
       </div>
       <small className="sh-set-muted sh-cab-hint">
-        {info.key_set ? '' : `先在上面填好 ${label} API Key 并点「保存 Key」，「从${label}添加」「多开云机」「全部关机」才能用。`}
-        一个账号一份 Key，所有{label}云机共用：用来查状态、开关机、自动取 ComfyUI 地址。别家云平台或没填 Key 的，照样在下面手填地址。
+        {info.key_set ? '可直接添加账号下的云机并管理开关机。云机按时长计费，用完记得关机。'
+          : '保存 Key 后可从账号添加云机、管理开关机。已有 ComfyUI 地址可直接在下方连接。'}
       </small>
 
       {createOpen && info.key_set ? (
@@ -392,5 +392,11 @@ export default function CloudAccountBar({
         </div>
       ) : null}
     </div>
+  )
+  return info.key_set ? account : (
+    <details className="sh-comfy-cloud">
+      <summary>通过{label}账号添加云机（可选）</summary>
+      {account}
+    </details>
   )
 }
