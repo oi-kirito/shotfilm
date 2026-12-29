@@ -4,6 +4,7 @@ declare global {
   interface Window {
     shotfilmDesktop?: {
       getLocalSession?: () => Promise<{ apiBase: string; token: string; version: string }>
+      closeGeminiLoginWindow?: () => Promise<boolean>
       openLogFolder?: () => Promise<string>
       openDataFolder?: () => Promise<string>
       flushEditors?: () => Promise<boolean>

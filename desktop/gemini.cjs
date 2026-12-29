@@ -197,6 +197,27 @@ class DesktopGemini {
     return this.status()
   }
 
+  async closeLoginWindow() {
+    const child = this.loginWindow
+    if (!child || this.state !== 'login') return true
+    if (process.platform !== 'win32' || !Number.isSafeInteger(child.pid) || child.pid <= 0) return false
+    // Only ask our own visible app window to close. A forced exit can lose the login session.
+    const command = `
+      $ErrorActionPreference = 'Stop'
+      $browser = Get-CimInstance Win32_Process -Filter "ProcessId = ${child.pid} AND ParentProcessId = ${process.pid}"
+      if (!$browser -or $browser.Name -notin 'chrome.exe','msedge.exe' -or
+          !$browser.CommandLine.Contains('--app=${HOME}')) { exit 1 }
+      $window = Get-Process -Id $browser.ProcessId
+      if ($window.MainWindowTitle -notlike '*Gemini*' -or !$window.CloseMainWindow() -or
+          !$window.WaitForExit(4000)) { exit 1 }
+    `
+    const shell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    return new Promise(resolve => {
+      childProcess.execFile(shell, ['-NoProfile', '-NonInteractive', '-Command', command],
+        { windowsHide: true, timeout: 8000 }, error => resolve(!error || this.loginWindow !== child))
+    })
+  }
+
   async check() {
     if (!this.browser || this.busy || this.state === 'login') return this.status()
     this.state = 'checking'

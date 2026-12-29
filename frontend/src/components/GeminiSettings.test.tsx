@@ -13,6 +13,7 @@ const props = {
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
   vi.resetAllMocks()
 })
 
@@ -26,9 +27,37 @@ it('shows a separate browser login and saves a limit of ten without changing eit
   await waitFor(() => expect(screen.getByLabelText('10 路').getAttribute('aria-pressed')).toBe('true'))
   expect(api).toHaveBeenLastCalledWith('/models/desktop-gemini', { action: 'status', limit: 10 })
   fireEvent.click(screen.getByText('登录 Gemini'))
-  expect(await screen.findByText('等待登录')).toBeTruthy()
-  expect((screen.getByText('登录 Gemini') as HTMLButtonElement).disabled).toBe(true)
+  expect(await screen.findByText('等待关闭登录窗口')).toBeTruthy()
+  expect(screen.queryByText('检查连接')).toBeNull()
+  expect(document.querySelector('.sh-set-spin')).toBeNull()
   expect(props.onDefault).not.toHaveBeenCalled()
+})
+
+it('asks to close the login window only on click, then shows real verification progress', async () => {
+  const close = vi.fn().mockResolvedValue(true)
+  vi.stubGlobal('shotfilmDesktop', { closeGeminiLoginWindow: close })
+  api.mockResolvedValueOnce({ ...initial, state: 'login' })
+    .mockResolvedValueOnce({ ...initial, state: 'checking' })
+  render(<GeminiSettings {...props} />)
+  const finish = await screen.findByRole('button', { name: '已登录，关闭窗口并检查' })
+  expect(close).not.toHaveBeenCalled()
+  fireEvent.click(finish)
+  expect(await screen.findByText('正在检查')).toBeTruthy()
+  expect(close).toHaveBeenCalledOnce()
+  expect(screen.queryByText('已连接')).toBeNull()
+  expect(api).toHaveBeenLastCalledWith('/models/desktop-gemini', { action: 'status', limit: undefined })
+})
+
+it('keeps polling for manual close when the dedicated window cannot be closed', async () => {
+  vi.stubGlobal('shotfilmDesktop', { closeGeminiLoginWindow: vi.fn().mockResolvedValue(false) })
+  api.mockResolvedValueOnce({ ...initial, state: 'login' })
+    .mockResolvedValueOnce({ ...initial, state: 'login' })
+    .mockResolvedValueOnce({ ...initial, state: 'connected', connected: true })
+  render(<GeminiSettings {...props} />)
+  fireEvent.click(await screen.findByText('已登录，关闭窗口并检查'))
+  expect(await screen.findByText(/请手动关闭/)).toBeTruthy()
+  expect(await screen.findByText('已连接', {}, { timeout: 3000 })).toBeTruthy()
+  expect(props.onChanged).toHaveBeenCalledOnce()
 })
 
 it('syncs a verified account and allows a deliberate change of the image default only', async () => {

@@ -26,16 +26,23 @@ export default function GeminiSettings({ connected, defaults, onDefault, onChang
   onChanged: () => Promise<void>
 }) {
   const [info, setInfo] = useState<GeminiStatus>()
-  const [busy, setBusy] = useState<Action | 'limit'>()
+  const [busy, setBusy] = useState<Action | 'limit' | 'close'>()
+  const [manualClose, setManualClose] = useState(false)
   const [error, setError] = useState('')
   const sequence = useRef(0)
 
-  const update = useCallback(async (action: Action, limit?: number) => {
+  const update = useCallback(async (action: Action | 'close', limit?: number) => {
     const id = ++sequence.current
     if (action !== 'status' || limit) setBusy(limit ? 'limit' : action)
     try {
-      const next = await post<GeminiStatus>('/models/desktop-gemini', { action, limit })
+      if (action === 'close') {
+        const closed = await window.shotfilmDesktop?.closeGeminiLoginWindow?.().catch(() => false)
+        if (id !== sequence.current) return
+        setManualClose(!closed)
+      }
+      const next = await post<GeminiStatus>('/models/desktop-gemini', { action: action === 'close' ? 'status' : action, limit })
       if (id !== sequence.current) return
+      if (next.state !== 'login') setManualClose(false)
       setInfo(next)
       setError('')
       if (next.connected !== connected) await onChanged()
@@ -50,19 +57,24 @@ export default function GeminiSettings({ connected, defaults, onDefault, onChang
     void update('status')
     return () => { sequence.current++ }
   }, [update])
-  const waiting = info?.state === 'login' || info?.state === 'checking'
+  const loginOpen = info?.state === 'login'
+  const checking = info?.state === 'checking' || busy === 'check'
+  const waiting = loginOpen || checking
   useEffect(() => {
-    if (!info || busy || error || (!waiting && !info.connected)) return
-    const timer = setTimeout(() => void update('status'), waiting ? 1200 : 3000)
+    if (!info || busy || (!waiting && (error || !info.connected))) return
+    const timer = setTimeout(() => void update('status'), waiting && !error ? 1200 : 3000)
     return () => clearTimeout(timer)
   }, [info, busy, error, waiting, update])
 
   const missing = info?.state === 'missing'
   const ready = info?.connected && !waiting && info.state !== 'error' && !error
   const disabled = !!busy || waiting || missing
-  const state = info?.state === 'login' ? '等待登录' : info?.state === 'checking' || busy === 'check' ? '正在检查'
+  const state = loginOpen ? '等待关闭登录窗口' : checking ? '正在检查'
     : missing ? '缺少浏览器' : error || info?.state === 'error' ? '需要检查' : ready ? '已连接' : '未登录'
-  const hint = info?.state === 'login' ? '在专用窗口完成 Google 登录，看到 Gemini 对话框后关闭该窗口。ShotFilm 会自动检查连接。'
+  const hint = loginOpen
+    ? manualClose ? '请手动关闭 ShotFilm 打开的 Gemini 登录窗口，关闭后会自动检查连接。'
+      : '看到 Gemini 对话框后，关闭专用登录窗口即可开始检查。关闭窗口会保留登录状态。'
+    : checking ? '正在验证 Gemini 登录状态，请稍候，无需重复登录。'
     : missing ? '需要 Chrome 或 Edge 浏览器，安装后请重启 ShotFilm。'
     : ready ? '选用内置模型后自动连接，无需浏览器插件。项目和节点中单独选定的模型优先。'
     : `首次使用会打开专用的 ${info?.browser || '浏览器'} 窗口。登录后关掉窗口，以后无需单独启动插件或服务。`
@@ -74,18 +86,25 @@ export default function GeminiSettings({ connected, defaults, onDefault, onChang
         <b>Gemini 内置</b>
         <span role="status" className={`sh-set-badge ${ready ? 'ok' : 'muted'}`}>{state}</span>
         <span className="sh-grow" />
-        <button type="button" className="sh-set-btn sm" disabled={disabled || !!info?.running}
-          onClick={() => void update(info ? 'check' : 'status')}>
-          {busy === 'check' || waiting ? <LoaderCircle className="sh-set-spin" size={13} /> : <RefreshCw size={13} />}
-          {info ? '检查连接' : '刷新'}
-        </button>
-        <button type="button" className={`sh-set-btn sm ${ready ? '' : 'primary'}`}
-          disabled={!info || disabled || !!info.running || !!info.queued} onClick={() => void update('login')}>
-          <ExternalLink size={13} />{ready ? '管理账号' : '登录 Gemini'}
-        </button>
+        {loginOpen ? window.shotfilmDesktop?.closeGeminiLoginWindow && !manualClose && (
+          <button type="button" className="sh-set-btn sm primary" disabled={!!busy} onClick={() => void update('close')}>
+            <Check size={13} />{busy === 'close' ? '正在关闭登录窗口' : '已登录，关闭窗口并检查'}
+          </button>
+        ) : checking ? <LoaderCircle className="sh-set-spin" size={15} aria-hidden /> : (
+          <>
+            <button type="button" className="sh-set-btn sm" disabled={disabled || !!info?.running}
+              onClick={() => void update(info ? 'check' : 'status')}>
+              <RefreshCw size={13} />{info ? '检查连接' : '刷新'}
+            </button>
+            <button type="button" className={`sh-set-btn sm ${ready ? '' : 'primary'}`}
+              disabled={!info || disabled || !!info.running || !!info.queued} onClick={() => void update('login')}>
+              <ExternalLink size={13} />{ready ? '管理账号' : '登录 Gemini'}
+            </button>
+          </>
+        )}
       </div>
       <p className="sh-gemini-hint">{hint}</p>
-      {(error || info?.detail) && <div role="alert" className="sh-set-note warn">{error || info?.detail}</div>}
+      {(error || (!checking && info?.detail)) && <div role="alert" className="sh-set-note warn">{error || info?.detail}</div>}
       {info && (
         <section className="sh-gemini-limit" aria-label="并发设置">
           <div className="sh-gemini-line">

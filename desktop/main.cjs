@@ -563,11 +563,18 @@ app.whenReady().then(async () => {
   })
   registerAppProtocol()
 
-  ipcMain.handle('workspace:open', async (event) => {
+  function requireWorkspaceWindow(event) {
     if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents
         || event.senderFrame !== event.sender.mainFrame || !isAppPage(event.senderFrame.url)) {
       throw new Error('无效的工作区窗口')
     }
+  }
+  ipcMain.handle('gemini:close-login', event => {
+    requireWorkspaceWindow(event)
+    return gemini?.closeLoginWindow() ?? false
+  })
+  ipcMain.handle('workspace:open', async (event) => {
+    requireWorkspaceWindow(event)
     await ensureLocalBackend()
     return { apiBase: localApiUrl, token: localSessionToken, version: app.getVersion() }
   })

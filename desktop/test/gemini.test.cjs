@@ -54,6 +54,31 @@ test('closing the normal login window checks the saved profile once even when se
   await gem.stop()
 })
 
+test('finish login only asks our dedicated window to close, and waits for the real close event', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const child = Object.assign(new EventEmitter(), { pid: 12345 })
+  t.mock.method(childProcess, 'spawn', () => child)
+  const close = t.mock.method(childProcess, 'execFile', (_cmd, _args, options, done) => {
+    assert.equal(options.windowsHide, true)
+    done(new Error('window still open'))
+  })
+  const gem = new DesktopGemini(os.tmpdir(), { name: 'Chrome', executablePath: 'chrome.exe' })
+  gem.withPage = async () => { gem.state = 'connected' }
+  const refreshed = new Promise(resolve => { gem.onSessionChange = resolve })
+  await gem.closeLoginWindow()
+  await gem.login()
+  assert.equal(close.mock.callCount(), 0)
+  assert.equal(await gem.closeLoginWindow(), false)
+  assert.equal(gem.status().state, 'login')
+  child.emit('close', 0)
+  await refreshed
+  assert.equal(gem.status().state, 'connected')
+  await gem.closeLoginWindow()
+  assert.equal(close.mock.callCount(), 1)
+  await gem.stop()
+})
+
 // Route every URL to a fixture. No account, network access or real generation.
 const pageHtml = `<!doctype html><meta charset="utf-8">
   <button aria-label="Google Account">Me</button>

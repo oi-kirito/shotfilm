@@ -13,6 +13,7 @@ ipcRenderer.on('workspace:save', async (_event, id) => {
 
 contextBridge.exposeInMainWorld('shotfilmDesktop', {
   getLocalSession: () => ipcRenderer.invoke('workspace:open'),
+  closeGeminiLoginWindow: () => ipcRenderer.invoke('gemini:close-login'),
   openLogFolder: () => ipcRenderer.invoke('workspace:logs'),
   openDataFolder: () => ipcRenderer.invoke('workspace:data'),
   flushEditors,
