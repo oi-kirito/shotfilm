@@ -24,7 +24,8 @@ import DesktopStartup from './components/DesktopStartup'
 import { getToken, subscribeBackendDown } from './lib/api'
 
 const ProjectCanvas = lazy(() => import('./pages/ProjectCanvas'))
-const ComicWorkspace = lazy(() => import('./pages/ComicWorkspace'))
+const loadWorkspace = () => import('./pages/ComicWorkspace')
+const ComicWorkspace = lazy(loadWorkspace)
 const Assets = memo(lazy(() => import('./pages/Assets')))
 const Tasks = lazy(() => import('./pages/Tasks'))
 const Settings = memo(lazy(() => import('./pages/Settings')))
@@ -159,7 +160,9 @@ const Shell = memo(function Shell() {
           <SidebarWithTasks collapsed={sidebarCollapsed} />
         )}
         <div className="sf-main">
-          <Suspense fallback={<Loading text="加载页面…" />}>
+          <Suspense fallback={projectWorkspaceMode && !canvasEditorMode
+            ? <WorkspaceLoading />
+            : <Loading text="加载页面…" />}>
             <Routes>
               <Route path="/projects" element={<AppErrorBoundary scope="项目首页"><ComicListWithFeed /></AppErrorBoundary>} />
               {/* 旧版项目列表（含案例入口），需要时还能从这里打开 */}
@@ -191,8 +194,17 @@ const Shell = memo(function Shell() {
   )
 })
 
+function WorkspaceLoading() {
+  return <div className="sf-scroll sh-ws sh-ws-status" role="status"><Loading text="加载工作台…" /></div>
+}
+
 export default function App() {
   const { user, ready, refresh } = useAuth()
+  const location = useLocation()
+  const workspace = matchesLocation(location.pathname, location.hash, /^\/comic\/[^/]+/)
+  useEffect(() => {
+    if (workspace && !ready) void loadWorkspace().catch(() => undefined)
+  }, [workspace, ready])
 
   /* 打开页面时后端正好在重启：/auth/me 连不上会先落到登录页（token 还在）。
      后端一连上就再校验一次登录，不用用户重新输密码。 */
@@ -210,6 +222,7 @@ export default function App() {
     return <DesktopStartup failed={ready} onRetry={() => window.location.reload()} />
   }
   if (!ready) {
+    if (workspace) return <><BackendReconnectBar /><WorkspaceLoading /></>
     return (
       <>
         <BackendReconnectBar />

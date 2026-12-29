@@ -18,7 +18,6 @@ import { ChevronDown, ChevronLeft, ChevronRight, Maximize2, Minimize2, Search } 
 import type { FrameChange } from './comic-workspace/ClipFrameSettings'
 import { ApiError, api, del, downloadFile, get, patch, post, thumbUrl, videoUrl } from '../lib/api'
 import {
-  projectTitleOf,
   rememberProjectTitle,
   rememberProjectView,
 } from '../lib/projectView'
@@ -66,8 +65,6 @@ import type {
   Voice,
   VoicesOut,
 } from '../lib/types'
-import TopBar from '../components/TopBar'
-import ProjectViewTabs from '../components/ProjectViewTabs'
 import ModelPicker from '../components/ModelPicker'
 import Modal from '../components/Modal'
 import type { EpisodeGenerationTarget, EpisodeGenerationOptions } from '../components/EpisodeGenerationDialog'
@@ -5137,82 +5134,59 @@ function ComicWorkspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assistPending, episodeId, epDetail, fragments, clipsApi, epStats])
 
-  if (loading || (project !== null && project.id !== id)) {
+  const waitingForProject = loading || (project !== null && project.id !== id)
+  if (waitingForProject || !project) {
     return (
-      <>
-        <TopBar
-          title={project?.title || projectTitleOf(id) || '项目'}
-          backTo="/projects"
-          titleAccessory={
-            <div className="sf-project-top-actions sf-comic-top-actions views-only">
-              <ProjectViewTabs
-                projectId={id}
-                active="workspace"
-                onOpenCanvas={openCanvas}
-                onOpenWorkspace={() => undefined}
-              />
-            </div>
-          }
-        />
-        <div className="sf-scroll">
-          <div className="sf-page">
-            <Loading text="加载项目" />
+      <div className="sf-scroll sh-ws">
+        <div className="sh-ws-nav">
+          <div className="sh-ws-left">
+            <button type="button" className="sh-ws-back" disabled={leaving}
+              onClick={() => backToCanvas ? void openCanvas() : nav('/projects')}>
+              <span className="ic" aria-hidden="true">◀</span>
+              {backToCanvas ? '回到画布' : '剧本项目'}
+            </button>
+          </div>
+          <div className="sh-ws-steps" aria-hidden="true">
+            {STEPS.map(s => (
+              <span className="sh-ws-step" key={s.key}>
+                <span className="n">{s.n}</span>{s.label}
+              </span>
+            ))}
           </div>
         </div>
-      </>
-    )
-  }
-
-  if (!project) {
-    return (
-      <>
-        <TopBar
-          title={projectTitleOf(id) || '项目'}
-          backTo="/projects"
-          titleAccessory={
-            <div className="sf-project-top-actions sf-comic-top-actions views-only">
-              <ProjectViewTabs
-                projectId={id}
-                active="workspace"
-                onOpenCanvas={openCanvas}
-                onOpenWorkspace={() => undefined}
-              />
-            </div>
-          }
-        />
-        <div className="sf-scroll">
-          <div className="sf-page">
-            {loadErr && loadErr !== 'missing' ? (
-              <Empty
-                icon="⚠"
-                title="项目加载失败"
-                hint={/后端|网络/.test(loadErr) ? loadErr : `${loadErr}。请确认后端已启动、网络正常后重试`}
-                action={
-                  <div className="sf-row" style={{ gap: 8, justifyContent: 'center' }}>
-                    <button type="button" className="sf-btn primary" onClick={() => { setLoading(true); void loadAll(false, false, true) }}>
-                      重试
-                    </button>
-                    <button type="button" className="sf-btn" onClick={() => nav('/projects')}>
-                      返回项目列表
-                    </button>
-                  </div>
-                }
-              />
-            ) : (
-              <Empty
-                icon="⚠"
-                title="项目不存在或已被删除"
-                hint="可能已在别处删除，返回列表重新选择"
-                action={
+        <div className="sh-ws-status" role="status" aria-busy={waitingForProject}>
+          {waitingForProject ? (
+            <Loading text="加载项目…" />
+          ) : loadErr && loadErr !== 'missing' ? (
+            <Empty
+              icon="⚠"
+              title="项目加载失败"
+              hint={/后端|网络/.test(loadErr) ? loadErr : `${loadErr}。请确认后端已启动、网络正常后重试`}
+              action={
+                <div className="sf-row" style={{ gap: 8, justifyContent: 'center' }}>
+                  <button type="button" className="sf-btn primary" onClick={() => { setLoading(true); void loadAll(false, false, true) }}>
+                    重试
+                  </button>
                   <button type="button" className="sf-btn" onClick={() => nav('/projects')}>
                     返回项目列表
                   </button>
-                }
-              />
-            )}
-          </div>
+                </div>
+              }
+            />
+          ) : (
+            <Empty
+              icon="⚠"
+              title="项目不存在或已被删除"
+              hint="可能已在别处删除，返回列表重新选择"
+              action={
+                <button type="button" className="sf-btn" onClick={() => nav('/projects')}>
+                  返回项目列表
+                </button>
+              }
+            />
+          )}
         </div>
-      </>
+      </div>
     )
   }
 

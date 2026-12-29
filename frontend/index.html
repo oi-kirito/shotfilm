@@ -13,8 +13,17 @@
       if (/^\/projects\/[^/]+\/canvas/.test(route)) {
         document.documentElement.classList.add('sf-canvas-route')
       }
+      if (/^\/comic\/[^/]+/.test(route)) {
+        document.documentElement.classList.add('sf-workspace-boot')
+      }
     </script>
     <style>
+      html.sf-workspace-boot:has(#root:empty),
+      html.sf-workspace-boot body:has(#root:empty),
+      html.sf-workspace-boot #root:empty {
+        background: #050506;
+        color-scheme: dark;
+      }
       html.sf-canvas-route,
       html.sf-canvas-route body,
       html.sf-canvas-route #root {

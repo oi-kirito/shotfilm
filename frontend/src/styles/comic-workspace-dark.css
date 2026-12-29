@@ -33,8 +33,10 @@ body:has(.sh-home), body:has(.sh-ws) {
   border-radius: 999px; border: 0; background: transparent; color: #d0d0d8; font-size: 13px; cursor: pointer;
 }
 .sh-ws-step .n { font-size: 11px; opacity: 0.8; }
+.sh-ws-status { display: grid; place-items: center; min-height: 55vh; }
+.sh-ws-steps[aria-hidden="true"] { pointer-events: none; opacity: .65; }
 .sh-ws-step:hover { background: #1c1c22; }
-.sh-ws-step.on { background: #f2f2f5; color: #111; font-weight: 600; }
+.sh-ws-step.on { background: #332950; color: #f3eeff; font-weight: 600; }
 .sh-ws-ep { margin-left: 8px; }
 .sh-ep-short { display: none; }
 .sh-ws-ep .sf-cs-btn {
@@ -65,7 +67,7 @@ body:has(.sh-home), body:has(.sh-ws) {
 .sh-seg { display: flex; gap: 4px; }
 .sh-seg-btn { height: 34px; padding: 0 14px; border-radius: 999px; border: 0; background: transparent; color: #d0d0d8; font-size: 13px; cursor: pointer; }
 .sh-seg-btn:hover { background: #1c1c22; }
-.sh-seg-btn.on { background: #f2f2f5; color: #111; font-weight: 600; }
+.sh-seg-btn.on { background: #332950; color: #f3eeff; font-weight: 600; }
 
 .sh-body-head { margin-bottom: 6px; }
 .sh-fold { display: inline-flex; align-items: center; gap: 8px; background: none; border: 0; color: #fff; font-size: 17px; font-weight: 700; cursor: pointer; padding: 4px 0; }
@@ -119,8 +121,7 @@ body:has(.sh-home), body:has(.sh-ws) {
 .sh-asset-tab .ic { font-size: 12px; opacity: 0.85; }
 .sh-asset-tab .c { color: #8a8a95; font-size: 12px; }
 .sh-asset-tab:hover { background: #1a1a20; }
-.sh-asset-tab.on { background: #f2f2f5; color: #111; font-weight: 600; }
-.sh-asset-tab.on .c { color: #777; }
+.sh-asset-tab.on { background: #332950; color: #f3eeff; font-weight: 600; }
 .sh-asset-hint { font-size: 12px; color: #e6e6ec; cursor: help; }
 .sh-asset-picked { font-size: 12px; color: #bdbdc6; }
 .sh-ws-ghost.light { background: #f2f2f5; color: #111; border-color: #f2f2f5; font-weight: 600; }
@@ -1610,7 +1611,7 @@ html.sh-wa-push .sh-ws .sh-wa-entry { display: none; }
 
 /* ④ 对比度：「出片未完成」角标白字底色压深（4.36 → 5.05）；素材分类选中态的数字（浅底）压深（4.01 → 6.08） */
 .sh-sb-badge { background: #7050f5; }
-.sh-asset-tab.on .c { color: #5a5a66; }
+.sh-asset-tab.on .c { color: #c3b2ff; }
 
 /* ⑤ 素材详情大图：下载 / 清空 / ⋯ / 上传照 SHUO Canvas（.story-asset-preview-actions）常显在大图右上角，
    不再悬停才出现（11-24 用户定：照 SHUO 做；旧的悬停版见 .bak_shuo1）。小按钮保持 position:relative（协作规则第 8 条） */
