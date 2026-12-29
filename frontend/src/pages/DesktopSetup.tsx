@@ -101,7 +101,7 @@ export default function DesktopSetup() {
   async function persist(url: string) {
     setPhase('saving')
     try {
-      await window.shotfilmDesktop?.setServerAddress(url)
+      await window.shotfilmDesktop?.setServerAddress?.(url)
       setApiBase(url)
       setPhase('done')
       window.location.reload()

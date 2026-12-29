@@ -201,16 +201,18 @@ async def task_live(task_id: str, user: CurrentUser, session: SessionDep) -> dic
 async def task_stream(task_id: str, user: CurrentUser, session: SessionDep):
     from fastapi.responses import StreamingResponse
 
-    from app.services.generation_stream import board_events
+    from app.services.generation_stream import SNAPSHOT_TAIL, board_events
 
     task = await task_svc.get_task(session, user.id, task_id)
     if task is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
     task_key = str(task.id)
+    # 分析页需要从 JSON 开头恢复字段，仍受看板的最大字数限制。
+    snapshot_tail = None if task.task_type == "analyze_script" else SNAPSHOT_TAIL
     # 推送可能挂一个小时：先把数据库连接还回去（PostgreSQL 连接池有限），推送本身不读库
     await session.close()
     return StreamingResponse(
-        board_events(task_key),
+        board_events(task_key, snapshot_tail=snapshot_tail),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

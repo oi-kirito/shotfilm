@@ -34,11 +34,11 @@ from app.api import api_router
 from app.config import get_settings
 from app.db import engine, init_db, session_scope
 from app.models import User, UserApiKey
-from app.security import hash_api_key, hash_password
+from app.security import hash_api_key
 from app.services import cms_seed, model_settings, prompt_templates, providers
 from app.services import cms_seed, model_settings, prompt_templates, providers, thumbs, video_previews
 from app.services.canvas_runtime import start_canvas_runtime, stop_canvas_runtime
-from app.services.desktop_defaults import ensure_desktop_agnes, ensure_desktop_music
+from app.services.desktop_defaults import ensure_desktop_agnes, ensure_desktop_codex, ensure_desktop_music
 from app.services.model_catalog import ensure_ace_music, seed_defaults
 from app.services.schema_health import apply_postgres_patches, check_schema_columns
 from app.services.task_recovery import recover_interrupted_tasks
@@ -338,7 +338,7 @@ async def _bootstrap_admin() -> None:
                 ).scalar_one_or_none()
                 if legacy is not None:
                     legacy.email = email
-                    legacy.password_hash = hash_password(settings.desktop_admin_password)
+                    legacy.password_hash = None
                     legacy.nickname = "管理员"
                     legacy.login_provider = "email"
                     legacy.is_active = True
@@ -349,7 +349,6 @@ async def _bootstrap_admin() -> None:
                 session.add(
                     User(
                         email=email,
-                        password_hash=hash_password(settings.desktop_admin_password),
                         nickname="管理员",
                         is_admin=True,
                     )
@@ -435,12 +434,15 @@ async def lifespan(app: FastAPI):
         await seed_defaults(session, include_ark=not settings.desktop_mode)
         if settings.desktop_mode:
             await ensure_desktop_agnes(session)
+            await ensure_desktop_codex(session, settings)
         await ensure_ace_music(session)
         if settings.desktop_mode:
             await ensure_desktop_music(session)
         # 渠道要在种子之后刷：首次启动那条默认渠道就是 seed 出来的
         await providers.refresh_active_provider(session)
-        await cms_seed.seed(session)
+        # 桌面端没有网站发现页，首次打开无需在启动线程生成整套示例封面。
+        if not settings.desktop_mode:
+            await cms_seed.seed(session)
         # 内置提示词落库：只补缺行，不动管理人改过的
         created = await prompt_templates.ensure_builtin_rows(session)
         if created:

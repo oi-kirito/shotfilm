@@ -1,19 +1,18 @@
-"""首次启动桌面版时，仅在提供对应环境变量后初始化 Agnes 和 ACE Music。"""
-
-import os
+"""桌面版只预置模型和渠道信息，服务密钥由用户在本机配置。"""
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import AppSetting, ModelEntry, ModelProvider
+from app.config import Settings, resolve_codex_binary
+from app.models import AppSetting, ModelEntry, ModelProvider, User
+from app.services.model_catalog import clear_default, entry_defaults
 from app.services.providers import get_provider
 
 AGNES_SEED_MARKER_KEY = "desktop_agnes_seeded"
 AGNES_PROVIDER_KEY = "agnes"
-AGNES_API_KEY = os.environ.get("AGNES_API_KEY", "")
 MUSIC_SEED_MARKER_KEY = "desktop_music_seeded"
 MUSIC_PROVIDER_KEY = "acemusic"
-MUSIC_API_KEY = os.environ.get("MUSIC_API_KEY", "")
+CODEX_SEED_MARKER_KEY = "desktop_codex_seeded"
 
 _TEXT_CAPS = {
     "model_alias": "agnes-3.0-flash",
@@ -46,7 +45,6 @@ AGNES_MODELS = [
         "scene": "text_generation",
         "display_name": "agnes-3.0-flash",
         "upstream_model": "agnes-3.0-flash",
-        "is_default": True,
         "sort_order": 10,
         "capabilities": _TEXT_CAPS,
         "access": {"allowed": True, "allowed_specs": [""], "locked_specs": []},
@@ -56,7 +54,6 @@ AGNES_MODELS = [
         "scene": "image_generation",
         "display_name": "agnes-image-2.5-flash",
         "upstream_model": "agnes-image-2.5-flash",
-        "is_default": True,
         "sort_order": 10,
         "capabilities": _IMAGE_CAPS,
         "access": {"allowed": True, "allowed_specs": [""], "locked_specs": []},
@@ -70,7 +67,6 @@ AGNES_MODELS = [
         "scene": "video_generation",
         "display_name": "agnes-video-2.5-flash",
         "upstream_model": "agnes-video-2.5-flash",
-        "is_default": True,
         "sort_order": 10,
         "capabilities": _VIDEO_CAPS,
         "access": {"allowed": True, "allowed_specs": [""], "locked_specs": []},
@@ -86,8 +82,6 @@ AGNES_MODELS = [
 
 async def ensure_desktop_agnes(session: AsyncSession) -> bool:
     """仅首次桌面启动写入默认 Agnes，不覆盖用户已有配置。"""
-    if not AGNES_API_KEY.strip():
-        return False
     if await session.get(AppSetting, AGNES_SEED_MARKER_KEY) is not None:
         return False
 
@@ -98,8 +92,7 @@ async def ensure_desktop_agnes(session: AsyncSession) -> bool:
         existing = (
             await session.execute(select(ModelEntry).where(ModelEntry.scene.in_(scenes)))
         ).scalars().all()
-        for entry in existing:
-            entry.is_default = False
+        defaults = {entry.scene for entry in existing if entry.is_default}
 
         session.add(
             ModelProvider(
@@ -108,7 +101,6 @@ async def ensure_desktop_agnes(session: AsyncSession) -> bool:
                 base_url="https://api.agnes-ai.cn/v1",
                 protocol="openai",
                 enabled=True,
-                api_key_enc=AGNES_API_KEY,
                 sort_order=10,
                 mock_mode="off",
             )
@@ -118,6 +110,7 @@ async def ensure_desktop_agnes(session: AsyncSession) -> bool:
                 ModelEntry(
                     provider_key=AGNES_PROVIDER_KEY,
                     enabled=True,
+                    is_default=spec["scene"] not in defaults,
                     **spec,
                 )
             )
@@ -133,17 +126,46 @@ async def ensure_desktop_agnes(session: AsyncSession) -> bool:
     return created
 
 
+async def ensure_desktop_codex(session: AsyncSession, settings: Settings) -> None:
+    """只管理桌面版自动创建的桥接。重启后端口会变，用户的开关和已有默认选择不变。"""
+    marker = await session.get(AppSetting, CODEX_SEED_MARKER_KEY)
+    provider = await get_provider(session, "codex-local")
+    available = bool(settings.codex_image_token and resolve_codex_binary(settings.codex_image_bin))
+    if marker is None:
+        if provider is not None or not available:
+            return
+        fresh = await session.scalar(select(User.id).limit(1)) is None
+        provider = ModelProvider(
+            key="codex-local", name="本机 Codex", protocol="openai", sort_order=50, mock_mode="off"
+        )
+        session.add(provider)
+        await session.flush()
+        session.add(AppSetting(
+            key=CODEX_SEED_MARKER_KEY, value={"provider_id": provider.id}, description="桌面版 Codex 连接"
+        ))
+        for scene, model, name in (
+            ("text_generation", "codex-text", "Codex 文本"),
+            ("image_generation", "codex-image", "Codex 文生图"),
+        ):
+            if fresh:
+                await clear_default(session, scene, None)
+            session.add(ModelEntry(
+                provider_key=provider.key, scene=scene, upstream_model=model,
+                display_name=name, is_default=fresh, **entry_defaults(scene, model, name),
+            ))
+    elif provider is None or marker.value.get("provider_id") != provider.id:
+        return
+    provider.base_url = f"http://127.0.0.1:{settings.port}/api/v1/codex-image"
+    provider.api_key_enc = settings.codex_image_token if available else None
+    await session.flush()
+
+
 async def ensure_desktop_music(session: AsyncSession) -> bool:
-    """桌面版首次补齐 ACE Music Key；不覆盖用户自己填过的 Key。"""
-    if not MUSIC_API_KEY.strip():
-        return False
+    """首次启动补齐音频默认模型，保留本机已有密钥。"""
     if await session.get(AppSetting, MUSIC_SEED_MARKER_KEY) is not None:
         return False
 
     provider = await get_provider(session, MUSIC_PROVIDER_KEY)
-    if provider is not None and not (provider.api_key_enc or "").strip():
-        provider.api_key_enc = MUSIC_API_KEY
-
     audio_entries = (
         await session.execute(
             select(ModelEntry).where(ModelEntry.scene == "audio_generation")

@@ -1,6 +1,7 @@
 !macro customInit
   ; 始终以 D 盘作为向导初始目录，避免旧的 C 盘安装在覆盖安装时被静默继承。
-  StrCpy $INSTDIR "D:\ShotFilm"
+  IfFileExists "D:\*.*" 0 +2
+    StrCpy $INSTDIR "D:\ShotFilm"
 !macroend
 
 !macro customFinishPage

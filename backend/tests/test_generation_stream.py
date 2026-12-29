@@ -132,6 +132,19 @@ async def test_board_events_streams_snapshot_deltas_items_and_end():
 
 
 @pytest.mark.asyncio
+async def test_board_events_does_not_lose_the_end_while_sending_a_snapshot():
+    board = gs.open_board("analysis-fast")
+    board.feed("前半段")
+    stream = gs.board_events("analysis-fast")
+    assert json.loads((await anext(stream))[5:])["text"] == "前半段"
+    board.feed("后半段")
+    gs.close_board("analysis-fast")
+    rest = [json.loads(chunk[5:]) async for chunk in stream]
+    assert [event["type"] for event in rest] == ["delta", "end"]
+    assert rest[0]["text"] == "后半段"
+
+
+@pytest.mark.asyncio
 async def test_board_events_absent_when_task_has_no_board():
     chunks = [c async for c in gs.board_events("nope", wait_board_sec=0.01, poll=0.005)]
     assert json.loads(chunks[0][5:]) == {"type": "absent", "task_id": "nope"}
@@ -198,6 +211,19 @@ async def test_stream_completion_truncated_raises_but_partial_was_shown():
         await gs.stream_completion(_FakeClient(), {"model": "m", "messages": []},
                                    on_delta=seen.append, transport=_transport(events))
     assert seen == ["写到一半"]
+
+
+@pytest.mark.asyncio
+async def test_stream_rejects_truncated_json_even_when_provider_ignores_stream_flag():
+    from app.services.ark.client import ArkError
+
+    def reply(_request):
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": '{"summary":{}'}, "finish_reason": "length"}],
+        })
+
+    with pytest.raises(ArkError, match="length"):
+        await gs.stream_completion(_FakeClient(), {}, transport=httpx.MockTransport(reply))
 
 
 @pytest.mark.asyncio

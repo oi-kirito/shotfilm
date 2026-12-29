@@ -189,7 +189,7 @@ async def stream_completion(
             content.append(visible)
             _call(on_delta, visible)
 
-    kwargs: dict = {"timeout": client._timeout(read_sec)}
+    kwargs: dict = {"timeout": client._timeout(read_sec), "trust_env": getattr(client, "_trust_env", True)}
     if transport is not None:
         kwargs["transport"] = transport
     try:
@@ -208,6 +208,8 @@ async def stream_completion(
                     await response.aread()
                     data = response.json()
                     choice = ((data.get("choices") or [{}])[0]) if isinstance(data, dict) else {}
+                    if choice.get("finish_reason") not in (None, "stop"):
+                        raise ArkError(f"上游未完整生成文本（{choice['finish_reason']}）")
                     text = strip_thinking(((choice.get("message") or {}).get("content") or ""))
                     if text:
                         _call(on_delta, text)
@@ -625,6 +627,7 @@ def sse(event: dict) -> bytes:
 async def board_events(
     task_id: str,
     *,
+    snapshot_tail: int | None = SNAPSHOT_TAIL,
     heartbeat: float = 15.0,
     max_sec: float = 3600.0,
     wait_board_sec: float = 5.0,
@@ -643,25 +646,27 @@ async def board_events(
     if board is None:
         yield sse({"type": "absent", "task_id": str(task_id)})
         return
-    snap = board.snapshot()
-    yield sse({"type": "snapshot", **snap})
+    snap = board.snapshot(tail=snapshot_tail)
+    # yield 期间模型可能已写完，必须先记住这一帧的游标，结束前再发完尾部。
     sent_chars = snap["chars"]
     sent_items = len(board.items)
     sent_steps = json.dumps(board.steps, ensure_ascii=False, sort_keys=True)
     sent_thinking = board.thinking
     sent_attempt = board.attempt
     version = board.version
+    yield sse({"type": "snapshot", **snap})
     last_beat = time.monotonic()
-    while board.status == "running" and time.monotonic() - started < max_sec:
+    while (board.status == "running" or board.version != version) and time.monotonic() - started < max_sec:
         version = await board.wait_change(version, timeout=heartbeat)
         current = get_board(task_id)
         if current is not None and current is not board:  # 任务重试换了新看板
             board = current
-            snap = board.snapshot()
-            yield sse({"type": "snapshot", **snap})
+            snap = board.snapshot(tail=snapshot_tail)
             sent_chars, sent_items, sent_attempt = snap["chars"], len(board.items), board.attempt
             sent_steps = json.dumps(board.steps, ensure_ascii=False, sort_keys=True)
+            sent_thinking = board.thinking
             version = board.version
+            yield sse({"type": "snapshot", **snap})
             continue
         if board.attempt != sent_attempt:
             sent_attempt = board.attempt

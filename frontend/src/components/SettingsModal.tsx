@@ -41,7 +41,7 @@ import {
   User,
   X,
 } from 'lucide-react'
-import { ApiError, del, get, patch, post, put, restartHint } from '../lib/api'
+import { ApiError, del, desktopVersion, get, getApiBase, patch, post, put, restartHint } from '../lib/api'
 import { taskTypeLabel } from '../lib/taskLabels'
 import { retryConfirmOf } from '../lib/taskCost'
 import { prettyModel } from '../lib/modelLabels'
@@ -80,8 +80,10 @@ type SectionDef = {
   desktop?: boolean
 }
 
+const localDesktop = Boolean(window.shotfilmDesktop?.getLocalSession) || location.protocol === 'shotfilm:'
 const SECTIONS: SectionDef[] = [
-  { key: 'account', label: '账号与资料', icon: <User size={15} />, keywords: '账号 资料 邮箱 昵称 密码 修改密码 退出登录 管理员 身份' },
+  { key: 'account', label: localDesktop ? '本机工作区' : '账号与资料', icon: localDesktop ? <Monitor size={15} /> : <User size={15} />,
+    keywords: localDesktop ? '本机 工作区 数据 目录 昵称 日志 检查更新' : '账号 资料 邮箱 昵称 密码 修改密码 退出登录 管理员 身份' },
   { key: 'general', label: '常规', icon: <LayoutGrid size={15} />, keywords: '常规 版本 站点 品牌 名称 标语' },
   { key: 'canvas', label: '画布与对齐', icon: <MousePointer2 size={15} />, keywords: '画布 对齐 标签页 清空 自动保存 快捷键' },
   { key: 'models', label: '服务与模型', icon: <Server size={15} />, keywords: '模型 服务 api 渠道 厂商 key 密钥 base url 地址 协议 测试连接 模型清单 火山方舟 百炼 openai 中转 muse 生成方式 演示 当前使用 默认模型 文本模型 图像模型 视频模型 音频模型 comfyui comfy 本地 云端 机器 工作流 8188 队列' },
@@ -109,7 +111,7 @@ type GroupDef = {
 
 const GROUPS: GroupDef[] = [
   { key: 'models', label: '模型服务', icon: <Server size={15} />, members: ['models', 'defaults'] },
-  { key: 'account', label: '账号', icon: <User size={15} />, members: ['account'] },
+  { key: 'account', label: localDesktop ? '本机工作区' : '账号', icon: localDesktop ? <Monitor size={15} /> : <User size={15} />, members: ['account'] },
   { key: 'general', label: '常规', icon: <LayoutGrid size={15} />, members: ['general', 'canvas', 'files'] },
   { key: 'diagnose', label: '错误诊断', icon: <TriangleAlert size={15} />, members: ['diagnose'] },
   { key: 'advanced', label: '高级', icon: <SlidersHorizontal size={15} />, members: ['prompts', 'agent'], tail: true },
@@ -124,7 +126,7 @@ function groupOf(section: SettingsSection): GroupDef {
 const lastMember: Partial<Record<SettingsGroup, SettingsSection>> = {}
 
 const SECTION_DESC: Record<SettingsSection, string> = {
-  account: '你的登录信息与密码',
+  account: localDesktop ? '项目和素材保存在当前电脑，与网页版分开存储。' : '你的登录信息与密码',
   general: '版本信息与站点名称',
   canvas: '画布界面的个人偏好，只保存在这台电脑上',
   defaults: '节点栏偏好与新建节点时的默认参数；在节点上单独选的参数总是优先',
@@ -1007,6 +1009,18 @@ function AccountSection() {
   const [oldPwd, setOldPwd] = useState('')
   const [newPwd, setNewPwd] = useState('')
   const [savingPwd, setSavingPwd] = useState(false)
+  const [checking, setChecking] = useState(false)
+
+  async function checkUpdate() {
+    setChecking(true)
+    try {
+      await window.shotfilmDesktop?.checkForUpdates()
+    } catch {
+      toast.err('暂时无法检查更新，请稍后重试')
+    } finally {
+      setChecking(false)
+    }
+  }
 
   async function savePassword() {
     if (savingPwd) return
@@ -1034,9 +1048,9 @@ function AccountSection() {
   return (
     <>
       <Group title="个人资料">
-        <Row label="邮箱" hint="登录账号，不能修改">
+        {!localDesktop && <Row label="邮箱" hint="登录账号，不能修改">
           <div className="sh-set-input"><input value={user?.email || ''} disabled aria-label="邮箱" /></div>
-        </Row>
+        </Row>}
         <Row label="昵称" hint="显示在协作和任务记录里">
           <AutoInput
             label="昵称"
@@ -1048,11 +1062,26 @@ function AccountSection() {
             }}
           />
         </Row>
-        <Row label="身份">
+        {!localDesktop && <Row label="身份">
           <Badge tone={user?.is_admin ? 'accent' : 'muted'}>{user?.is_admin ? '管理员' : '普通用户'}</Badge>
-        </Row>
+        </Row>}
       </Group>
 
+      {localDesktop ? <Group title="桌面版">
+        <Row label="本机数据" hint="迁移项目时请使用首页的项目包导入和导出功能">
+          <button type="button" className="sh-set-btn" onClick={() => void window.shotfilmDesktop?.openDataFolder?.()}>
+            <FolderOpen size={13} />打开数据目录
+          </button>
+        </Row>
+        <Row label="运行日志" hint="本地服务启动失败时可在这里查看原因">
+          <button type="button" className="sh-set-btn" onClick={() => void window.shotfilmDesktop?.openLogFolder?.()}>查看日志</button>
+        </Row>
+        <Row label={`ShotFilm V${desktopVersion}`} hint="手动检查更新时需要联网">
+          <button type="button" className="sh-set-btn" disabled={checking} onClick={() => void checkUpdate()}>
+            {checking ? <Spin /> : <RefreshCw size={13} />}{checking ? '检查中…' : '检查更新'}
+          </button>
+        </Row>
+      </Group> : <>
       <Group title="修改密码">
         <Row label="原密码">
           <div className="sh-set-input">
@@ -1089,6 +1118,7 @@ function AccountSection() {
           </button>
         </Row>
       </Group>
+      </>}
     </>
   )
 }
@@ -1216,7 +1246,7 @@ function GeneralSection({ isAdmin }: { isAdmin: boolean }) {
   return (
     <>
       <Group title="版本">
-        <Row label="前端版本"><span className="sh-set-mono">V{pkg.version}</span></Row>
+        <Row label={desktopVersion ? '桌面版' : '前端版本'}><span className="sh-set-mono">V{desktopVersion || pkg.version}</span></Row>
         <Row label="后端服务" hint={health && !health.ok ? `连不上后端：${restartHint()}` : undefined}>
           {health === null ? <Spin /> : health.ok ? <Badge tone="ok">运行中{health.version ? ` · V${health.version}` : ''}</Badge> : <Badge tone="bad">未连接</Badge>}
         </Row>
@@ -1805,7 +1835,7 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
     const using = SCENE_ORDER.filter((scene) => {
       const models = usage[scene.key] || []
       const winner = models.find((item) => item.is_winner) || models.find((item) => item.is_default)
-      return winner?.provider_key === providerKey
+      return winner?.provider_key === providerKey && winner.available !== false
     }).map((scene) => scene.label)
     if (using.length) return `正在用于 ${using.join(' · ')}`
     if (vendor.scenes.length) return `有 ${vendor.scenes.map((scene) => SCENE_LABEL[scene]).join(' · ')} 模型`
@@ -2006,6 +2036,8 @@ function ProviderPanel({
   const testing = Boolean(test?.testing)
   const result = test?.result
   const readonly = !isAdmin
+  const automaticCodex = localDesktop && provider.key === 'codex-local'
+    && provider.base_url === `${getApiBase()}/codex-image`
 
   return (
     <div className="sh-set-card">
@@ -2040,6 +2072,11 @@ function ProviderPanel({
         </div>
       ) : null}
       {readonly ? <div className="sh-set-note">渠道是站点级配置，只有管理员能修改。</div> : null}
+      {automaticCodex && <div className="sh-set-note">
+        {provider.has_key
+          ? '地址与密钥由桌面版自动管理。生成时使用本机 Codex 的登录状态和额度。'
+          : '未找到本机 Codex。安装后重新打开 ShotFilm 即可连接。'}
+      </div>}
 
       <div className="sh-set-grid2">
         <Row label="显示名称" stack>
@@ -2047,15 +2084,15 @@ function ProviderPanel({
             validate={(value) => (value ? value.length > 40 ? '名称最多 40 个字' : '' : '名称不能为空')}
             onSave={(value) => upsert({ name: value })} />
         </Row>
-        <Row label="接口地址（Base URL）" stack>
+        {!automaticCodex && <Row label="接口地址（Base URL）" stack>
           <AutoInput label="Base URL" mono value={view.base_url} disabled={readonly} placeholder="https://…/v1"
             validate={(value) => (value ? checkUrl(value) : 'Base URL 不能为空')}
             onSave={(value) => upsert({ base_url: value.replace(/\/+$/, '') })} />
-        </Row>
-        <Row label={provider.protocol === 'muse2api' ? '桥接密钥' : 'API Key'} hint="只存在服务端，不会回传到浏览器" stack>
+        </Row>}
+        {!automaticCodex && <Row label={provider.protocol === 'muse2api' ? '桥接密钥' : 'API Key'} hint="只存在服务端，不会回传到浏览器" stack>
           <SecretInput hasValue={provider.has_key} disabled={readonly} label={provider.protocol === 'muse2api' ? '桥接密钥' : 'API Key'}
             onSave={(value) => upsert({ api_key: value })} />
-        </Row>
+        </Row>}
         <Row label="启用" hint="停用后这条渠道的模型不再出现在选择器里" stack>
           <Toggle label="启用渠道" checked={view.enabled} disabled={readonly}
             onChange={(next) => void track(() => upsert({ enabled: next }), '启用')} />

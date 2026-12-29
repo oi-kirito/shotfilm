@@ -196,14 +196,14 @@ html :is(body:has(.sf-app.sh-shell), body:has(.sh-auth)) :is(.sf-tab, .tb-tab, .
 /* ---------- 4. 等待状态 ---------- */
 /* 4a 骨架屏流光：所有骨架块统一底色，亮带在 ::after 上横扫 */
 html :is(.sf-skel, .sf-skel-line, .tk-sk, .al-ph, .al-card.skeleton .al-media, .al-sk-line, .pc-skeleton .pc-cover, .pc-sk-line,
-  .sh-skel .sh-cover, .sh-skel .sh-card-body i, .sh-analyzing-skel span, .mp-trigger .mp-trigger-skel, .mp-skel-row .mp-sk,
+  .sh-skel .sh-cover, .sh-skel .sh-card-body i, .mp-trigger .mp-trigger-skel, .mp-skel-row .mp-sk,
   .sh-alp-card.is-skeleton .sh-alp-thumb, .sh-alp-card.is-skeleton .sh-alp-meta i) {
   background: var(--skel-base); animation: none; overflow: hidden;
 }
-:where(.sf-skel, .sf-skel-line, .tk-sk, .al-sk-line, .pc-sk-line, .sh-skel .sh-card-body i, .sh-analyzing-skel span,
+:where(.sf-skel, .sf-skel-line, .tk-sk, .al-sk-line, .pc-sk-line, .sh-skel .sh-card-body i,
   .mp-trigger-skel, .mp-sk, .sh-alp-meta i, .sh-skel .sh-cover, .pc-skeleton .pc-cover, .al-card.skeleton .al-media) { position: relative; }
 html :is(.sf-skel, .sf-skel-line, .tk-sk, .al-ph, .al-card.skeleton .al-media, .al-sk-line, .pc-skeleton .pc-cover, .pc-sk-line,
-  .sh-skel .sh-cover, .sh-skel .sh-card-body i, .sh-analyzing-skel span, .mp-trigger .mp-trigger-skel, .mp-skel-row .mp-sk,
+  .sh-skel .sh-cover, .sh-skel .sh-card-body i, .mp-trigger .mp-trigger-skel, .mp-skel-row .mp-sk,
   .sh-alp-card.is-skeleton .sh-alp-thumb, .sh-alp-card.is-skeleton .sh-alp-meta i)::after {
   content: ''; position: absolute; inset: 0; pointer-events: none;
   background: linear-gradient(90deg, transparent 0%, var(--skel-hi) 50%, transparent 100%);

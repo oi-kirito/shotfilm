@@ -32,6 +32,9 @@ def _token_payload(user: User) -> dict:
 
 @router.post("/register", summary="邮箱注册")
 async def register(body: RegisterIn, session: SessionDep) -> dict:
+    settings = get_settings()
+    if settings.desktop_mode:
+        raise HTTPException(status.HTTP_404_NOT_FOUND)
     email = body.email.lower().strip()
     exists = (
         await session.execute(select(User).where(User.email == email))
@@ -39,12 +42,11 @@ async def register(body: RegisterIn, session: SessionDep) -> dict:
     if exists is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "该邮箱已注册")
 
-    settings = get_settings()
     user = User(
         email=email,
         password_hash=hash_password(body.password),
         nickname=(body.nickname or email.split("@")[0])[:32],
-        is_admin=settings.desktop_mode or email in settings.admin_email_list,
+        is_admin=email in settings.admin_email_list,
     )
     session.add(user)
     await session.flush()
@@ -54,7 +56,8 @@ async def register(body: RegisterIn, session: SessionDep) -> dict:
 
 @router.post("/login", summary="账号登录")
 async def login(body: LoginIn, session: SessionDep) -> dict:
-    settings = get_settings()
+    if get_settings().desktop_mode:
+        raise HTTPException(status.HTTP_404_NOT_FOUND)
     email = body.email.lower().strip()
     user = (
         await session.execute(select(User).where(User.email == email))
@@ -63,9 +66,6 @@ async def login(body: LoginIn, session: SessionDep) -> dict:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "账号或密码不正确")
     if not user.is_active:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "账号已停用")
-    if settings.desktop_mode and not user.is_admin:
-        user.is_admin = True
-        await session.flush()
     return _token_payload(user)
 
 

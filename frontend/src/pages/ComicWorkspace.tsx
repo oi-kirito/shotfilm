@@ -24,6 +24,7 @@ import {
 } from '../lib/projectView'
 import { isTerminal } from '../lib/format'
 import { useAsk, useAuth, useToast, type AskOpts } from '../lib/store'
+import { useDesktopClose } from '../lib/useDesktopClose'
 import PromptDraftReview, { readPromptDraft, storePromptDraft } from './comic-workspace/PromptDraftReview'
 import PromptRetryDialog, { isPromptRetry } from './comic-workspace/PromptRetryDialog'
 import PromptAdjustDialog, { readAdjustment, storeAdjustment } from './comic-workspace/PromptAdjustDialog'
@@ -3506,6 +3507,20 @@ function ComicWorkspace() {
   }, [rawText, project?.id, !!script, scriptAnalyzed])
   const draftDirty = !!script && !scriptAnalyzed && (rawText !== draftSavedRef.current || !!draftWriteRef.current?.finishIdea)
   const draftFailed = draftDirty && draftState === 'error'
+  async function saveDraftBeforeLeave() {
+    let pending = draftWriteRef.current
+    if (pending?.text !== rawText || draftFailed) {
+      pending = writeDraft(id, rawText, pending?.finishIdea)
+      watchDraft(pending)
+    }
+    return pending.saved
+  }
+  useDesktopClose(async () => {
+    if (storyEditDirty || pendingShotEdit()) return false
+    if (saveAssetBeforeLeave.current && !await saveAssetBeforeLeave.current()) return false
+    if ((draftDirty || draftState === 'saving') && !await saveDraftBeforeLeave()) return false
+    return !promptDirty || Boolean(await savePrompt(true))
+  })
   async function goBack() {
     if (leaving || pendingShotEdit() || !(await confirmDiscardStoryEdits())) return
     setLeaving(true)
@@ -3513,12 +3528,7 @@ function ComicWorkspace() {
       if (saveAssetBeforeLeave.current && !await saveAssetBeforeLeave.current()) return
       // 返回列表时由 flushDraft 接续保存。画布需要立即读回新稿，已知失败也要在这里重试。
       if (draftFailed || (backToCanvas && (draftDirty || draftState === 'saving'))) {
-        let pending = draftWriteRef.current
-        if (pending?.text !== rawText || draftFailed) {
-          pending = writeDraft(id, rawText, pending?.finishIdea)
-          watchDraft(pending)
-        }
-        if (!await pending.saved) {
+        if (!await saveDraftBeforeLeave()) {
           toast.err('剧本草稿还没保存成功，请重试后再返回')
           return
         }
@@ -5287,15 +5297,13 @@ function ComicWorkspace() {
   )
   const shFootTitle =
     stage === 'script'
-      ? shAnalyzing ? '剧本分析中' : summary ? '分集正文已完成' : '还没有剧本'
+      ? summary ? '分集正文已完成' : '还没有剧本'
       : stage === 'assets'
         ? shRenderPending ? '创作尚未完成' : assets.length > 0 && readyAssets >= assets.length ? '素材已全部生成' : '素材设定'
         : epDetail ? '分镜编辑' : '分镜脚本'
-  const shFootScriptSub = shAnalyzing
-    ? '正在拆分角色、场景、道具和分集，完成后自动刷新。'
-    : summary
-      ? '下一步：给角色、场景、道具出图并选音色'
-      : '输入想法或粘贴原文，点「开始分析」生成故事设定与分集剧本。'
+  const shFootScriptSub = summary
+    ? '下一步：给角色、场景、道具出图并选音色'
+    : '输入想法或粘贴原文，点「开始分析」生成故事设定与分集剧本。'
   const shRoleOf = new Map<string, string>(
     characters.map((c) => [String(c.name ?? ''), String(c.role ?? '')] as [string, string]),
   )
@@ -5801,7 +5809,7 @@ function ComicWorkspace() {
           {/* ============ 阶段 1：剧本分析 ============ */}
           {stage === 'script' && (
             <>
-            <div className={`sf-card sf-mb sh-script-card${!summary ? (shAnalyzing ? ' is-empty' : entryMode ? ' is-entry' : ' is-empty') : ''}`}>
+            <div className={`sf-card sf-mb sh-script-card${shAnalyzing ? ' is-analyzing' : summary ? '' : entryMode ? ' is-entry' : ' is-empty'}`}>
               {summary && !shAnalyzing ? (
                 <div className="sh-script-tabs">
                   <div className="sh-seg">
@@ -5846,7 +5854,7 @@ function ComicWorkspace() {
                 </div>
               ) : null}
               <div className="sh-script-scroll">
-              {summary && scriptTab === 'story' && (
+              {summary && !shAnalyzing && scriptTab === 'story' && (
               <div className="sf-workbench-head sf-mb sf-script-controls">
                 <div className="sf-workbench-main sf-section-title" style={{ margin: 0 }}>
                   <IconWand size={15} />
@@ -5886,20 +5894,18 @@ function ComicWorkspace() {
                   /* 分析通常要一两分钟：步骤条 + 阶段 + 已用时间 + 预计 + 停止（GenerationProgress），别只转圈 */
                   const task = liveTasks.find((t) => t.task_type === 'analyze_script')
                   return (
-                    <div className="sh-analyzing" role="status" aria-live="polite">
-                      <div className="sh-entry-title">正在分析剧本</div>
-                      <div className="sh-entry-sub">完成后自动刷新，可以先离开这个页面，回来接着看进度。</div>
+                    <div className="sh-analyzing">
                       {task ? (
                         <TaskGenProgress
                           className="sh-genp"
                           task={task}
-                          title="AI 正在分析剧本"
+                          title="剧本分析"
                           fallbackStage="正在拆分人物、场景、道具和分集"
                           stopping={stoppingTaskIds.includes(task.id)}
                           onStop={() => void stopTask(task, '分析剧本', '原文框里的剧本会保留。')}
                         />
                       ) : null}
-                      <div className="sh-analyzing-skel" aria-hidden="true"><span /><span /><span /></div>
+                      <div className="sh-entry-sub">离开页面不会中断分析。预览内容会在校验后保存。</div>
                     </div>
                   )
                 })()
@@ -8218,8 +8224,8 @@ function ComicWorkspace() {
 
           </div>
           {/* 底部悬浮条（照 shuo 截图）。分镜编辑页没有底栏：时间线占底部 */}
-          {/* 还没有剧本时不放底栏：下一步本来就点不了，入口在上面的空状态里 */}
-          {(stage === 'video' && (epDetail || !episodes.length)) || (stage === 'script' && !summary && !shRenderPending) ? null : (
+          {/* 大纲先于正文保存，等分析结束再显示下一步，避免底栏挡住预览。 */}
+          {(stage === 'video' && (epDetail || !episodes.length)) || (stage === 'script' && (shAnalyzing || (!summary && !shRenderPending))) ? null : (
           <div className="sf-footerbar sh-footbar">
             <div className="sh-foot-text">
               <div className="t">{stage === 'video' ? (shNoStoryboard ? '还没有分镜' : '分镜脚本已生成') : shFootTitle}</div>

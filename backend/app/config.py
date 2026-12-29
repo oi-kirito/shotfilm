@@ -52,6 +52,10 @@ def resolve_codex_binary(configured: str) -> Path | None:
     root = Path(local) / "OpenAI" / "Codex" / "bin"
     if binary.parent.parent != root or not re.fullmatch(r"[0-9a-f]{16}", binary.parent.name):
         return None
+    return installed_codex_binary(root)
+
+
+def installed_codex_binary(root: Path) -> Path | None:
     versions = (
         path for path in root.glob("*/codex.exe")
         if re.fullmatch(r"[0-9a-f]{16}", path.parent.name) and path.is_file()
@@ -203,7 +207,8 @@ class Settings(BaseSettings):
     admin_bootstrap_emails: str = ""
     # 桌面安装包首次启动创建的本地管理员。账号可以不使用邮箱格式。
     desktop_admin_email: str = "admin"
-    desktop_admin_password: str = secrets.token_urlsafe(32)
+    # Electron 每次启动临时生成，仅随本机进程传递。
+    desktop_session_token: str = ""
     # 本机 MCP 使用独立 API Key；桌面端首次启动自动生成并写入 mcp.json。
     mcp_api_key: str = ""
     mcp_user_email: str = ""

@@ -147,19 +147,28 @@ export default function TaskGenProgress({
      进度框会落后（用户：这里写 9/18 集，铃铛里已经 13/18）。按 id 从全局任务轮询里取最新的一份；取不到就用传进来的。 */
   const feed = useContext(TaskFeedContext)
   const task = feed?.tasks.find((item) => item.id === taskProp.id) ?? taskProp
-  const queued = taskIsQueued(task)
+  const analysis = task.task_type === 'analyze_script'
   const { stage, eta } = splitStageEta(task.stage)
   const started = Date.parse(task.started_at || task.created_at || '')
   const pct = Number(task.progress)
   const steps = stepsForTask(task) || undefined
   const ended = task.status === 'succeeded' || task.status === 'failed' || task.status === 'canceled'
-  const board = useTaskLiveBoard(task.id, !queued && !ended && !stopping)
+  const board = useTaskLiveBoard(task.id, (analysis || !taskIsQueued(task)) && !ended && !stopping, analysis)
+  // 实时输出可能比任务轮询先到。已开始的分析在分块、换集之间也会短暂回到 pending。
+  const queued = taskIsQueued(task) && !(analysis && (board.live || task.started_at))
   const boardSteps = board.live && board.steps.length ? board.steps : undefined
-  const showText = board.live && !!board.text.trim() && !looksLikeJson(board.text)
-    && !(ITEM_TASKS.has(String(task.task_type || '')) && board.items.length > 0)
-  const badge = board.live ? board.attemptLabel || '' : ''
-  const rawStage = stopping ? '正在停止…' : queued ? '排队中，马上开始' : stage || fallbackStage
-  const shownStage = shortRetry(dropSharedFraction(rawStage, badge) || rawStage) || rawStage
+  const active = analysis && boardSteps?.find((step) => step.state === 'doing')
+  const liveStage = active && (
+    active.key === 'read' ? `正在通读原文 ${active.detail || ''}`
+      : active.key === 'script' ? `正在写${active.detail || '分集'}剧本`
+      : fallbackStage
+  )
+  const showText = analysis ? !queued && !stopping && !board.items.length
+    : board.live && !!board.text.trim() && !looksLikeJson(board.text)
+      && !(ITEM_TASKS.has(String(task.task_type || '')) && board.items.length > 0)
+  const badge = board.live && (!active || active.detail !== board.attemptLabel) ? board.attemptLabel : ''
+  const rawStage = stopping ? '正在停止…' : queued ? '排队中，马上开始' : liveStage || stage || fallbackStage
+  const shownStage = analysis ? rawStage : shortRetry(dropSharedFraction(rawStage, badge) || rawStage) || rawStage
   const shownSteps = queued ? undefined : tidySteps(boardSteps || steps, badge, shownStage)
     ?.map((step) => (step.detail ? { ...step, detail: shortRetry(step.detail) } : step))
   return (
@@ -173,10 +182,16 @@ export default function TaskGenProgress({
       text={showText ? board.text : undefined}
       thinking={board.live && board.thinking}
       items={board.live ? board.items : undefined}
-      itemsTitle="已写好的镜头"
-      renderItem={(item, index) => <ShotItem item={item} index={index} />}
-      attemptLabel={board.live ? board.attemptLabel || undefined : undefined}
-      maxTextHeight={compact ? 140 : 220}
+      itemsTitle={analysis ? '分析预览' : '已写好的镜头'}
+      renderItem={(item, index) => analysis ? (
+        <>
+          <div className="sf-genp-item-t">{String(item.title)}</div>
+          {item.body ? <div className="sf-genp-item-b">{String(item.body)}</div> : null}
+        </>
+      ) : <ShotItem item={item} index={index} />}
+      attemptLabel={badge || (analysis && board.text ? `本段 ${board.text.length} 字` : undefined)}
+      placeholder={analysis ? '等待模型返回，分析内容会显示在这里…' : undefined}
+      maxTextHeight={compact ? 140 : analysis ? 340 : 220}
       stage={shownStage}
       stageTitle={rawStage}
       eta={queued || !eta ? undefined : eta.startsWith('比预计慢') ? eta : `这一步${eta}`}

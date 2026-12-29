@@ -1,8 +1,17 @@
 # ShotFilm
 
-**[在线体验](https://mj.kiritoai.cn/)** · 登录后进入创作工作台。
+**[下载 Windows 安装包（x64）](https://github.com/oi-kirito/shotfilm/releases/latest/download/ShotFilm-Setup.exe)** · [免安装 ZIP](https://github.com/oi-kirito/shotfilm/releases/latest/download/ShotFilm-Portable-x64.zip) · [版本说明与校验值](https://github.com/oi-kirito/shotfilm/releases/latest) · [在线体验](https://mj.kiritoai.cn/)
 
 一款由 [oi-kirito](https://github.com/oi-kirito) 独立开发的 AI 影像创作工作台。创作者可以从一段故事开始，拆分剧本和分镜，复用角色、场景与道具设定，逐镜生成视频，最后合成整集短片。
+
+## 在 Windows 上开始使用
+
+选择一种方式即可。桌面版免登录，项目保存在本机。网页版登录后使用，项目与桌面版分开存放。
+
+- **安装版**　下载 `ShotFilm-Setup.exe`，运行后按向导选择安装位置。
+- **免安装版**　完整解压 `ShotFilm-Portable-x64.zip`，打开文件夹中的 `ShotFilm.exe`。升级时先退出旧版，将新版解压到新目录。
+
+首次创作前，在「模型服务」中连接自己的模型。安装包不含服务密钥或调用额度。想先体验剪辑和导出，可以直接导入下面的练习项目。
 
 ## 90 秒上手 ShotFilm
 
@@ -66,7 +75,7 @@ npm.cmd run dev -- --host 127.0.0.1
 ### 3. 可选组件
 
 - 管理端在 `admin` 目录下运行同样的 npm 命令，默认使用 [5174 端口](http://127.0.0.1:5174)。在后端本地环境配置 `ADMIN_BOOTSTRAP_EMAILS` 指定管理员邮箱，重启后端使其生效。
-- 桌面版可通过进程环境变量 `AGNES_API_KEY` 和 `MUSIC_API_KEY` 启用对应渠道的预置配置。留空时跳过。若要使用本地管理员登录，请在首次启动前设置 `DESKTOP_ADMIN_PASSWORD`。
+- 自行构建 Windows 桌面版时，请准备好上面的前端和后端依赖，并将 `ffmpeg`、`ffprobe` 加入 PATH。进入 `desktop` 目录后依次执行 `npm.cmd ci` 和 `npm.cmd run package`。安装包生成在 `desktop/release`。
 - 使用微信小程序前请在 `miniprogram/utils/config.js` 设置自己的 HTTPS 后端地址。
 - 运行端到端测试前请准备独立测试账号并配置 `SHOTFILM_E2E_USER` 和 `SHOTFILM_E2E_PASSWORD`。
 

@@ -6,9 +6,10 @@ from fastapi import Depends, Header, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db import get_session
 from app.models import User, UserApiKey
-from app.security import decode_access_token, hash_api_key
+from app.security import decode_access_token, hash_api_key, safe_equals
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
@@ -36,7 +37,7 @@ async def get_current_user(
     authorization: Annotated[str | None, Header()] = None,
     x_api_key: Annotated[str | None, Header()] = None,
 ) -> User:
-    """支持两种鉴权：Authorization: Bearer <jwt> 或 X-Api-Key: <key>。"""
+    """网页用 JWT，桌面用本次启动的随机凭据，开放 API 用独立的 Key。"""
     # 开放 API 走 X-Api-Key
     if x_api_key:
         user = await _user_from_api_key(session, x_api_key)
@@ -48,6 +49,17 @@ async def get_current_user(
         raise _unauthorized("缺少登录凭证")
 
     token = authorization.split(" ", 1)[1].strip()
+    settings = get_settings()
+    if settings.desktop_mode:
+        if not token or not token.isascii() or not safe_equals(token, settings.desktop_session_token):
+            raise _unauthorized("本机会话已失效，请重新打开 ShotFilm")
+        owner = await session.scalar(
+            select(User).where(User.email == settings.desktop_admin_email.lower().strip())
+        )
+        if not owner or not owner.is_active or not owner.is_admin:
+            raise _unauthorized("本机工作区不可用")
+        return owner
+
     user_id = decode_access_token(token)
     if not user_id:
         raise _unauthorized()

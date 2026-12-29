@@ -3,9 +3,10 @@ import { createRoot } from 'react-dom/client'
 import { BrowserRouter, HashRouter } from 'react-router-dom'
 import App from './App'
 import DesktopSetup from './pages/DesktopSetup'
+import DesktopStartup from './components/DesktopStartup'
 import AppErrorBoundary from './components/AppErrorBoundary'
 import GlobalErrorToasts from './components/GlobalErrorToasts'
-import { getServerAddress, setApiBase } from './lib/api'
+import { getServerAddress, setApiBase, setLocalSession } from './lib/api'
 import { AskProvider, AuthProvider, ToastProvider } from './lib/store'
 import './styles/app.css'
 import './styles/canvas-workspace.css'
@@ -75,7 +76,23 @@ function renderApp() {
 }
 
 async function bootstrap() {
-  if (window.shotfilmDesktop) {
+  // 同源的剧本工坊在 iframe 里加载，Electron 只给顶层窗口注入 preload。
+  if (!window.shotfilmDesktop && window.parent !== window && location.protocol === 'shotfilm:') {
+    window.shotfilmDesktop = window.parent.shotfilmDesktop
+  }
+  if (location.protocol === 'shotfilm:' && !window.shotfilmDesktop?.getLocalSession) {
+    root.render(<DesktopStartup failed onRetry={() => window.location.reload()} />)
+    return
+  }
+  if (window.shotfilmDesktop?.getLocalSession) {
+    root.render(<DesktopStartup />)
+    try {
+      setLocalSession(await window.shotfilmDesktop.getLocalSession())
+    } catch {
+      root.render(<DesktopStartup failed onRetry={() => void bootstrap()} />)
+      return
+    }
+  } else if (window.shotfilmDesktop?.getServerAddress) {
     const saved = await window.shotfilmDesktop.getServerAddress()
     if (!saved) {
       root.render(
@@ -86,7 +103,6 @@ async function bootstrap() {
       return
     }
     setApiBase(saved)
-    window.shotfilmDesktop.setSession({ apiBase: saved, token: localStorage.getItem('sf_token') || '' })
   } else {
     const saved = getServerAddress()
     if (saved) setApiBase(saved)

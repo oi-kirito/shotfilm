@@ -5481,12 +5481,53 @@ def split_text(text: str, size: int, max_chunks: int) -> list[str]:
     return chunks
 
 
+async def _analysis_chat(
+    ctx, client, *, phase: str, model: str, detail: str = "", outline_only: bool = False, **kwargs,
+):
+    """只把当前轮的输出送到看板。写库仍以完整、校验过的模型回复为准。"""
+    board = _board_of(ctx)
+    stream = (
+        getattr(client, "protocol", "") in ("openai", "ark")
+        and model != "gemini-web"
+        and not (model == "codex-text" and getattr(client, "provider_key", None) == "codex-local")
+    )
+    if board:
+        steps = [("read", "通读原文"), ("analyze", "人物与大纲")]
+        if not outline_only:
+            steps.append(("script", "分集正文"))
+        board.set_steps(steps)
+        if phase != "read":
+            board.step("read", "done")
+        if phase == "script":
+            board.step("analyze", "done")
+        board.step(phase, detail=detail)
+        if board.text or not stream:
+            board.new_attempt(detail if stream else "按阶段返回")
+    try:
+        result = await ark_chat(client, model=model, stream=stream, **_board_hooks(ctx), **kwargs)
+    except ArkError as exc:
+        # 只有明确拒绝流式参数才退回原来的同模型请求，超时或已出字时不重复提交。
+        if not stream or exc.status_code not in (400, 422) or (board and board.text):
+            raise
+        if not re.search(
+            r"stream(?:ing)? (?:is )?not supported|(?:does not support|unsupported) stream|不支持流式|流式[^\s，。]{0,6}不支持",
+            exc.raw or str(exc), re.I,
+        ):
+            raise
+        if board:
+            board.new_attempt("按阶段返回")
+        result = await ark_chat(client, model=model, **kwargs)
+    if board and not board.text and result.text and not (result.raw or {}).get("mock"):
+        board.feed(result.text)
+    return result
+
+
 async def condense_chunk(
-    client, model: str, chunk: str, index: int, total: int, limit: int
+    client, model: str, chunk: str, index: int, total: int, limit: int, *, ctx=None
 ) -> str:
     """把一块原文压成剧情要点。一次只压一块 —— 由任务分轮推进，进度可见。"""
-    res = await ark_chat(
-        client,
+    res = await _analysis_chat(
+        ctx, client, phase="read", detail=f"第 {index}/{total} 块",
         model=model,
         messages=[
             {"role": "system", "content": _CONDENSE_SYSTEM},
@@ -6174,7 +6215,8 @@ class ComicAnalyzeScript:
 
     async def run(self, ctx: TaskContext) -> TaskOutcome:
         try:
-            return await self._run(ctx)
+            async with _task_board(ctx, (), title="剧本分析"):
+                return await self._run(ctx)
         except Exception as exc:  # noqa: BLE001
             return TaskOutcome.fail(
                 friendly_error(exc), progress=ctx.task.progress, stage="剧本分析未完成",
@@ -6253,6 +6295,7 @@ class ComicAnalyzeScript:
                         len(parts) + 1,
                         len(chunks),
                         limit,
+                        ctx=ctx,
                     )
                 parts.append(part or "（本块未返回要点）")
                 await _save_progress(session, project.id, parts=parts)
@@ -6311,7 +6354,7 @@ class ComicAnalyzeScript:
         )
         script_system += await _production_rules(ctx, project, "script")
         script_system += _script_mode_rules(project)
-        # 轻语网关的非流式请求等待整份 JSON。短篇先控制大纲与资产描述的篇幅。
+        # 轻语网关的短篇控制大纲与资产描述的篇幅。
         compact_outline = entry.provider_key == "qy" and len(raw_text) <= 12000
         prepared_episodes = (
             _imported_screenplay_episodes(raw_text)
@@ -6341,8 +6384,8 @@ class ComicAnalyzeScript:
             hi=ESTIMATE_CAP if (prepared_episodes or assets_only) else 40,
             done=0, total=1, chars=len(analysis_text),
         ):
-            result = await ark_chat(
-                client,
+            result = await _analysis_chat(
+                ctx, client, phase="analyze", outline_only=bool(prepared_episodes or assets_only),
                 model=entry.upstream_model,
                 messages=[
                     {"role": "system", "content": script_system},
@@ -6368,6 +6411,12 @@ class ComicAnalyzeScript:
         if (result.raw or {}).get("mock"):
             raise HandlerError("剧本分析使用了演示素材，请检查真实文本模型配置后重试")
         data = _loads_json(result.text)
+        # 容错解析可能只捞到截断回复中的一个人物对象，不能用它替换原来的分集。
+        if not prepared_episodes and not assets_only and (
+            not isinstance(data.get("episodes"), list)
+            or not any(isinstance(ep, dict) and ep for ep in data["episodes"])
+        ):
+            raise HandlerError("模型未返回完整分集大纲，已保留原有剧本，请重试")
         if prepared_episodes:
             if not isinstance(data.get("summary"), dict) or not data["summary"].get("one_sentence_story"):
                 raise HandlerError("模型未返回完整剧本摘要，请重试")
@@ -6753,8 +6802,9 @@ class ComicAnalyzeScript:
                 ),
                 lo=ep_lo, hi=ep_lo + ep_span, done=ci - 1, total=len(chunks), chars=len(chunk),
             ):
-                result = await ark_chat(
-                    get_ark_client(entry.provider_key),
+                result = await _analysis_chat(
+                    ctx, get_ark_client(entry.provider_key), phase="script",
+                    detail=f"第 {ep.index}/{len(episodes)} 集" + (f" · 第 {ci}/{len(chunks)} 段" if len(chunks) > 1 else ""),
                     model=entry.upstream_model,
                     messages=[
                         {"role": "system", "content": (

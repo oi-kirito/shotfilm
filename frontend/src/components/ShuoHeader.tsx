@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { CircleUserRound, FolderOpen, LayoutGrid, SlidersHorizontal } from 'lucide-react'
+import { CircleUserRound, FolderOpen, LayoutGrid, Monitor, SlidersHorizontal } from 'lucide-react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../lib/store'
-import { ApiError, get } from '../lib/api'
+import { ApiError, desktopVersion, get } from '../lib/api'
 import { useTaskFeed } from '../lib/useTasks'
 import pkg from '../../package.json'
 import { AI_STATE_EVENT, CANVAS_AGENT_EVENT, WORKSPACE_ASSISTANT_EVENT, type AiStateDetail, type AiToggleDetail } from '../lib/aiAssistant'
@@ -228,7 +228,7 @@ export default function ShuoHeader() {
     <header className="sh-header">
       <div className="sh-left">
         {/* 版本号不再常驻顶栏（设置 → 常规 / 错误诊断里有），悬停 logo 可看 */}
-        <Link to="/projects" className="sh-logo" aria-label="ShotFilm" title={`ShotFilm V${pkg.version} · 回到首页`} onClick={event => {
+        <Link to="/projects" className="sh-logo" aria-label="ShotFilm" title={`ShotFilm V${desktopVersion || pkg.version} · 回到首页`} onClick={event => {
           if (!canvasId || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
           event.preventDefault()
           void leave(() => nav('/projects'))
@@ -268,9 +268,11 @@ export default function ShuoHeader() {
         </div>
         {/* 任务中心：点铃铛弹出面板（进行中 / 失败 / 已完成），不再跳转页面 */}
         <TaskBell feed={feed} />
-        <button type="button" className="sh-member" aria-label="账号" title={user?.nickname ? `账号 · ${user.nickname}` : '账号与资料'}
+        <button type="button" className="sh-member" aria-label={desktopVersion ? '本机工作区' : '账号'}
+          title={desktopVersion ? '本机工作区 · 数据与设置' : user?.nickname ? `账号 · ${user.nickname}` : '账号与资料'}
           onClick={() => openSettings('account')}>
-          <CircleUserRound size={15} aria-hidden /><span>账号</span>
+          {desktopVersion ? <><Monitor size={15} aria-hidden /><span>本机</span></>
+            : <><CircleUserRound size={15} aria-hidden /><span>账号</span></>}
         </button>
       </div>
     </header>

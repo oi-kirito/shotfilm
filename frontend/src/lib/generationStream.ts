@@ -136,6 +136,10 @@ export class JsonArrayItems {
     return this.stateName
   }
 
+  get pendingObject(): string {
+    return this.objStart < 0 ? '' : this.buf.slice(this.objStart)
+  }
+
   feed(chunk: string): GenItem[] {
     this.buf += chunk || ''
     const found: GenItem[] = []
@@ -222,6 +226,52 @@ export function partialStringValue(text: string, key: string): string | null {
     i++
   }
   return out
+}
+
+/** 看板只负责预览，最终结果以服务端校验、保存后的剧本为准。 */
+export function analysisPreview(raw: string, phase: string) {
+  const items: { title: string; body: string }[] = []
+  if (phase === 'read') return { text: /^\s*(?:```json|\{")/.test(raw) ? '' : raw, items }
+  if (phase === 'script') return { text: partialStringValue(raw, 'script') ?? '', items }
+  if (phase !== 'analyze' || !raw) return { text: '', items }
+
+  // 分集也有 title，不能用它覆盖剧名。
+  const header = raw.split(/"episodes"\s*:\s*\[/, 1)[0]
+  const field = (key: string) => partialStringValue(header, key)?.trim() || ''
+  const title = field('title')
+  const summary = [
+    field('story_type') || field('genre'),
+    field('one_sentence_story') || field('logline'),
+    field('core_hooks'), field('episode_plan_note'),
+  ].filter(Boolean).join('\n')
+  if (title || summary) items.push({ title: title || '故事梗概', body: summary })
+
+  for (const [key, label, bodyKey] of [
+    ['characters', '角色', 'bio'], ['scenes', '场景', 'description'],
+    ['props', '道具', 'description'], ['episodes', '分集', 'synopsis'],
+  ] as const) {
+    const array = new JsonArrayItems(key)
+    const entries = array.feed(raw)
+    const pending = array.pendingObject
+    const nameKey = key === 'episodes' ? 'title' : 'name'
+    // 当前对象还没闭合，也可以先读出写到一半的名称和正文。
+    if (pending) entries.push({
+      index: /"index"\s*:\s*(\d+)/.exec(pending)?.[1],
+      [nameKey]: partialStringValue(pending, nameKey),
+      [bodyKey]: partialStringValue(pending, bodyKey),
+      appearance: partialStringValue(pending, 'appearance'),
+    })
+    entries.forEach((entry, i) => {
+      const name = entry[nameKey]
+      const body = [entry[bodyKey], entry.appearance]
+        .filter((value) => typeof value === 'string' && value.trim()).join('\n')
+      const hasName = typeof name === 'string' && name.trim()
+      if (!hasName && !body) return
+      const tag = key === 'episodes' ? `第 ${Number(entry.index) || i + 1} 集` : label
+      items.push({ title: hasName ? `${tag} · ${name}` : tag, body })
+    })
+  }
+  return { text: '', items }
 }
 
 /* ---------------------------------------------------------------- SSE 解析 */

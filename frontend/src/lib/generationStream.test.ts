@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   JsonArrayItems, ThinkFilter, applyStep, comfyProgressView, comfySegmentLabel, friendlyComfyStage,
-  parseSseBuffer, partialStringValue, stepsForTask, streamPost, stripThinking, subscribeTaskLive,
+  analysisPreview, parseSseBuffer, partialStringValue, stepsForTask, streamPost, stripThinking, subscribeTaskLive,
 } from './generationStream'
 import type { Task } from './types'
 
@@ -19,6 +19,27 @@ describe('思考内容不显示', () => {
   it('没闭合的思考到最后也不放出', () => {
     expect(stripThinking('正文<think>想一半')).toBe('正文')
     expect(stripThinking('<think>a</think>\nB')).toBe('B')
+  })
+})
+
+describe('剧本分析实时预览', () => {
+  it('半截角色、场景、道具和分集只展示可读字段，补齐后不重复', () => {
+    const start = '{"title":"夜班","summary":{"one_sentence_story":"等一班车。"},"characters":[{"name":"程一","bio":"等车'
+    expect(analysisPreview(start, 'analyze').items.at(-1)).toEqual({ title: '角色 · 程一', body: '等车' })
+    const rest = '的人","aliases":["司机"]}],"scenes":[{"name":"站台"}],"props":[{"name":"车票"}],"episodes":[{"index":2,"title":"路口","synopsis":"灯灭'
+    const preview = analysisPreview(start + rest, 'analyze')
+    expect(preview.items.map(row => row.title)).toEqual(['夜班', '角色 · 程一', '场景 · 站台', '道具 · 车票', '第 2 集 · 路口'])
+    expect(preview.items[0].body).toContain('等一班车。')
+    expect(preview.items.at(-1)?.body).toBe('灯灭')
+    expect(preview.text).toBe('')
+  })
+  it('逐集正文解码换行、引号和分段转义，绝不把 JSON 或未知字段直接放进预览', () => {
+    const raw = '{"script":"甲：\\"走\\"\\n\\u4e'
+    expect(analysisPreview(raw, 'script').text).toBe('甲："走"\n')
+    expect(analysisPreview(raw + '59"}', 'script').text).toBe('甲："走"\n乙')
+    expect(analysisPreview('{"source":"原文定位","reasoning":"隐藏"}', 'analyze')).toEqual({ text: '', items: [] })
+    expect(analysisPreview('["中途的 JSON', '').text).toBe('')
+    expect(analysisPreview('车停在桥上。', 'read').text).toBe('车停在桥上。')
   })
 })
 

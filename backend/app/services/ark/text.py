@@ -70,7 +70,13 @@ async def chat(
     if max_tokens:
         body["max_tokens"] = max_tokens
     muse = getattr(client, "protocol", "") == "muse2api"
-    if json_mode and muse:
+    gemini_web = model == "gemini-web"
+    if gemini_web:
+        # 网页桥接只接受非流式聊天，包括通常会开启直播进度的剧本任务。
+        stream = False
+        timeout_sec = max(timeout_sec or 0, 300)
+    web_json = json_mode and (muse or gemini_web)
+    if web_json:
         # The web bridge accepts response_format but does not enforce it.
         body["messages"] = [
             *messages,
@@ -81,7 +87,7 @@ async def chat(
         ]
     elif json_mode:
         body["response_format"] = {"type": "json_object"}
-    if disable_thinking and not muse:
+    if disable_thinking and not (muse or gemini_web):
         # 关思考的字段两家不一样，写错一边等于没关 —— 实测 Agnes 这类 OpenAI 兼容
         # 渠道收到 thinking:{type:disabled} 仍会 reasoning（4096 预算里烧掉 3578，
         # 结构化 JSON 被截断报「不是合法 JSON」）；要发 chat_template_kwargs 才真关。
@@ -93,7 +99,7 @@ async def chat(
         else:
             body["thinking"] = {"type": "disabled"}
 
-    for attempt in range(2 if muse and json_mode else 1):
+    for attempt in range(2 if web_json else 1):
         # Split storyboard requests can arrive concurrently. Queue before starting the HTTP timer.
         async with (_codex_text_queue if codex_local else nullcontext()):
             if stream and getattr(client, "protocol", "") in ("openai", "ark"):
@@ -102,7 +108,7 @@ async def chat(
                 ) if value is not None}
                 data = await client.stream_chat(body, read_sec=timeout_sec, **hooks)
             else:
-                request_options = {"retry_on_timeout": False} if codex_local else {}
+                request_options = {"retry_on_timeout": False} if codex_local or gemini_web else {}
                 data = await client.request(
                     "POST", "/chat/completions", json_body=body, read_sec=timeout_sec, **request_options
                 )
@@ -110,7 +116,7 @@ async def chat(
         if not choices or not isinstance(choices[0], dict):
             raise ArkError("上游未返回任何内容")
         content = (choices[0].get("message") or {}).get("content") or ""
-        if muse and json_mode:
+        if web_json:
             candidate = content.strip()
             if candidate.startswith("```"):
                 candidate = "\n".join(candidate.splitlines()[1:]).removesuffix("```").strip()
@@ -120,7 +126,8 @@ async def chat(
                     raise ValueError("JSON根节点必须是对象或数组")
             except (ValueError, TypeError):
                 if attempt:
-                    raise ArkError("Muse 连续两次未返回完整合法JSON，未写入生成结果，请重试或更换文本模型")
+                    source = "Gemini" if gemini_web else "Muse"
+                    raise ArkError(f"{source} 连续两次未返回完整合法JSON，未写入生成结果，请重试或更换文本模型")
                 body["messages"] = [
                     *body["messages"],
                     {"role": "assistant", "content": content},

@@ -27,8 +27,11 @@ try {
     --specpath build `
     --paths . `
     --add-data "$backendDir\app\data;app\data" `
+    --add-data "$backendDir\workflows\h3-seetacloud\u00-prompt-optimizer.api.json;workflows\h3-seetacloud" `
+    --add-data "$backendDir\workflows\h3-seetacloud\u02-first-last-frame.api.json;workflows\h3-seetacloud" `
     --collect-all uvicorn `
     --collect-all edge_tts `
+    --exclude-module imageio_ffmpeg `
     --hidden-import aiosqlite `
     --hidden-import app.mcp_server `
     --hidden-import sqlalchemy.dialects.sqlite.aiosqlite `
@@ -44,6 +47,11 @@ $binDir = Join-Path $desktopDir 'resources\bin'
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
 function Copy-Tool([string]$Name) {
+  $destination = Join-Path $binDir "$Name.exe"
+  if (Test-Path -LiteralPath $destination -PathType Leaf) {
+    & $destination -version | Out-Null
+    if ($LASTEXITCODE -eq 0) { return }
+  }
   $item = Get-Item -LiteralPath (Get-Command $Name -ErrorAction Stop).Source
   $source = $item.FullName
   if ($item.LinkTarget) {
@@ -53,7 +61,7 @@ function Copy-Tool([string]$Name) {
       Join-Path $item.DirectoryName $item.LinkTarget
     }
   }
-  Copy-Item -LiteralPath $source -Destination (Join-Path $binDir "$Name.exe") -Force
+  Copy-Item -LiteralPath $source -Destination $destination -Force
 }
 
 Copy-Tool 'ffmpeg'

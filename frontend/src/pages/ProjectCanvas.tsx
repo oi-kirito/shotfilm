@@ -42,6 +42,7 @@ import { ffmpegBlockReason, ffmpegMessageText, useCapabilities } from '../lib/ca
 import { nextStepLine, taskFailureOf, useTaskFailure } from '../lib/taskFailure'
 import { useTabTitleNotice } from './comic-workspace/useTabTitleNotice'
 import { IdeateLive, ideateStory } from './comic-workspace/ideateStream'
+import { useTaskLiveBoard } from './comic-workspace/useTaskLiveBoard'
 import { openSettings, REFRESH_MODELS_EVENT } from '../lib/settingsEvents'
 import { TASK_CENTER_EVENT } from '../components/TaskBell'
 import { SIZE_BY_MODEL_HINT, SIZE_BY_MODEL_LABEL, tierPixels, useImageSizePixels, useSizeDecidedByModel } from '../lib/modelSizePolicy'
@@ -74,6 +75,7 @@ import {
   videoUrl,
 } from '../lib/api'
 import { useAsk, useAuth, useToast, type AskOpts } from '../lib/store'
+import { useDesktopClose } from '../lib/useDesktopClose'
 import { retryConfirmOf, taskRetryCost, type TaskCostInput } from '../lib/taskCost'
 import Lightbox from '../components/Lightbox'
 import ModelPicker, { type ModelReadiness } from '../components/ModelPicker'
@@ -10336,6 +10338,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
   const [agentProgress, setAgentProgress] = useState('')
   /* 画布导演流式写剧本时边写边显示的正文（不存进对话历史），以及停止按钮的说法 */
   const [agentLiveText, setAgentLiveText] = useState('')
+  const [agentAnalysisId, setAgentAnalysisId] = useState<string>()
   const [agentWritingStory, setAgentWritingStory] = useState(false)
   const [agentMessages, setAgentMessages] = useState<AgentMessage[]>(() =>
     loadAgentMessages(id),
@@ -11384,6 +11387,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       setSavingBeforeLeave(false)
     }
   }, [toast, flushPromptEdits])
+  useDesktopClose(flushCanvas)
 
   async function resolveConflict(overwrite: boolean) {
     try {
@@ -16606,14 +16610,23 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     setWorkshopDrawer({
       projectId,
       title: String(card?.data.script_title || (projectId === id ? project?.title : '') || '剧本工坊'),
-      src: `/comic/${projectId}?${query}`,
+      src: `${window.shotfilmDesktop ? '/index.html#' : ''}/comic/${projectId}?${query}`,
     })
   }
 
-  async function closeWorkshopDrawer() {
+  async function closeWorkshopDrawer(openInWorkspace = false) {
     const projectId = workshopDrawer?.projectId
+    if (!projectId) return false
+    // 直接移除 iframe 不会触发工坊内的 React 卸载保存。
+    if (window.shotfilmDesktop?.flushEditors && !await window.shotfilmDesktop.flushEditors()) {
+      toast.warn('还有修改未保存，请检查剧本和画布后重试')
+      return false
+    }
     setWorkshopDrawer(null)
-    if (!projectId) return
+    if (openInWorkspace) {
+      nav(`/comic/${projectId}`)
+      return true
+    }
     try {
       if (projectId === id) await refreshHostWorkshop()
       else await refreshWorkshops([projectId])
@@ -16622,6 +16635,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     } catch (error) {
       toast.err((error as Error).message)
     }
+    return true
   }
 
   /* 内嵌工作台发来的消息：关闭 / 把某一集分镜放上画布 */
@@ -16631,7 +16645,9 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     else if (message.type === 'import-episode' && message.projectId && message.episodeId) {
       const projectId: string = message.projectId
       const episodeId: string = message.episodeId
-      void closeWorkshopDrawer().then(() => importEpisodeToCanvas(episodeId, projectId))
+      void closeWorkshopDrawer().then(closed => {
+        if (closed) void importEpisodeToCanvas(episodeId, projectId)
+      })
     }
   }
   useEffect(() => {
@@ -16699,6 +16715,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     }
     setNodes((current) => [...current.map((node) => (node.selected ? { ...node, selected: false } : node)), card])
     setSelectedId(nodeId)
+    if (spot.x !== position.x || spot.y !== position.y) positionCanvasNode(nodeId)
     window.setTimeout(() => void refreshWorkshops([target.id]), 30)
     return true
   }
@@ -17281,9 +17298,10 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       episode_count: action.episode_count,
       model_str: textModel,
     })
+    setAgentAnalysisId(analyzed.task.id)
     const analysis = await waitForTask(analyzed.task.id, (task) => {
       setAgentProgress(task.stage || '正在分析剧本')
-    })
+    }).finally(() => setAgentAnalysisId(undefined))
     await loadCanvas()
 
     if (action.generate_assets !== false) {
@@ -19040,6 +19058,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
             busy={agentBusy}
             busyText={agentProgress}
             liveText={agentLiveText}
+            analysisTaskId={agentAnalysisId}
             stopText={agentWritingStory ? '停止写剧本' : undefined}
             selectedNodeLabel={selected ? selected.data.label || TYPE_LABEL[selected.data.nodeType] : selectedNodeIds.length ? `所选 ${selectedNodeIds.length} 个节点` : undefined}
             referencesSelectedNode={Boolean(agentReferenceNodeIds.length)}
@@ -19089,7 +19108,9 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
               <b>{workshopDrawer.title}</b>
               <span className="hint">在这里改剧本、素材和分镜，关闭后画布自动同步</span>
               <span className="sf-grow" />
-              <button type="button" onClick={() => window.open(`/comic/${workshopDrawer.projectId}`, '_blank')}>新窗口打开</button>
+              {window.shotfilmDesktop
+                ? <button type="button" onClick={() => void closeWorkshopDrawer(true)}>在工作台打开</button>
+                : <button type="button" onClick={() => window.open(`/comic/${workshopDrawer.projectId}`, '_blank')}>新窗口打开</button>}
               <button type="button" className="x" aria-label="关闭剧本工坊" title="关闭（Esc）" onClick={() => void closeWorkshopDrawer()}>✕</button>
             </header>
             <iframe title="剧本工坊" src={workshopDrawer.src} />
@@ -19332,7 +19353,8 @@ export function CanvasAgentPanel({
   input,
   busy,
   busyText,
-  liveText,
+  liveText: storyText,
+  analysisTaskId,
   stopText,
   selectedNodeLabel,
   referencesSelectedNode,
@@ -19352,6 +19374,7 @@ export function CanvasAgentPanel({
   busyText: string
   /** 流式写剧本时边写边显示的正文 */
   liveText?: string
+  analysisTaskId?: string
   /** 停止按钮的说法（默认「停止等待」） */
   stopText?: string
   selectedNodeLabel?: string
@@ -19372,6 +19395,10 @@ export function CanvasAgentPanel({
   const composingRef = useRef(false)
   const visibleMessages = messages.filter((message) => message.id !== AGENT_WELCOME.id)
   const showEmpty = !visibleMessages.length && !busy
+  const analysis = useTaskLiveBoard(analysisTaskId, busy && !!analysisTaskId, true)
+  const liveText = analysisTaskId
+    ? analysis.text || analysis.items.map((row) => [row.title, row.body].filter(Boolean).join('\n')).join('\n\n')
+    : storyText
 
   useEffect(() => {
     const list = listRef.current

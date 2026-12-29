@@ -6,8 +6,8 @@
    - 收到 end（看板关了）但任务还在跑：2.5 秒后重新订阅（一键成片里拆完镜还会开写稿的新看板）；
    - 订阅出错：退避重试（3 → 6 → 12 → 24 → 30 秒），期间退回轮询显示。 */
 
-import { useEffect, useRef, useState } from 'react'
-import { subscribeTaskLive, taskStreamMissing, type GenItem, type GenStep } from '../../lib/generationStream'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { analysisPreview, subscribeTaskLive, taskStreamMissing, type GenItem, type GenStep } from '../../lib/generationStream'
 
 export type TaskLiveBoard = {
   /** 收到过看板快照：true 时用下面这些内容；false 时调用方按任务自身的 stage / progress 显示 */
@@ -24,14 +24,14 @@ const MISSING_COOLDOWN_MS = 60_000
 const ABSENT_RETRY_MS = 6_000
 const END_RETRY_MS = 2_500
 
-export function useTaskLiveBoard(taskId: string | null | undefined, enabled: boolean): TaskLiveBoard {
-  const [board, setBoard] = useState<TaskLiveBoard>(EMPTY)
+export function useTaskLiveBoard(taskId: string | null | undefined, enabled: boolean, analysis = false): TaskLiveBoard {
+  const [current, setCurrent] = useState({ taskId, board: EMPTY })
   const liveRef = useRef<TaskLiveBoard>(EMPTY)
 
   useEffect(() => {
     if (!taskId || !enabled) {
       liveRef.current = EMPTY
-      setBoard(EMPTY)
+      setCurrent({ taskId, board: EMPTY })
       return
     }
     let stopped = false
@@ -43,7 +43,7 @@ export function useTaskLiveBoard(taskId: string | null | undefined, enabled: boo
     /* 一帧最多刷新一次：长文本打字机效果也不卡 */
     const flush = () => {
       frame = null
-      if (!stopped) setBoard(liveRef.current)
+      if (!stopped) setCurrent({ taskId, board: liveRef.current })
     }
     const commit = (patch: Partial<TaskLiveBoard>, immediate = false) => {
       liveRef.current = { ...liveRef.current, ...patch }
@@ -84,7 +84,7 @@ export function useTaskLiveBoard(taskId: string | null | undefined, enabled: boo
           onSteps: (steps) => commit({ steps }),
           onStep: () => undefined,
           onItem: (item) => commit({ items: [...liveRef.current.items, item] }),
-          onAttempt: (label) => commit({ text: '', items: [], attemptLabel: label }),
+          onAttempt: (label) => commit({ text: '', items: [], thinking: false, attemptLabel: label }),
         }, c.signal)
         if (stopped) return
         failures = 0
@@ -96,7 +96,8 @@ export function useTaskLiveBoard(taskId: string | null | undefined, enabled: boo
         }
         /* end 或连接断开：任务多半还在跑（effect 还在就说明调用方认为它没结束），稍后重新订阅 */
         commit({ thinking: false }, true)
-        later(END_RETRY_MS)
+        // 剧本分析每个分块、每集都重新开看板，及时接上下一个快照。
+        later(analysis ? 800 : END_RETRY_MS)
       } catch {
         if (stopped) return
         failures += 1
@@ -115,7 +116,12 @@ export function useTaskLiveBoard(taskId: string | null | undefined, enabled: boo
       if (frame !== null) window.cancelAnimationFrame(frame)
       liveRef.current = EMPTY
     }
-  }, [taskId, enabled])
+  }, [taskId, enabled, analysis])
 
-  return board
+  const board = current.taskId === taskId && enabled ? current.board : EMPTY
+  return useMemo(() => {
+    if (!analysis || !board.live) return board
+    const phase = [...board.steps].reverse().find((step) => step.state !== 'todo' && step.state !== 'skipped')
+    return { ...board, ...analysisPreview(board.text, phase?.key ?? '') }
+  }, [analysis, board])
 }

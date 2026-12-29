@@ -20,6 +20,7 @@ import ShuoHeader from './components/ShuoHeader'
 import { SettingsModalHost } from './components/SettingsModal'
 import AppErrorBoundary from './components/AppErrorBoundary'
 import BackendReconnectBar from './components/BackendReconnectBar'
+import DesktopStartup from './components/DesktopStartup'
 import { getToken, subscribeBackendDown } from './lib/api'
 
 const ProjectCanvas = lazy(() => import('./pages/ProjectCanvas'))
@@ -205,6 +206,9 @@ export default function App() {
     })
   }, [user, refresh])
 
+  if (window.shotfilmDesktop?.getLocalSession && !user) {
+    return <DesktopStartup failed={ready} onRetry={() => window.location.reload()} />
+  }
   if (!ready) {
     return (
       <>

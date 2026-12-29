@@ -70,3 +70,21 @@ it('preserves reading position until the user returns to the bottom', () => {
   view.rerender(<CanvasAgentPanel {...callbacks} busy busyText="正在整理节点" />)
   expect(list.scrollTop).toBe(1000)
 })
+
+it('shows the live analysis in the assistant without keeping raw JSON in the conversation', async () => {
+  const snapshot = {
+    type: 'snapshot', steps: [{ key: 'script', label: '分集正文', state: 'doing' }],
+    text: '{"script":"小禾把票递给程一。',
+  }
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(`data: ${JSON.stringify(snapshot)}\n\n`))
+  try {
+    const callbacks = props()
+    const view = render(<CanvasAgentPanel {...callbacks} busy analysisTaskId="script-task" />)
+    await screen.findByText('小禾把票递给程一。')
+    expect(view.container.textContent).not.toContain('"script"')
+    view.rerender(<CanvasAgentPanel {...callbacks} />)
+    expect(screen.queryByText('小禾把票递给程一。')).toBeNull()
+  } finally {
+    fetch.mockRestore()
+  }
+})

@@ -1,8 +1,23 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
+const editors = new Set()
+async function flushEditors() {
+  const results = await Promise.allSettled([...editors].map(async (save) => save()))
+  return results.every((r) => r.status === 'fulfilled' && r.value === true)
+}
+ipcRenderer.on('workspace:save', async (_event, id) => {
+  ipcRenderer.send('workspace:saved', id, await flushEditors())
+})
+
 contextBridge.exposeInMainWorld('shotfilmDesktop', {
-  getServerAddress: () => ipcRenderer.invoke('settings:get-server'),
-  setServerAddress: (value) => ipcRenderer.invoke('settings:set-server', value),
+  getLocalSession: () => ipcRenderer.invoke('workspace:open'),
+  openLogFolder: () => ipcRenderer.invoke('workspace:logs'),
+  openDataFolder: () => ipcRenderer.invoke('workspace:data'),
+  flushEditors,
+  beforeClose: (save) => {
+    editors.add(save)
+    return () => editors.delete(save)
+  },
   getVersion: () => ipcRenderer.invoke('app:get-version'),
   saveDownload: (request) => ipcRenderer.invoke('files:save-download', request),
   getUpdateConfig: () => ipcRenderer.invoke('updates:get-config'),
@@ -16,8 +31,6 @@ contextBridge.exposeInMainWorld('shotfilmDesktop', {
     ipcRenderer.on('updates:event', handler)
     return () => ipcRenderer.removeListener('updates:event', handler)
   },
-  setSession: (session) => ipcRenderer.send('session:update', session),
-  readLegacyProviders: () => ipcRenderer.invoke('settings:read-legacy-providers'),
   getMcpInfo: () => ipcRenderer.invoke('mcp:get-info'),
   copyMcpConfig: (format) => ipcRenderer.invoke('mcp:copy-config', format),
   onComfyLog: (listener) => {

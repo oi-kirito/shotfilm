@@ -3,9 +3,14 @@ export {}
 declare global {
   interface Window {
     shotfilmDesktop?: {
-      getServerAddress: () => Promise<string>
-      setServerAddress: (value: string) => Promise<void>
-      setSession: (session: { apiBase: string; token: string }) => void
+      getLocalSession?: () => Promise<{ apiBase: string; token: string; version: string }>
+      openLogFolder?: () => Promise<string>
+      openDataFolder?: () => Promise<string>
+      flushEditors?: () => Promise<boolean>
+      beforeClose?: (save: () => Promise<boolean>) => () => void
+      getServerAddress?: () => Promise<string>
+      setServerAddress?: (value: string) => Promise<void>
+      setSession?: (session: { apiBase: string; token: string }) => void
       getVersion: () => Promise<string>
       saveDownload?: (request: { url: string; filename: string; token: string; apiBase: string }) =>
         Promise<{ canceled: boolean; filePath?: string }>
@@ -29,7 +34,6 @@ declare global {
       installUpdate: () => Promise<boolean>
       onUpdateEvent: (listener: (state: DesktopUpdateState) => void) => () => void
       onComfyLog: (listener: (line: string) => void) => () => void
-      readLegacyProviders?: () => Promise<LegacyProviderImport>
       getMcpInfo?: () => Promise<{
         command: string
         args: string[]
@@ -47,26 +51,4 @@ export type DesktopUpdateState = {
   notes?: string
   percent?: number
   message?: string
-}
-
-export type LegacyModel = {
-  scene: 'text_generation' | 'image_generation' | 'video_generation'
-  upstream_model: string
-  display_name: string
-}
-
-export type LegacyProvider = {
-  key: string
-  name: string
-  base_url: string
-  protocol: string
-  enabled: boolean
-  api_key: string
-  models: LegacyModel[]
-}
-
-export type LegacyProviderImport = {
-  found: boolean
-  providers: LegacyProvider[]
-  source: string
 }

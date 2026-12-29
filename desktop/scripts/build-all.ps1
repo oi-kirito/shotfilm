@@ -31,14 +31,9 @@ try {
     throw "Electron packaging failed (exit $packagingExitCode). Details: $packagingLog"
   }
 
-  $updateConfig = Join-Path $desktopDir 'release\win-unpacked\resources\app-update.yml'
-  if (-not (Test-Path -LiteralPath $updateConfig)) {
-    throw 'Packaging did not include resources\app-update.yml.'
-  }
-  $updateConfigText = Get-Content -LiteralPath $updateConfig -Raw
-  if ($updateConfigText -notmatch 'provider:\s*generic' -or
-      $updateConfigText -notmatch 'shotfilm/stable/') {
-    throw 'Packaged app-update.yml has an unexpected update source.'
+  $installer = Join-Path $desktopDir 'release\ShotFilm-Setup.exe'
+  if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+    throw 'Packaging did not produce ShotFilm-Setup.exe.'
   }
 } finally {
   Pop-Location

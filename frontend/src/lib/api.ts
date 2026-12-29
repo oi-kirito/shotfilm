@@ -7,6 +7,7 @@ const SERVER_KEY = 'sf_server'
 let token: string = globalThis.localStorage?.getItem(TOKEN_KEY) || ''
 let onUnauthorized: (() => void) | null = null
 let apiBase = DEFAULT_BASE
+export let desktopVersion = ''
 
 function normalizeApiBase(value: string) {
   const trimmed = value.trim().replace(/\/+$/, '')
@@ -17,12 +18,23 @@ function normalizeApiBase(value: string) {
 export function setApiBase(value: string | null | undefined) {
   if (!value) {
     apiBase = DEFAULT_BASE
-    window.shotfilmDesktop?.setSession({ apiBase, token })
+    window.shotfilmDesktop?.setSession?.({ apiBase, token })
     return
   }
   apiBase = normalizeApiBase(value)
   localStorage.setItem(SERVER_KEY, value.trim())
-  window.shotfilmDesktop?.setSession({ apiBase, token })
+  window.shotfilmDesktop?.setSession?.({ apiBase, token })
+}
+
+/** 桌面版端口和凭据随进程变化，不能沿用旧地址，也不将凭据写入浏览器存储。 */
+export function setLocalSession(session: { apiBase: string; token: string; version: string }) {
+  apiBase = normalizeApiBase(session.apiBase)
+  token = session.token
+  desktopVersion = session.version
+  if (location.protocol === 'shotfilm:') {
+    localStorage.removeItem(TOKEN_KEY)
+    localStorage.removeItem(SERVER_KEY)
+  }
 }
 
 export function getApiBase() {
@@ -66,9 +78,10 @@ export function getToken() {
 
 export function setToken(next: string | null) {
   token = next || ''
+  if (window.shotfilmDesktop?.getLocalSession) return
   if (token) localStorage.setItem(TOKEN_KEY, token)
   else localStorage.removeItem(TOKEN_KEY)
-  window.shotfilmDesktop?.setSession({ apiBase, token })
+  window.shotfilmDesktop?.setSession?.({ apiBase, token })
 }
 
 export function setUnauthorizedHandler(fn: () => void) {
@@ -365,7 +378,8 @@ function normalizeDetail(detail: unknown, fallback: string): string {
 
 async function requestOnce<T>(path: string, opts: Options, method: string, timeoutMs: number): Promise<T> {
   const { body, query, signal } = opts
-  const requestToken = token
+  const url = buildUrl(path, query)
+  const requestToken = desktopVersion && new URL(url).origin !== serverOrigin() ? '' : token
   const headers: Record<string, string> = {}
   if (requestToken) headers.Authorization = `Bearer ${requestToken}`
   let payload: BodyInit | undefined
@@ -409,7 +423,7 @@ async function requestOnce<T>(path: string, opts: Options, method: string, timeo
 
   let res: Response
   try {
-    res = await fetch(buildUrl(path, query), {
+    res = await fetch(url, {
       method: opts.method || 'GET',
       headers,
       body: payload,

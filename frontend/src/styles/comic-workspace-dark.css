@@ -1030,15 +1030,23 @@ html.sh-wa-push .sh-ws .sh-wa-entry { display: none; }
 .sh-entry-model-label { flex: none; font-size: 12px; color: #9a9aa6; white-space: nowrap; }
 .sh-ws .sf-card.sh-script-card.is-entry { margin-top: clamp(8px, 4vh, 48px); }
 /* 剧本分析中：阶段文案 + 平滑进度条 + 骨架行 */
+.sh-ws .sf-card.sh-script-card.is-analyzing {
+  max-width: 820px; height: auto; min-height: 0; margin-top: clamp(4px, 4vh, 48px);
+  padding: 0; background: none; border: 0; box-shadow: none;
+}
+.is-analyzing .sh-script-scroll { padding: 0; margin: 0; }
 .sh-analyzing { display: flex; flex-direction: column; align-items: center; gap: 10px; animation: sh-entry-in var(--dur-slow) var(--ease-out); }
+.sh-analyzing .sh-genp { width: 100%; padding: clamp(14px, 2vw, 24px); gap: 14px; }
+.sh-analyzing .sf-genp-title { font-size: 17px; }
+.sh-analyzing .sf-genp-items ol, .sh-analyzing .sf-genp-text {
+  height: clamp(142px, 100vh - 475px, 340px); max-height: 340px; scrollbar-width: thin; overscroll-behavior: contain;
+}
+.sh-analyzing .sf-genp-item { padding: 10px 14px; overflow-wrap: anywhere; }
+.sh-analyzing .sf-genp-item-t { color: #d6ccff; }
+.sh-analyzing .sf-genp-text, .sh-analyzing .sf-genp-item-b { color: #dedee6; line-height: 1.8; font-size: 14px; }
 .sh-analyzing-bar { width: min(420px, 100%); height: 6px; border-radius: 999px; background: #24242b; overflow: hidden; margin-top: 8px; }
 .sh-analyzing-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #7c6cff, #a58bff); transition: width var(--dur-slow) var(--ease-out); }
-.sh-analyzing-skel { width: min(420px, 100%); display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
-.sh-analyzing-skel span { height: 10px; border-radius: 6px; background: linear-gradient(90deg, #1d1d23 0%, #2a2a32 50%, #1d1d23 100%); background-size: 200% 100%; animation: sh-skel 1.4s ease-in-out infinite; }
-.sh-analyzing-skel span:nth-child(2) { width: 82%; }
-.sh-analyzing-skel span:nth-child(3) { width: 64%; }
-@keyframes sh-skel { from { background-position: 200% 0; } to { background-position: -200% 0; } }
-@media (prefers-reduced-motion: reduce) { .sh-analyzing-skel span { animation: none; } .sh-analyzing-bar i { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .sh-analyzing-bar i { transition: none; } }
 /* ---- 「下一步」清单：项目还差什么，每项可点 ---- */
 .sh-todo {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: 1260px; margin: 0 auto 12px;

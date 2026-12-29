@@ -227,13 +227,13 @@ export default function GenerationProgress(props: GenerationProgressProps) {
   } = props
   /* 打磨17：复制失败时也说一声（原来点了没反应） */
   const [copied, setCopied] = useState<'' | 'ok' | 'fail'>('')
-  /* 镜头列表：新写出来的自动滚到最下面；用户自己往上翻时不强行拉回 */
+  /* 新增条目、当前卡片继续写时跟到底部，用户上翻后不强行拉回 */
   const itemsBox = useRef<HTMLOListElement | null>(null)
   const itemsStick = useRef(true)
   useEffect(() => {
     const el = itemsBox.current
     if (el && itemsStick.current) el.scrollTop = el.scrollHeight
-  }, [items.length])
+  }, [items])
   const running = status === 'running'
   /* 只在「刚变成」失败 / 完成的那一刻抖一下 / 弹一下，打开时就已失败的不播 */
   const justFailed = useJustBecame<GenStatus>(status, 'error')

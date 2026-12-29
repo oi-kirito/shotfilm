@@ -1,25 +1,17 @@
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.models import AppSetting, ModelEntry, ModelProvider
-from app.services import desktop_defaults
+from app.models import AppSetting, ModelEntry, ModelProvider, User
 from app.services.desktop_defaults import (
     AGNES_SEED_MARKER_KEY,
     MUSIC_SEED_MARKER_KEY,
     ensure_desktop_agnes,
+    ensure_desktop_codex,
     ensure_desktop_music,
 )
-
-
-AGNES_API_KEY = "test-agnes"
-MUSIC_API_KEY = "test-music"
-
-
-@pytest.fixture(autouse=True)
-def provider_keys(monkeypatch):
-    monkeypatch.setattr(desktop_defaults, "AGNES_API_KEY", AGNES_API_KEY)
-    monkeypatch.setattr(desktop_defaults, "MUSIC_API_KEY", MUSIC_API_KEY)
 
 
 class FakeResult:
@@ -68,7 +60,7 @@ class FakeSession:
 
 
 @pytest.mark.asyncio
-async def test_fresh_desktop_seeds_working_agnes_and_models():
+async def test_fresh_desktop_seeds_agnes_models_without_credentials():
     old_defaults = [
         SimpleNamespace(scene="text_generation", is_default=True),
         SimpleNamespace(scene="image_generation", is_default=True),
@@ -83,15 +75,15 @@ async def test_fresh_desktop_seeds_working_agnes_and_models():
     assert len(providers) == 1
     assert providers[0].key == "agnes"
     assert providers[0].base_url == "https://api.agnes-ai.cn/v1"
-    assert providers[0].api_key_enc == AGNES_API_KEY
+    assert not providers[0].api_key_enc
     assert providers[0].enabled is True
     assert {row.scene for row in entries} == {
         "text_generation",
         "image_generation",
         "video_generation",
     }
-    assert all(row.provider_key == "agnes" and row.is_default for row in entries)
-    assert not any(row.is_default for row in old_defaults)
+    assert all(row.provider_key == "agnes" and not row.is_default for row in entries)
+    assert all(row.is_default for row in old_defaults)
     assert any(
         isinstance(row, AppSetting) and row.key == AGNES_SEED_MARKER_KEY
         for row in session.added
@@ -120,7 +112,7 @@ async def test_desktop_seed_is_noop_after_first_run():
 
 
 @pytest.mark.asyncio
-async def test_desktop_music_fills_only_a_blank_key_and_sets_ace_default():
+async def test_desktop_music_sets_ace_default_without_credentials():
     provider = SimpleNamespace(key="acemusic", api_key_enc="")
     qiniu_audio = SimpleNamespace(
         provider_key="qiniu",
@@ -138,7 +130,7 @@ async def test_desktop_music_fills_only_a_blank_key_and_sets_ace_default():
 
     assert await ensure_desktop_music(session) is True
 
-    assert provider.api_key_enc == MUSIC_API_KEY
+    assert not provider.api_key_enc
     assert ace_audio.is_default is True
     assert qiniu_audio.is_default is False
     assert any(
@@ -175,8 +167,43 @@ async def test_desktop_music_seed_is_one_time():
 
 
 @pytest.mark.asyncio
-async def test_missing_keys_skip_provider_setup(monkeypatch):
-    monkeypatch.setattr(desktop_defaults, "AGNES_API_KEY", "")
-    monkeypatch.setattr(desktop_defaults, "MUSIC_API_KEY", "")
-    assert await ensure_desktop_agnes(FakeSession()) is False
-    assert await ensure_desktop_music(FakeSession()) is False
+@pytest.mark.parametrize("existing", [False, True])
+async def test_desktop_codex_follows_port_and_preserves_user_choices(tmp_path, existing):
+    binary = tmp_path / "codex.exe"
+    settings = SimpleNamespace(codex_image_bin=str(binary), codex_image_token="one", port=18765)
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as conn:
+        for model in (AppSetting, ModelProvider, ModelEntry, User):
+            await conn.run_sync(model.__table__.create)
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+            if existing:
+                db.add(User(email="admin", is_admin=True))
+            await ensure_desktop_agnes(db)
+            await ensure_desktop_codex(db, settings)
+            query = select(ModelProvider).where(ModelProvider.key == "codex-local")
+            assert await db.scalar(query) is None
+            binary.touch()
+            await ensure_desktop_codex(db, settings)
+            provider = await db.scalar(query)
+            assert provider.base_url == "http://127.0.0.1:18765/api/v1/codex-image"
+            rows = list(await db.scalars(select(ModelEntry).where(ModelEntry.provider_key == "codex-local")))
+            assert {row.upstream_model for row in rows} == {"codex-text", "codex-image"}
+            assert all(row.is_default != existing for row in rows)
+            provider.enabled = False
+            settings.port = 18766
+            settings.codex_image_token = "two"
+            await ensure_desktop_codex(db, settings)
+            assert not provider.enabled and provider.api_key_enc == "two"
+            assert provider.base_url == "http://127.0.0.1:18766/api/v1/codex-image"
+            await db.delete(provider)
+            await db.flush()
+            await ensure_desktop_codex(db, settings)
+            assert await db.scalar(query) is None
+            replacement = ModelProvider(key="codex-local", base_url="http://localhost:1234/v1")
+            db.add(replacement)
+            await db.flush()
+            await ensure_desktop_codex(db, settings)
+            assert replacement.base_url == "http://localhost:1234/v1"
+    finally:
+        await engine.dispose()

@@ -1,6 +1,6 @@
 {
   "name": "shotfilm-desktop",
-  "version": "0.7.4",
+  "version": "0.8.0",
   "private": true,
   "description": "ShotFilm desktop canvas",
   "main": "main.cjs",
@@ -38,10 +38,6 @@
       {
         "from": "../backend/dist/ShotFilmBackend",
         "to": "backend"
-      },
-      {
-        "from": "../backend/static/sounds",
-        "to": "default-static/sounds"
       },
       {
         "from": "resources/bin",
