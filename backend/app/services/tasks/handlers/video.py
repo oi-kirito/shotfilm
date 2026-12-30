@@ -430,7 +430,7 @@ async def _t8_canvas_prompt(ctx, source: str, duration: int, refs: list[str], au
         raise HandlerError("晨羽 T8 最多接收 9 张图片（含接戏图），请移除多余连线")
     if audio_count and not refs:
         raise HandlerError("晨羽 T8 使用参考音频时至少需要 1 张参考图")
-    entry = await resolve(ctx.session, None, scene="text_generation")
+    entry = await resolve(ctx.session, ctx.param("canvas_text_model"), scene="text_generation")
     try:
         return await compile_canvas_h3(
             source, duration, get_ark_client(entry.provider_key) if entry else None,

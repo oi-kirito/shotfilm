@@ -18,10 +18,16 @@ export function sizeDecidedByModel(model?: Pick<ModelItem, 'capabilities'> | nul
   return caps.image_protocol === 'grsai' || caps.size_policy === 'ratio_only'
 }
 
+/** 桌面模型使用用户自己的登录和额度，只有明确指定时才能使用。 */
+export function isPersonalModel(modelStr: string): boolean {
+  return /^(gemini-personal|codex-personal):/.test(modelStr)
+}
+
 /** 没选模型（空串）时按后端兜底口径取 is_winner，和 ModelPicker 自动选中一致 */
 export function pickModel(models: ModelItem[], modelStr: string): ModelItem | undefined {
   if (modelStr) return models.find((m) => m.model_str === modelStr)
-  return models.find((m) => m.is_winner) || models.find((m) => m.is_default) || models[0]
+  const shared = models.filter(m => !isPersonalModel(m.model_str))
+  return shared.find((m) => m.is_winner) || shared.find((m) => m.is_default) || shared[0]
 }
 
 export const SIZE_BY_MODEL_LABEL = '自动尺寸'

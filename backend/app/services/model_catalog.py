@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import ModelEntry, ModelProvider, User
 from app.models.model_route import AppSetting
 from app.models.user import PLAN_LABELS
-from app.services import providers
+from app.services import linked_models, providers
 from app.config import get_settings, resolve_codex_binary
 
 logger = logging.getLogger(__name__)
@@ -1434,6 +1434,21 @@ def model_availability(
     return True, False, "未配置"
 
 
+def _personal_entry(provider: str, scene: str) -> ModelEntry:
+    label, text, image = linked_models.PROVIDERS[provider]
+    is_image = scene == "image_generation"
+    upstream = image if is_image else text
+    name = f"{label} · {'文生图' if is_image else '文本'}"
+    caps = _caps(["text"], ["image" if is_image else "text"], upstream, name)
+    if is_image:
+        caps.update(size_policy="ratio_only", input_protocols=["images_generations"])
+    return ModelEntry(
+        id=provider, provider_key=provider, scene=scene, display_name=name, upstream_model=upstream,
+        enabled=True, is_default=False, sort_order=0, capabilities=caps, access={},
+        specs={"ratio": ["1:1", "16:9", "9:16", "4:3", "3:4"]} if is_image else {},
+    )
+
+
 async def list_available(session: AsyncSession, user: User, scene: str) -> dict:
     """按场景下发模型，并标注当前用户是否有权限。"""
     rows = (
@@ -1491,6 +1506,18 @@ async def list_available(session: AsyncSession, user: User, scene: str) -> dict:
     def _specs_out(m: ModelEntry) -> dict:
         prov = prov_by_key.get(m.provider_key or "")
         return specs_with_size_preview(m, getattr(prov, "protocol", None) or "ark")
+
+    # 只给已配对的账号追加，永远不参与上面的全站默认选择。
+    if scene in linked_models.SCENES and not getattr(settings, "desktop_mode", False):
+        from app.services import personal_gemini
+
+        if personal_gemini.paired(getattr(user, "id", None)):
+            for key, (label, _, _) in linked_models.PROVIDERS.items():
+                entry = _personal_entry(key, scene)
+                ok = personal_gemini.connected(user.id, key.split("-")[0])
+                rows.append(entry)
+                channel_name[key] = label
+                status_of[entry.id] = (ok, None if ok else f"请打开已配对的桌面版，检查{label}的授权和登录")
 
     models = []
     for m in rows:
@@ -1571,6 +1598,15 @@ async def resolve(session: AsyncSession, model_str: str | None, *, scene: str | 
 
     if model_str and ":" in model_str:
         provider_key, upstream = model_str.split(":", 1)
+        if provider_key in linked_models.PROVIDERS:
+            from app.services.ark import ArkError
+
+            if not getattr(get_settings(), "desktop_mode", False):
+                for kind in linked_models.SCENES:
+                    entry = _personal_entry(provider_key, kind)
+                    if entry.upstream_model == upstream and (not scene or kind == scene):
+                        return entry
+            raise ArkError("此场景无法使用指定的个人桌面模型，请重新选择", status_code=409)
         row = (
             await session.execute(
                 select(ModelEntry).where(

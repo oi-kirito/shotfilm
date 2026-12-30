@@ -5554,7 +5554,7 @@ async def _analysis_chat(
     stream = (
         getattr(client, "protocol", "") in ("openai", "ark")
         and model != "gemini-web"
-        and not (model == "codex-text" and getattr(client, "provider_key", None) == "codex-local")
+        and not (model == "codex-text" and getattr(client, "provider_key", None) in ("codex-local", "codex-personal"))
     )
     if board:
         steps = [("read", "通读原文"), ("analyze", "人物与大纲")]

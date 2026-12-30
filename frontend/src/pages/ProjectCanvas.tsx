@@ -46,7 +46,7 @@ import { IdeateLive, ideateStory } from './comic-workspace/ideateStream'
 import { useTaskLiveBoard } from './comic-workspace/useTaskLiveBoard'
 import { openSettings, REFRESH_MODELS_EVENT } from '../lib/settingsEvents'
 import { TASK_CENTER_EVENT } from '../components/TaskBell'
-import { SIZE_BY_MODEL_HINT, SIZE_BY_MODEL_LABEL, tierPixels, useImageSizePixels, useSizeDecidedByModel } from '../lib/modelSizePolicy'
+import { SIZE_BY_MODEL_HINT, SIZE_BY_MODEL_LABEL, isPersonalModel, tierPixels, useImageSizePixels, useSizeDecidedByModel } from '../lib/modelSizePolicy'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   addEdge,
@@ -17250,8 +17250,8 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
     const defaultModel = async (scene: string) => {
       try {
         const out = await loadAvailableModels(scene)
-        return out.models.find((model) => model.is_winner)?.model_str ||
-          out.models.at(0)?.model_str
+        const shared = out.models.filter(model => !isPersonalModel(model.model_str))
+        return shared.find((model) => model.is_winner)?.model_str || shared.at(0)?.model_str
       } catch {
         return undefined
       }

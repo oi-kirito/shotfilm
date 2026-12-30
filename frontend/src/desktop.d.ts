@@ -5,6 +5,7 @@ declare global {
     shotfilmDesktop?: {
       getLocalSession?: () => Promise<{ apiBase: string; token: string; version: string }>
       closeGeminiLoginWindow?: () => Promise<boolean>
+      onModelLink?: (listener: (code: string) => void) => () => void
       openLogFolder?: () => Promise<string>
       openDataFolder?: () => Promise<string>
       flushEditors?: () => Promise<boolean>

@@ -372,12 +372,14 @@ async def pick_review_model(session, project):
     from sqlalchemy import select
 
     from app.models import ModelEntry
-    from app.services import model_catalog, providers
+    from app.services import linked_models, model_catalog, providers
 
     preferred = await model_catalog.resolve(session, (project.config_json or {}).get("text_model"),
                                             scene="text_generation")
     if preferred is not None and accepts_image(preferred):
         return preferred, None
+    if getattr(preferred, "provider_key", None) in linked_models.PROVIDERS:
+        return None, "个人桌面模型不接收参考图，请手动选择支持看图的项目文本模型"
     usable = providers.usable_channel_keys()
     rows = (await session.execute(select(ModelEntry).where(
         ModelEntry.scene == "text_generation", ModelEntry.enabled.is_(True),

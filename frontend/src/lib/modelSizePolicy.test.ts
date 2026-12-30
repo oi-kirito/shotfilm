@@ -28,6 +28,11 @@ describe('sizeDecidedByModel', () => {
 })
 
 describe('pickModel', () => {
+  it('个人模型仅在用户指定时提供尺寸，不能当作默认模型', () => {
+    const personal = model('gemini-personal:gemini-web-image')
+    expect(pickModel([personal], '')).toBeUndefined()
+    expect(pickModel([personal], personal.model_str)).toBe(personal)
+  })
   const list = [model('a:1'), model('b:2', {}, { is_winner: true }), model('c:3', {}, { is_default: true })]
   it('有值按 model_str 找', () => {
     expect(pickModel(list, 'c:3')?.model_str).toBe('c:3')

@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.config import get_settings
-from app.services import desktop_gemini
+from app.services import desktop_gemini, linked_models
 from app.services.providers import get_provider_conf
 
 logger = logging.getLogger(__name__)
@@ -279,7 +279,11 @@ class ArkClient:
     ) -> None:
         settings = get_settings()
         # 显式传了参数就完全按参数走，不去看后台渠道
-        active = (
+        personal = provider_key in linked_models.PROVIDERS
+        active = {
+            "key": provider_key, "protocol": "openai", "base_url": "shotfilm://personal",
+            "api_key": "device-managed", "mock_mode": "off",
+        } if personal else (
             None
             if (base_url is not None or api_key is not None)
             else get_provider_conf(provider_key)
@@ -294,7 +298,7 @@ class ArkClient:
         resolved_url = base_url or active.get("base_url") or settings.ark_base_url
         resolved_key = api_key if api_key is not None else (active.get("api_key") or settings.ark_api_key)
         self.base_url = (resolved_url or settings.ark_base_url).rstrip("/")
-        self.desktop_preview = settings.desktop_mode and (
+        self.desktop_preview = personal or settings.desktop_mode and (
             (self.provider_key == "codex-local" and self.base_url == f"http://127.0.0.1:{settings.port}/api/v1/codex-image")
             or (self.provider_key == desktop_gemini.KEY and self.base_url == desktop_gemini.BASE)
         )
@@ -388,6 +392,8 @@ class ArkClient:
         on_preview=None,
     ) -> dict[str, Any]:
         """带重试的 JSON 请求。返回解析后的 dict。"""
+        if getattr(self, "provider_key", None) in linked_models.PROVIDERS:
+            return await linked_models.request(self.provider_key, method, path, json_body or {}, on_preview)
         if on_preview and self.desktop_preview and method == "POST" and path == "/chat/completions":
             if self.provider_key == desktop_gemini.KEY:
                 return await desktop_gemini.generate(path, json_body or {}, on_preview=on_preview)
@@ -485,6 +491,8 @@ class ArkClient:
         传了 on_delta / on_thinking 时走 generation_stream.stream_completion，边收边把正文回调出去
         （生成过程动态用）；on_retry(第几次重试, 原因) 在每次重发前调用，看板据此清掉上一次写了一半的正文。
         """
+        if getattr(self, "provider_key", None) in linked_models.PROVIDERS:
+            return await self.request("POST", "/chat/completions", json_body=body)
         if on_delta is not None or on_thinking is not None:
             from app.services import generation_stream
 

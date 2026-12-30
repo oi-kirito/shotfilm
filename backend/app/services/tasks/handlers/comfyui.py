@@ -1118,7 +1118,7 @@ class ComfyGenerate:
             if duration is None and (path := _field_path(field_map, "duration")):
                 node_id, _, key = path.partition(".inputs.")
                 duration = (base_workflow.get(node_id) or {}).get("inputs", {}).get(key)
-            entry = await resolve_model_entry(ctx.session, None, scene="text_generation")
+            entry = await resolve_model_entry(ctx.session, ctx.param("canvas_text_model"), scene="text_generation")
             pictures = [
                 "actual opening frame" if manual_opening and index == 0
                 else "previous frame for physical continuity"

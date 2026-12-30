@@ -122,7 +122,8 @@ export default function CanvasTextTools({
     setError('')
     setShowPresets(false)
     // Gemini 在本机排队后才开始计时，等待桌面端返回具体结果，仍可随时停止等待。
-    const timeoutMs = model.startsWith('gemini-desktop:') ? 0 : !model || model.startsWith('codex-local:') ? 640000 : 130000
+    const timeoutMs = /^(gemini-desktop|gemini-personal):/.test(model) ? 0
+      : model.startsWith('codex-personal:') ? 680000 : !model || model.startsWith('codex-local:') ? 640000 : 130000
     const options = { method: 'POST', signal: controller.signal, timeoutMs }
     try {
       let text: string

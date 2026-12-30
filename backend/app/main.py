@@ -444,6 +444,9 @@ async def lifespan(app: FastAPI):
         await providers.refresh_active_provider(session)
         # 桌面端没有网站发现页，首次打开无需在启动线程生成整套示例封面。
         if not settings.desktop_mode:
+            from app.services import personal_gemini
+
+            await personal_gemini.restore(session)
             await cms_seed.seed(session)
         # 内置提示词落库：只补缺行，不动管理人改过的
         created = await prompt_templates.ensure_builtin_rows(session)
@@ -464,8 +467,14 @@ async def lifespan(app: FastAPI):
     await start_canvas_runtime()
 
     try:
+        if settings.desktop_mode:
+            from app.services import gemini_link_desktop
+
+            await gemini_link_desktop.start()
         yield
     finally:
+        if settings.desktop_mode:
+            await gemini_link_desktop.stop()
         await stop_canvas_runtime()
         await stop_runtime()
         await engine.dispose()

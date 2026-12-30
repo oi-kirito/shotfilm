@@ -72,7 +72,7 @@ async def chat(
         body["max_tokens"] = max_tokens
     muse = getattr(client, "protocol", "") == "muse2api"
     gemini_web = model == "gemini-web"
-    if gemini_web:
+    if gemini_web or getattr(client, "provider_key", None) == "codex-personal":
         # 网页桥接不支持 OpenAI SSE。桌面内置版通过独立的正文预览回调更新看板。
         stream = False
         timeout_sec = max(timeout_sec or 0, 300)

@@ -1045,7 +1045,7 @@ async def test_image_frames_reach_their_own_slots_instead_of_reference_list(monk
 
     class Session:
         async def get(self, _model, key):
-            return SimpleNamespace(id=key)
+            return SimpleNamespace(id=key, config_json={"text_model": "codex-personal:codex-text"})
 
         async def execute(self, _statement):
             return SimpleNamespace(rowcount=1, scalars=lambda: SimpleNamespace(all=lambda: images))
@@ -1060,6 +1060,7 @@ async def test_image_frames_reach_their_own_slots_instead_of_reference_list(monk
     assert payload.get("last_frame_url") == "/static/end.png"
     if engine == "comfyui":
         assert payload["first_frame_url"] == ("/static/start.png" if with_start else None)
+        assert payload["canvas_text_model"] == "codex-personal:codex-text"
         assert payload["canvas_manual_first_frame"] is with_start
         assert payload["ref_asset_ids"] == ["ref"]
     else:

@@ -5,6 +5,7 @@ import { IconCheck, IconChevron } from './Icons'
 import { openSettings, REFRESH_MODELS_EVENT } from '../lib/settingsEvents'
 import { get } from '../lib/api'
 import { isChenyuT8 } from '../lib/chenyuT8'
+import { isPersonalModel } from '../lib/modelSizePolicy'
 import { useToast } from '../lib/store'
 import type { ModelItem, ModelsOut } from '../lib/types'
 import { placeFloating, placeSide, samePlacement, type FloatingPlacement } from '../lib/floatingPlacement'
@@ -69,11 +70,12 @@ function useOptionalToast(): ReturnType<typeof useToast> | null {
 }
 
 const isUsableModel = (m: ModelItem) => !unavailableReason(m)
+const canAutoPick = (m: ModelItem) => !isPersonalModel(m.model_str) && isUsableModel(m)
 
 function usableDefaultOf(models: ModelItem[]) {
-  return models.find((m) => m.is_winner && isUsableModel(m)) ||
-    models.find((m) => m.is_default && isUsableModel(m)) ||
-    models.find(isUsableModel)
+  return models.find((m) => m.is_winner && canAutoPick(m)) ||
+    models.find((m) => m.is_default && canAutoPick(m)) ||
+    models.find(canAutoPick)
 }
 
 /** 后端 /models/available 额外下发的渠道状态（types.ts 不归本组件维护，这里本地扩一下） */
@@ -437,7 +439,7 @@ function SceneModelPicker({
            这里不再悄悄换，免得同一件事换两次、提示也弹不出来。 */
         if (!cur && autoDefault) {
           const remembered = readRecent(scene)
-            .map((v) => list.find((m) => m.model_str === v && isUsableModel(m)))
+            .map((v) => list.find((m) => m.model_str === v && canAutoPick(m)))
             .find(Boolean)
           const pick = remembered || usableDefaultOf(list)
           if (pick) onChange(pick.model_str)
@@ -455,13 +457,12 @@ function SceneModelPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scene, reloadKey])
 
-  const hasDesktopGemini = data?.models.some(model => model.provider_key === 'gemini-desktop')
   useEffect(() => {
-    if (!hasDesktopGemini) return
+    if (scene !== 'text_generation' && scene !== 'image_generation') return
     const refresh = () => setReloadKey(k => k + 1)
     window.addEventListener(REFRESH_MODELS_EVENT, refresh)
     return () => window.removeEventListener(REFRESH_MODELS_EVENT, refresh)
-  }, [hasDesktopGemini])
+  }, [scene])
 
   useEffect(() => {
     const outputType = scene.includes('video') ? 'video' : scene.includes('image') ? 'image' : ''
@@ -493,8 +494,8 @@ function SceneModelPicker({
      同一个模型一次会话只提示一次；没有任何能用的模型时不乱换，保持原值，由浮层顶部的警告说明。 */
   useEffect(() => {
     if (preserveUnavailable || !data || !value || !data.models.length) return
-    // 登录过期时保留用户选择，禁止把原本发给 Gemini 的内容自动转到其他渠道。
-    if (value.startsWith(COMFY_WORKFLOW_VALUE_PREFIX) || value.startsWith('gemini-desktop:')) return
+    // 登录过期时保留用户选择，禁止把原本发给个人模型的内容自动转到其他渠道。
+    if (value.startsWith(COMFY_WORKFLOW_VALUE_PREFIX) || value.startsWith('gemini-desktop:') || isPersonalModel(value)) return
     if (extraOptions.some((option) => option.value === value)) return
     const hit = data.models.find((model) => model.model_str === value)
     if (hit && isUsableModel(hit)) return
@@ -604,7 +605,7 @@ function SceneModelPicker({
     : loading || selectionPending ? 'loading'
     : selectionError ? 'retry'
     : noEntries || noneUsable ? 'configure'
-    : isFollow && usableAlt?.isModel ? 'ready'
+    : isFollow && models?.some(canAutoPick) ? 'ready'
     : 'choose'
   useEffect(() => {
     onReadinessChange?.(readiness)
@@ -676,8 +677,8 @@ function SceneModelPicker({
 
   /* ---------- 提示词格式（用户：按钮上写出实际格式，别只写「跟随项目设置」） ---------- */
   const fallbackModel = useMemo(
-    () => (models || []).find((m) => m.is_winner && unavailableReason(m) === '') ||
-      (models || []).find((m) => m.is_default && unavailableReason(m) === ''),
+    () => (models || []).find((m) => m.is_winner && canAutoPick(m)) ||
+      (models || []).find((m) => m.is_default && canAutoPick(m)),
     [models],
   )
   const workflow = isWorkflow ? comfyWorkflows.find(w => COMFY_WORKFLOW_VALUE_PREFIX + w.id === value) : undefined

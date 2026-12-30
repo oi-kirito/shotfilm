@@ -10,6 +10,7 @@ const { ComfyAgent } = require('./agent.cjs')
 const { DesktopUpdater, appendUpdateLog } = require('./updater.cjs')
 const { saveDownload } = require('./downloads.cjs')
 const { DesktopGemini } = require('./gemini.cjs')
+const { modelLinkCode } = require('./model-link.cjs')
 
 const userDataOverride = String(process.env.SHOTFILM_USER_DATA_DIR || '').trim()
 const legacyProfile = path.join(app.getPath('appData'), 'shotfilm-desktop')
@@ -48,10 +49,14 @@ let backendRestartTimer = null
 let updater = null
 let gemini = null
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
+let pendingModelLink = modelLinkCode(process.argv)
 
 if (!hasSingleInstanceLock) app.quit()
-app.on('second-instance', () => {
+app.on('second-instance', (_event, argv) => {
+  const code = modelLinkCode(argv)
+  if (code) pendingModelLink = code
   if (!mainWindow) return
+  if (code) mainWindow.webContents.send('models:link')
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.show()
   mainWindow.focus()
@@ -548,6 +553,9 @@ async function createWindow() {
 
 app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return
+  if (app.isPackaged && !userDataOverride && process.env.SHOTFILM_TEST_MODE !== 'true') {
+    app.setAsDefaultProtocolClient('shotfilm-link')
+  }
   loadSettings()
   updater = new DesktopUpdater({
     app,
@@ -571,6 +579,12 @@ app.whenReady().then(async () => {
       throw new Error('无效的工作区窗口')
     }
   }
+  ipcMain.handle('models:take-link', event => {
+    requireWorkspaceWindow(event)
+    const code = pendingModelLink
+    pendingModelLink = ''
+    return code
+  })
   ipcMain.handle('gemini:close-login', event => {
     requireWorkspaceWindow(event)
     return gemini?.closeLoginWindow() ?? false

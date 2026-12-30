@@ -13,6 +13,15 @@ ipcRenderer.on('workspace:save', async (_event, id) => {
 
 contextBridge.exposeInMainWorld('shotfilmDesktop', {
   getLocalSession: () => ipcRenderer.invoke('workspace:open'),
+  onModelLink: (listener) => {
+    const take = async () => {
+      const code = await ipcRenderer.invoke('models:take-link')
+      if (code) listener(code)
+    }
+    ipcRenderer.on('models:link', take)
+    void take()
+    return () => ipcRenderer.removeListener('models:link', take)
+  },
   closeGeminiLoginWindow: () => ipcRenderer.invoke('gemini:close-login'),
   openLogFolder: () => ipcRenderer.invoke('workspace:logs'),
   openDataFolder: () => ipcRenderer.invoke('workspace:data'),

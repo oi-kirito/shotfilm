@@ -54,10 +54,11 @@ import { useProviderDelete } from './useProviderDelete'
 import ComfySettings from './ComfySettings'
 import { comfyAddress, DEFAULT_COMFY_ADDRESS } from '../lib/comfyAddress'
 import GeminiSettings from './GeminiSettings'
+import GeminiLink from './GeminiLink'
 import ChenyuCloudControls, { type ChenyuCloudState } from './ChenyuCloudControls'
 import CloudAccountBar from './CloudAccountBar'
 import pkg from '../../package.json'
-import { CANVAS_TABS_RESET_EVENT, OPEN_SETTINGS_EVENT, REFRESH_MODELS_EVENT, type SettingsSection } from '../lib/settingsEvents'
+import { CANVAS_TABS_RESET_EVENT, OPEN_SETTINGS_EVENT, REFRESH_MODELS_EVENT, openSettings, type SettingsSection } from '../lib/settingsEvents'
 import '../styles/settings-modal.css'
 
 /* ======================================================================
@@ -88,7 +89,7 @@ const SECTIONS: SectionDef[] = [
     keywords: localDesktop ? '本机 工作区 数据 目录 昵称 日志 检查更新' : '账号 资料 邮箱 昵称 密码 修改密码 退出登录 管理员 身份' },
   { key: 'general', label: '常规', icon: <LayoutGrid size={15} />, keywords: '常规 版本 站点 品牌 名称 标语' },
   { key: 'canvas', label: '画布与对齐', icon: <MousePointer2 size={15} />, keywords: '画布 对齐 标签页 清空 自动保存 快捷键' },
-  { key: 'models', label: '服务与模型', icon: <Server size={15} />, keywords: '模型 服务 api 渠道 厂商 key 密钥 base url 地址 协议 测试连接 模型清单 火山方舟 百炼 openai 中转 muse 生成方式 演示 当前使用 默认模型 文本模型 图像模型 视频模型 音频模型 comfyui comfy 本地 云端 机器 工作流 8188 队列' },
+  { key: 'models', label: '服务与模型', icon: <Server size={15} />, keywords: '模型 服务 api 渠道 厂商 key 密钥 base url 地址 协议 测试连接 模型清单 火山方舟 百炼 openai 中转 muse 生成方式 演示 当前使用 默认模型 文本模型 图像模型 视频模型 音频模型 comfyui comfy 本地 云端 机器 工作流 8188 队列 Gemini Codex 配对 连接网页版 连接桌面模型' },
   { key: 'comfy', label: 'ComfyUI', icon: <Activity size={15} />, keywords: 'comfyui comfy 本地 云端 机器 地址 工作流 测试连接 8188 队列' },
   { key: 'defaults', label: '节点默认', icon: <SlidersHorizontal size={15} />, keywords: '节点 节点栏 默认展开 默认 尺寸 画幅 张数 分辨率 时长 演示模式 mock' },
   { key: 'files', label: '文件与保存', icon: <FolderOpen size={15} />, keywords: '文件 保存 上传 上限 对外地址 项目包 导入 导出 收集' },
@@ -629,6 +630,7 @@ export function SettingsModalHost() {
   const nav = useNavigate()
   const [open, setOpen] = useState(false)
   const [closing, setClosing] = useState(false)
+  const [modelLink, setModelLink] = useState('')
   const closeTimer = useRef<number | null>(null)
   const visitedModels = useRef(false)
   const [section, setSection] = useState<SettingsSection>(() => {
@@ -652,7 +654,15 @@ export function SettingsModalHost() {
       setOpen(true)
     }
     window.addEventListener(OPEN_SETTINGS_EVENT, onOpen)
-    return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen)
+    const unsubscribe = localDesktop && window.shotfilmDesktop?.onModelLink?.(code => {
+      if (!/^[A-Z0-9]{16}$/.test(code)) return
+      setModelLink(code)
+      openSettings('models')
+    })
+    return () => {
+      window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen)
+      if (unsubscribe) unsubscribe()
+    }
   }, [])
 
   useEffect(() => {
@@ -674,6 +684,7 @@ export function SettingsModalHost() {
     closeTimer.current = window.setTimeout(() => {
       closeTimer.current = null
       setOpen(false)
+      setModelLink('')
       setClosing(false)
       if (visitedModels.current) {
         visitedModels.current = false
@@ -687,9 +698,11 @@ export function SettingsModalHost() {
   return (
     <SettingsModal
       closing={closing}
+      modelLink={modelLink}
       section={section}
       onSection={(next) => {
         const target = resolveSection(next)
+        if (target !== 'models') setModelLink('')
         setSection(target)
         writeLocal(LAST_SECTION_KEY, target)
       }}
@@ -703,11 +716,13 @@ const scrollMemo: Partial<Record<SettingsSection, number>> = {}
 
 function SettingsModal({
   closing,
+  modelLink,
   section,
   onSection,
   onClose,
 }: {
   closing: boolean
+  modelLink: string
   section: SettingsSection
   onSection: (next: SettingsSection) => void
   onClose: () => void
@@ -719,6 +734,7 @@ function SettingsModal({
   const bodyRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState('')
+  useEffect(() => { if (modelLink) setQuery('') }, [modelLink])
   const [save, setSave] = useState<SaveState>({ state: 'idle' })
   const pending = useRef(0)
   const lastFailed = useRef<{ job: () => Promise<unknown>; label?: string } | null>(null)
@@ -781,7 +797,7 @@ function SettingsModal({
   useLayoutEffect(() => {
     const body = bodyRef.current
     shownRef.current = shown
-    if (!body) return
+    if (!body || (modelLink && shown === 'models')) return
     const target = scrollMemo[shown] || 0
     body.scrollTop = target
     if (!target) return
@@ -796,7 +812,7 @@ function SettingsModal({
       stop()
       body.removeEventListener('wheel', stop)
     }
-  }, [shown])
+  }, [shown, modelLink])
 
   /* 打开时把焦点放进弹窗；关闭时还给原来的元素 */
   useEffect(() => {
@@ -972,7 +988,7 @@ function SettingsModal({
                 {shown === 'canvas' ? <CanvasSection onShortcuts={() => onSection('shortcuts')} /> : null}
                 {shown === 'defaults' ? <NodesSection isAdmin={isAdmin} onModels={() => onSection('models')} /> : null}
                 {shown === 'files' ? <FilesSection isAdmin={isAdmin} /> : null}
-                {shown === 'models' ? <ModelsSection isAdmin={isAdmin} /> : null}
+                {shown === 'models' ? <ModelsSection isAdmin={isAdmin} modelLink={modelLink} /> : null}
                 {shown === 'prompts' && isAdmin ? <PromptsSection /> : null}
                 {shown === 'agent' && hasDesktopMcp ? <AgentSection /> : null}
                 {shown === 'diagnose' ? <DiagnoseSection isAdmin={isAdmin} onModels={() => onSection('models')} /> : null}
@@ -1590,7 +1606,7 @@ const SCENE_ORDER: Array<{ key: SceneKey; api: string; label: string }> = [
 ]
 const SCENE_LABEL: Record<SceneKey, string> = { text: '文本', image: '图像', video: '视频', audio: '音频' }
 
-function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
+function ModelsSection({ isAdmin, modelLink }: { isAdmin: boolean; modelLink: string }) {
   const toast = useToast()
   const track = useContext(SaveContext)
   const [providers, setProviders] = useState<ProviderInfo[] | null>(null)
@@ -1633,7 +1649,9 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
       usageRequests.current[key] = request
       const out = await get<{ models?: AvailableModel[] }>('/models/available', { scene: api }).catch(() => null)
       if (request !== usageRequests.current[key]) return
-      const models = Array.isArray(out?.models) ? out.models : null
+      // 个人桌面模型只能在项目或节点选择，不进入全站默认模型列表。
+      const models = Array.isArray(out?.models)
+        ? out.models.filter(m => m.provider_key !== 'gemini-personal' && m.provider_key !== 'codex-personal') : null
       setUsage((current) => ({ ...current, [key]: models }))
     }))
   }, [])
@@ -1949,6 +1967,7 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
         </div>
       </section>
 
+      <GeminiLink key={modelLink} desktop={localDesktop} incomingCode={modelLink} />
       <div className="sh-set-split">
         <nav className="sh-set-vlist" aria-label="模型服务">
           {added.length ? <div className="grp">已添加</div> : null}

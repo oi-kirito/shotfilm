@@ -30,7 +30,7 @@ from app.models import (
     TaskRun,
     User,
 )
-from app.services import storage, tasks as task_svc
+from app.services import linked_models, storage, tasks as task_svc
 from app.services.asset_aliases import scene_light, scene_variant
 from app.services.asset_images import image_ids_by_url
 from app.services.canvas_graph import (
@@ -1744,6 +1744,9 @@ async def _start_runnable_nodes(
             payload["canvas_reference_labels"] = labels
             if _uses_comfy_engine(node_type, data) or chenyu.is_target(payload.get("model_str")):
                 payload["canvas_manual_first_frame"] = "first_frame" in frames
+                text_model = (getattr(project, "config_json", None) or {}).get("text_model")
+                if str(text_model).partition(":")[0] in linked_models.PROVIDERS:
+                    payload["canvas_text_model"] = text_model
             params = {key: value for key, value in params.items() if key not in payload}
         payload.update(params)
         if not await _claim_node_for_start(session, row):

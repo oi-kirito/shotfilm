@@ -70,6 +70,24 @@ async function run(first) {
     console.log({ first, version, windowMs, readyMs: Date.now() - start })
 
     if (first) {
+      const status = await fetch(apiBase + '/api/v1/models/gemini-link/status', {
+        headers: { Authorization: 'Bearer ' + token },
+      })
+      assert.equal(status.status, 200)
+      assert.deepEqual((await status.json()).accounts, [])
+      // 模拟浏览器唤起已打开的应用，只核对账号，不授权、不开真实网页任务。
+      const linkActions = []
+      await page.route('**/models/gemini-link/*', async route => {
+        const action = new URL(route.request().url()).pathname.split('/').pop()
+        if (action === 'status') return route.continue()
+        linkActions.push(action)
+        await route.fulfill({ json: { account: 'desktop-smoke@example.org' } })
+      })
+      await app.evaluate(({ app }) => app.emit('second-instance', {}, ['ShotFilm.exe', 'shotfilm-link://connect/ABCDEF234567ABCD']))
+      await page.getByText('desktop-smoke@example.org', { exact: true }).waitFor()
+      assert.deepEqual(linkActions, ['inspect'])
+      await page.getByRole('button', { name: '关闭设置' }).click()
+      await page.locator('.sh-set-x').waitFor({ state: 'hidden' })
       await page.getByRole('button', { name: '本机工作区' }).click()
       await page.getByText('打开数据目录', { exact: true }).waitFor()
       assert.equal(await page.getByText('退出登录', { exact: true }).count(), 0)

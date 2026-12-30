@@ -30,6 +30,7 @@ from app.config import get_settings
 from app.db import engine, session_scope
 from app.models import ProjectAsset, TaskEvent, TaskRun, User
 from app.services import desktop_gemini
+from app.services.linked_models import as_user
 
 # 续租周期数：连续这么多轮 stage / progress 都没变，就停止续租。
 # lease=180s 时一轮 60s，即约 12 分钟无进展 → 停止续租 → 租约 180s + 宽限 30s 后回收。
@@ -337,7 +338,8 @@ class TaskRuntime:
                 renewer = asyncio.create_task(self._renew_lease(task_id))
                 token = submission_context.set(ctx)
                 try:
-                    outcome = await handler.run(ctx)
+                    with as_user(user.id if user.is_active else None):
+                        outcome = await handler.run(ctx)
                     if ctx.video_submission_pending:
                         if outcome.status == STATUS_AWAITING_POLL and outcome.upstream_task_id:
                             task.result = {k: v for k, v in (task.result or {}).items() if k != MARKER}
@@ -452,7 +454,8 @@ class TaskRuntime:
                 task.heartbeat_at = _now()
                 task.lease_expires_at = _now() + timedelta(seconds=settings.task_lease_sec)
                 ctx = TaskContext(session=session, task=task, user=user)
-                outcome = await handler.poll(ctx)
+                with as_user(user.id if user.is_active else None):
+                    outcome = await handler.poll(ctx)
                 await self._apply_if_active(session, task, outcome, phase="poll")
         except asyncio.CancelledError:
             raise

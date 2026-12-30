@@ -48,6 +48,57 @@ afterEach(() => {
 const trigger = () => screen.getByRole('button', { name: /^选择模型/ }) as HTMLButtonElement
 
 describe('ModelPicker', () => {
+  const personal = { model_str: 'codex-personal:codex-text', provider_key: 'codex-personal', name: '我的 Codex · 文本' }
+
+  it('never auto-selects a personal model from browser recents or fallback, even when first', async () => {
+    localStorage.setItem('sf.modelPicker.recent.text_generation', JSON.stringify([personal.model_str]))
+    const shared = { model_str: 'other:text', name: '共享文本' }
+    vi.mocked(get).mockResolvedValueOnce({ models: [personal, shared] })
+    const onChange = vi.fn()
+    render(<ModelPicker scene="text_generation" value="" onChange={onChange} />)
+    await waitFor(() => expect(onChange).toHaveBeenCalledWith(shared.model_str))
+    expect(onChange).toHaveBeenCalledOnce()
+  })
+
+  it('requires a manual choice when only a personal model is available', async () => {
+    vi.mocked(get).mockResolvedValueOnce({ models: [personal] })
+    const onChange = vi.fn()
+    const onReadinessChange = vi.fn()
+    render(<ModelPicker scene="text_generation" value="" autoDefault="scene" onChange={onChange}
+      onReadinessChange={onReadinessChange} />)
+    await waitFor(() => expect(onReadinessChange).toHaveBeenLastCalledWith('choose'))
+    expect(trigger().textContent).not.toContain('我的 Codex')
+    expect(onChange).not.toHaveBeenCalled()
+    fireEvent.click(trigger())
+    fireEvent.click(await screen.findByRole('menuitem', { name: /codex-personal/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /我的 Codex/ }))
+    expect(onChange).toHaveBeenCalledWith(personal.model_str)
+  })
+
+  it('does not replace an unavailable shared model with a personal model', async () => {
+    vi.mocked(get).mockResolvedValueOnce({ models: [personal] })
+    const onChange = vi.fn()
+    render(<ModelPicker scene="text_generation" value="other:retired" onChange={onChange} />)
+    await waitFor(() => expect(trigger().classList.contains('is-unavailable')).toBe(true))
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('keeps a personal connection selected when unavailable and picks up pairing without a reload', async () => {
+    const model = { model_str: 'gemini-personal:gemini-web', provider_key: 'gemini-personal', name: '我的 Gemini · 文本' }
+    const shared = { model_str: 'other:text', name: '其他文本', available: true, is_winner: true }
+    vi.mocked(get).mockResolvedValueOnce({ models: [shared] })
+      .mockResolvedValueOnce({ models: [shared, { ...model, available: true }] })
+      .mockResolvedValueOnce({ models: [shared, { ...model, available: false, unavailable_reason: '桌面版离线' }] })
+    const onChange = vi.fn()
+    render(<ModelPicker scene="text_generation" value={model.model_str} onChange={onChange} />)
+    await waitFor(() => expect(trigger().classList.contains('is-unavailable')).toBe(true))
+    fireEvent(window, new Event('shuo:refresh-models'))
+    await waitFor(() => expect(trigger().textContent).toContain(model.name))
+    fireEvent(window, new Event('shuo:refresh-models'))
+    await waitFor(() => expect(trigger().classList.contains('is-unavailable')).toBe(true))
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
   it('keeps a signed-out Gemini selection and rechecks it when the session changes', async () => {
     const model = { model_str: 'gemini-desktop:gemini-web', provider_key: 'gemini-desktop', name: 'Gemini 内置文本' }
     const other = { model_str: 'other:text', provider_key: 'other', name: 'Other', is_winner: true }

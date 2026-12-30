@@ -1,6 +1,7 @@
 """API 路由汇总。统一挂在 /api/v1 下。"""
 
 from fastapi import APIRouter
+from app.config import get_settings
 
 from app.api import (
     admin,
@@ -28,6 +29,13 @@ from app.api import (
 )
 
 api_router = APIRouter(prefix="/api/v1")
+
+if get_settings().desktop_mode:
+    from app.api import gemini_link_desktop as personal_link
+else:
+    from app.api import personal_gemini as personal_link
+
+api_router.include_router(personal_link.router)
 
 api_router.include_router(auth.router)
 api_router.include_router(canvas.router)

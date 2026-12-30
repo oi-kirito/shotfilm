@@ -10,6 +10,7 @@ from app.config import get_settings
 from app.db import get_session
 from app.models import User, UserApiKey
 from app.security import decode_access_token, hash_api_key, safe_equals
+from app.services.linked_models import as_user
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
@@ -70,7 +71,12 @@ async def get_current_user(
     return user
 
 
-CurrentUser = Annotated[User, Depends(get_current_user)]
+async def _scoped_user(user: Annotated[User, Depends(get_current_user)]):
+    with as_user(user.id):
+        yield user
+
+
+CurrentUser = Annotated[User, Depends(_scoped_user)]
 
 
 async def get_current_admin(user: CurrentUser) -> User:

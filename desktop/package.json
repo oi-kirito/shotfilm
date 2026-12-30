@@ -1,6 +1,6 @@
 {
   "name": "shotfilm-desktop",
-  "version": "0.8.6",
+  "version": "0.8.7",
   "private": true,
   "description": "ShotFilm desktop canvas",
   "main": "main.cjs",
@@ -26,6 +26,7 @@
     "electronDist": "node_modules/electron/dist",
     "files": [
       "main.cjs",
+      "model-link.cjs",
       "gemini.cjs",
       "preload.cjs",
       "agent.cjs",
