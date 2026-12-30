@@ -3,6 +3,10 @@ $ErrorActionPreference = 'Stop'
 $desktopDir = Split-Path -Parent $PSScriptRoot
 $repoDir = Split-Path -Parent $desktopDir
 
+if (-not (Test-Path -LiteralPath "$desktopDir\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe")) {
+  throw 'Missing bundled Codex CLI. Run npm ci in desktop on Windows x64 before packaging.'
+}
+
 Push-Location (Join-Path $repoDir 'frontend')
 try {
   npm run build

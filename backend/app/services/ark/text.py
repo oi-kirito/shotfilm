@@ -38,6 +38,7 @@ async def chat(
     on_delta=None,
     on_thinking=None,
     on_retry=None,
+    on_preview=None,
 ) -> TextResult:
     """一次对话补全。
 
@@ -72,7 +73,7 @@ async def chat(
     muse = getattr(client, "protocol", "") == "muse2api"
     gemini_web = model == "gemini-web"
     if gemini_web:
-        # 网页桥接只接受非流式聊天，包括通常会开启直播进度的剧本任务。
+        # 网页桥接不支持 OpenAI SSE。桌面内置版通过独立的正文预览回调更新看板。
         stream = False
         timeout_sec = max(timeout_sec or 0, 300)
     web_json = json_mode and (muse or gemini_web)
@@ -109,6 +110,8 @@ async def chat(
                 data = await client.stream_chat(body, read_sec=timeout_sec, **hooks)
             else:
                 request_options = {"retry_on_timeout": False} if codex_local or gemini_web else {}
+                if on_preview is not None:
+                    request_options["on_preview"] = on_preview
                 data = await client.request(
                     "POST", "/chat/completions", json_body=body, read_sec=timeout_sec, **request_options
                 )

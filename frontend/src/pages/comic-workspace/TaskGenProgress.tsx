@@ -167,6 +167,7 @@ export default function TaskGenProgress({
     : board.live && !!board.text.trim() && !looksLikeJson(board.text)
       && !(ITEM_TASKS.has(String(task.task_type || '')) && board.items.length > 0)
   const badge = board.live && (!active || active.detail !== board.attemptLabel) ? board.attemptLabel : ''
+  const accepted = analysis && board.thinking ? '模型已接收' : ''
   const rawStage = stopping ? '正在停止…' : queued ? '排队中，马上开始' : liveStage || stage || fallbackStage
   const shownStage = analysis ? rawStage : shortRetry(dropSharedFraction(rawStage, badge) || rawStage) || rawStage
   const shownSteps = queued ? undefined : tidySteps(boardSteps || steps, badge, shownStage)
@@ -189,7 +190,7 @@ export default function TaskGenProgress({
           {item.body ? <div className="sf-genp-item-b">{String(item.body)}</div> : null}
         </>
       ) : <ShotItem item={item} index={index} />}
-      attemptLabel={badge || (analysis && board.text ? `本段 ${board.text.length} 字` : undefined)}
+      attemptLabel={badge || accepted || (analysis && board.text ? `本段 ${board.text.length} 字` : undefined)}
       placeholder={analysis ? '等待模型返回，分析内容会显示在这里…' : undefined}
       maxTextHeight={compact ? 140 : analysis ? 340 : 220}
       stage={shownStage}

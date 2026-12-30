@@ -129,6 +129,10 @@ async def test_local_codex_shows_actual_settings_and_detects_missing_cli(monkeyp
         return data["models"][0]
 
     assert (await read("codex-text"))["capabilities"]["runtime_label"] == "gpt-6.3-astra · low"
+    local = model_catalog.get_settings()
+    local.codex_text_service_tier = "fast"
+    monkeypatch.setattr(model_catalog, "get_settings", lambda: local)
+    assert (await read("codex-text"))["capabilities"]["runtime_label"] == "gpt-6.3-astra · 轻度 · 加速"
     assert (await read("codex-image"))["capabilities"]["runtime_label"] == "内置生图 · 版本由 Codex 决定"
     binary.unlink()
     assert not (await read("codex-text"))["available"]

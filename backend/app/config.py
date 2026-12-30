@@ -108,6 +108,7 @@ class Settings(BaseSettings):
     codex_image_token: str = ""
     codex_text_model: str = ""
     codex_text_reasoning_effort: str = ""
+    codex_text_service_tier: str = ""
 
     # 各场景默认模型（可被后台 overlay 覆盖）
     model_text: str = "doubao-seed-1-6-250615"

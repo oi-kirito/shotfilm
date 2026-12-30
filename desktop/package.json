@@ -1,6 +1,6 @@
 {
   "name": "shotfilm-desktop",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "private": true,
   "description": "ShotFilm desktop canvas",
   "main": "main.cjs",
@@ -13,6 +13,7 @@
     "test:gemini": "node --test test/gemini.test.cjs"
   },
   "devDependencies": {
+    "@openai/codex": "0.180.0",
     "electron": "^37.2.0",
     "electron-builder": "^26.0.12"
   },
@@ -44,6 +45,15 @@
       {
         "from": "resources/bin",
         "to": "bin"
+      },
+      {
+        "from": "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc",
+        "to": "codex",
+        "filter": ["bin/codex.exe", "codex-package.json", "codex-resources/*.exe", "codex-path/rg.exe"]
+      },
+      {
+        "from": "build/codex",
+        "to": "codex"
       },
       {
         "from": "build/icon.ico",

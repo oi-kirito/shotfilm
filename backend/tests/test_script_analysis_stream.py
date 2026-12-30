@@ -62,6 +62,47 @@ async def test_analysis_publishes_before_completion_and_resets_on_retry(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider,model", [("codex-local", "codex-text"), ("gemini-desktop", "gemini-web")])
+async def test_desktop_analysis_previews_are_replaced_not_appended(provider, model):
+    ctx = SimpleNamespace(task=SimpleNamespace(id="preview-" + provider))
+    client = SimpleNamespace(provider_key=provider, enabled=True, protocol="openai", desktop_preview=True)
+    async with gs.live_board(ctx.task.id) as board:
+        async def request(method, path, *, on_preview, **kwargs):
+            assert kwargs["retry_on_timeout"] is False
+            on_preview("")
+            assert board.thinking and not board.text
+            on_preview('{"script":"初')
+            assert not board.thinking and board.text == '{"script":"初'
+            on_preview('{"script":"新稿')
+            assert board.text == '{"script":"新稿'
+            return {"choices": [{"message": {"content": '{"script":"新稿。"}'}}]}
+
+        client.request = request
+        result = await comic._analysis_chat(ctx, client, phase="script", model=model, messages=[], json_mode=True)
+        assert result.text == board.text == '{"script":"新稿。"}'
+
+
+@pytest.mark.asyncio
+async def test_desktop_preview_disconnect_never_completes_or_retries(monkeypatch):
+    import httpx
+
+    seen = []
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert json.loads(request.content)["preview"] is True
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx.Response(200, content=b'{"delta":"a"}\n{"delta":"b"}\n')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ArkError) as err:
+            await gs.desktop_completion(client, "http://127.0.0.1/test", {}, {}, seen.append)
+    assert err.value.status_code == 409
+    assert seen == ["a", "ab"] and len(requests) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("protocol,model", [("openai", "gemini-web"), ("muse2api", "muse-spark"), ("openai", "codex-text")])
 async def test_analysis_non_streaming_bridge_returns_once(protocol, model):
     ctx = SimpleNamespace(task=SimpleNamespace(id="bridge-analysis"))
@@ -106,9 +147,14 @@ async def test_analysis_only_retries_as_nonstream_on_explicit_stream_rejection(r
 
 
 @pytest.mark.asyncio
-async def test_reconnect_preserves_the_opening_of_long_script_json():
+async def test_reconnect_preserves_the_opening_of_long_script_json(monkeypatch):
+    from app.api import tasks
+
     async with gs.live_board("long-analysis") as board:
         board.feed('{"script":"' + "甲" * (gs.SNAPSHOT_TAIL + 100))
-        stream = gs.board_events(board.task_id, snapshot_tail=None)
+        task = SimpleNamespace(id=board.task_id, task_type="analyze_script")
+        monkeypatch.setattr(tasks.task_svc, "get_task", AsyncMock(return_value=task))
+        response = await tasks.task_stream(board.task_id, SimpleNamespace(id="u"), SimpleNamespace(close=AsyncMock()))
+        stream = response.body_iterator
         assert json.loads((await anext(stream))[5:])["text"] == board.text
         await stream.aclose()

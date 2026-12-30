@@ -5486,6 +5486,7 @@ async def _analysis_chat(
 ):
     """只把当前轮的输出送到看板。写库仍以完整、校验过的模型回复为准。"""
     board = _board_of(ctx)
+    preview = board and getattr(client, "desktop_preview", False) and model in ("codex-text", "gemini-web")
     stream = (
         getattr(client, "protocol", "") in ("openai", "ark")
         and model != "gemini-web"
@@ -5501,8 +5502,25 @@ async def _analysis_chat(
         if phase == "script":
             board.step("analyze", "done")
         board.step(phase, detail=detail)
-        if board.text or not stream:
-            board.new_attempt(detail if stream else "按阶段返回")
+        if board.text or not (stream or preview):
+            board.new_attempt(detail if stream or preview else "按阶段返回")
+    if preview:
+        previous = ""
+
+        def update(text: str):
+            nonlocal previous
+            # 本机桥接收到 Codex 的回合确认或 Gemini 网页的接收信号后才发送空快照。
+            if not text:
+                board.note_thinking()
+                return
+            # Gemini 网页重新排版代码块时会修正前文，不能把整份快照拼到旧稿后面。
+            if not text.startswith(previous):
+                board.new_attempt(detail or "更新正文")
+                previous = ""
+            board.feed(text[len(previous):])
+            previous = text
+
+        kwargs["on_preview"] = update
     try:
         result = await ark_chat(client, model=model, stream=stream, **_board_hooks(ctx), **kwargs)
     except ArkError as exc:
@@ -5517,8 +5535,11 @@ async def _analysis_chat(
         if board:
             board.new_attempt("按阶段返回")
         result = await ark_chat(client, model=model, **kwargs)
-    if board and not board.text and result.text and not (result.raw or {}).get("mock"):
-        board.feed(result.text)
+    if board and result.text and not (result.raw or {}).get("mock"):
+        if preview:
+            update(result.text)
+        elif not board.text:
+            board.feed(result.text)
     return result
 
 

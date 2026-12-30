@@ -168,7 +168,9 @@ async def test_desktop_music_seed_is_one_time():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("existing", [False, True])
-async def test_desktop_codex_follows_port_and_preserves_user_choices(tmp_path, existing):
+async def test_desktop_codex_follows_port_and_preserves_user_choices(tmp_path, existing, monkeypatch):
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr("app.services.desktop_codex.authorize", AsyncMock(return_value=True))
     binary = tmp_path / "codex.exe"
     settings = SimpleNamespace(codex_image_bin=str(binary), codex_image_token="one", port=18765)
     engine = create_async_engine("sqlite+aiosqlite://")
@@ -205,5 +207,59 @@ async def test_desktop_codex_follows_port_and_preserves_user_choices(tmp_path, e
             await db.flush()
             await ensure_desktop_codex(db, settings)
             assert replacement.base_url == "http://localhost:1234/v1"
+            with pytest.raises(ValueError, match="手动"):
+                await ensure_desktop_codex(db, settings, setup=True)
+            assert replacement.base_url == "http://localhost:1234/v1"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_one_click_reuses_login_and_restores_only_the_managed_codex(tmp_path, monkeypatch):
+    from app.api import catalog
+    from app.services import providers
+    binary = tmp_path / "codex.exe"
+    binary.touch()
+    settings = SimpleNamespace(desktop_mode=True, codex_image_bin=str(binary), codex_image_token="private", port=18765)
+    monkeypatch.setattr(catalog, "get_settings", lambda: settings)
+    monkeypatch.setattr(providers, "_ACTIVE", None)
+    monkeypatch.setattr(providers, "_CHANNELS", {})
+    monkeypatch.setenv("SECRET_KEY", "do-not-forward")
+    calls = []
+    def run(argv, **kwargs):
+        assert argv[:2] == [str(binary), "login"]
+        assert "SECRET_KEY" not in kwargs["env"]
+        calls.append(argv[2:])
+        return SimpleNamespace(returncode=0 if [] in calls else 1)
+    monkeypatch.setattr("app.services.desktop_codex.subprocess.run", run)
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as conn:
+        for model in (AppSetting, ModelProvider, ModelEntry, User):
+            await conn.run_sync(model.__table__.create)
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+            await ensure_desktop_agnes(db)
+            await ensure_desktop_codex(db, settings)
+            provider = await providers.get_provider(db, "codex-local")
+            assert provider and not provider.api_key_enc and calls == [["status"]]
+            db.add(User(email="admin", is_admin=True))
+            await db.commit()
+            for _ in range(2):
+                info = await catalog.setup_desktop_codex(None, db)
+                assert info["connected"] and "private" not in str(info)
+            assert calls.count([]) == 1
+            assert "codex-local" in providers.usable_channel_keys()
+            await db.delete(provider)
+            await db.flush()
+            await ensure_desktop_codex(db, settings)
+            assert await providers.get_provider(db, "codex-local") is None
+            await catalog.setup_desktop_codex(None, db)
+            rows = (await db.scalars(select(ModelEntry).where(ModelEntry.provider_key == "codex-local"))).all()
+            assert len(rows) == 2 and not any(row.is_default for row in rows)
+            assert calls.count([]) == 1
+            settings.desktop_mode = False
+            with pytest.raises(catalog.HTTPException) as error:
+                await catalog.setup_desktop_codex(None, db)
+            assert error.value.status_code == 404
     finally:
         await engine.dispose()

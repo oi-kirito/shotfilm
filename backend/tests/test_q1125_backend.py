@@ -260,7 +260,7 @@ async def test_task_live_and_stream(monkeypatch):
 
     from app.api import tasks as tasks_api
 
-    task = SimpleNamespace(id="task-live", status="running", stage="正在拆镜 1/2", progress=30)
+    task = SimpleNamespace(id="task-live", task_type="storyboard", status="running", stage="正在拆镜 1/2", progress=30)
 
     async def get_task(_session, _uid, task_id):
         return task if task_id == "task-live" else None

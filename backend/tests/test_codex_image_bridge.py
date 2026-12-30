@@ -60,7 +60,7 @@ def test_local_text_selects_the_configured_model_and_effort_only_for_text(monkey
         codex_text_model="gpt-6.3-astra", codex_text_reasoning_effort="low",
     ))
     calls = []
-    monkeypatch.setattr(codex_image, "getproxies", lambda: {
+    monkeypatch.setattr("app.services.desktop_codex.getproxies", lambda: {
         "https": "http://127.0.0.1:1234", "no": "localhost,127.0.0.1", "private": "ignored",
     })
 
@@ -79,6 +79,38 @@ def test_local_text_selects_the_configured_model_and_effort_only_for_text(monkey
     assert 'model_reasoning_effort="low"' in text_args
     assert "--model" not in image_args and 'model_reasoning_effort="low"' not in image_args
     assert image_args[image_args.index("--enable") + 1] == "image_generation"
+
+
+def test_new_desktop_bundles_codex_and_requests_astra_fast_low_for_text_only(monkeypatch, tmp_path):
+    from desktop_entry import _prepare_desktop_environment
+    from app.config import Settings
+
+    binary = tmp_path / "bundle" / "codex.exe"
+    binary.parent.mkdir()
+    binary.touch()
+    with monkeypatch.context() as env:
+        # The entrypoint sets other process variables as well. Keep them isolated.
+        import os
+        env.setattr(os, "environ", {
+            "LOCALAPPDATA": str(tmp_path), "SHOTFILM_DATA_DIR": str(tmp_path / "app"),
+            "SHOTFILM_BUNDLED_CODEX": str(binary),
+        })
+        _prepare_desktop_environment()
+        settings = Settings(_env_file=None)
+        assert settings.codex_image_bin == str(binary)
+        env.setattr(codex_image, "get_settings", lambda: settings)
+        calls = []
+        def run(argv, **kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        env.setattr(codex_image.subprocess, "run", run)
+        for image in (False, True):
+            codex_image._run_cli(binary, "probe", image=image)
+        text_args, image_args = calls
+        assert text_args[text_args.index("--model") + 1] == "gpt-6.3-astra"
+        assert 'model_reasoning_effort="low"' in text_args
+        assert text_args[text_args.index("--service-tier") + 1] == "fast"
+        assert "--service-tier" not in image_args and "--model" not in image_args
 
 
 def test_reads_png_from_cli_thread_and_ignores_agent_paths(monkeypatch, tmp_path):
@@ -109,6 +141,87 @@ def test_reads_png_from_cli_thread_and_ignores_agent_paths(monkeypatch, tmp_path
         model="codex-image", prompt="红色杯子", image="data:image/jpeg;base64,cmVmZXJlbmNl",
     )
     assert codex_image._run_image(tmp_path / "codex.exe", request) == png
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [True, False])
+async def test_script_stream_emits_only_final_answer_and_requires_turn_completion(monkeypatch, tmp_path, complete):
+    calls = []
+    reader = asyncio.StreamReader()
+    def write(event):
+        reader.feed_data(json.dumps(event).encode() + b"\n")
+
+    write({"id": 1, "result": {}})
+    write({"id": 2, "result": {"thread": {"id": "t"}}})
+    write({"id": 3, "result": {"turn": {"id": "u"}}})
+    for phase, value in (("commentary", "不可见"), ("final_answer", '{"title":"风铃"}')):
+        item = {"id": phase, "type": "agentMessage", "phase": phase}
+        write({"method": "item/started", "params": {"item": item}})
+        for part in (value[:5], value[5:]):
+            write({"method": "item/agentMessage/delta", "params": {"itemId": phase, "delta": part}})
+        write({"method": "item/completed", "params": {"item": {**item, "text": value}}})
+    if complete:
+        write({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
+    reader.feed_eof()
+
+    async def noop():
+        pass
+
+    async def launch(*argv, **kwargs):
+        assert "--listen" in argv and "stdio://" in argv
+        assert "CODEX_IMAGE_TOKEN" not in kwargs["env"]
+        return SimpleNamespace(
+            stdin=SimpleNamespace(write=lambda data: calls.append(json.loads(data)), drain=noop, close=lambda: None),
+            stdout=reader, wait=noop, returncode=0,
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(codex_image, "get_settings", lambda: SimpleNamespace(
+        codex_text_model="gpt-6.3-astra", codex_text_reasoning_effort="low", codex_text_service_tier="fast",
+    ))
+    body = codex_image.ChatIn(model="codex-text", messages=[{"role": "user", "content": "剧本"}],
+                              response_format={"type": "json_object"}, preview=True)
+    packets = [json.loads(line) async for line in codex_image._preview_chat(tmp_path / "codex.exe", body)]
+    assert packets[0] == {"preview": ""}
+    assert "".join(event.get("delta", "") for event in packets) == '{"title":"风铃"}'
+    if complete:
+        assert packets[-1]["result"]["choices"][0]["message"]["content"] == '{"title":"风铃"}'
+    else:
+        assert packets[-1]["error"] and not any("result" in event for event in packets)
+    start, turn = calls[-2]["params"], calls[-1]["params"]
+    assert start["ephemeral"] and start["isolatedDynamicTools"] and start["environments"] == []
+    assert start["model"] == "gpt-6.3-astra" and start["serviceTier"] == "priority"
+    assert turn["effort"] == "low"
+    assert not codex_image._text_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_cancel_script_stream_stops_its_process_and_releases_the_queue(monkeypatch, tmp_path):
+    started, killed = asyncio.Event(), asyncio.Event()
+
+    async def drain():
+        started.set()
+
+    async def launch(*argv, **kwargs):
+        return SimpleNamespace(
+            stdin=SimpleNamespace(write=lambda _: None, drain=drain, close=lambda: None),
+            stdout=asyncio.StreamReader(), wait=killed.wait, kill=killed.set, returncode=None,
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    body = codex_image.ChatIn(model="codex-text", messages=[{"role": "user", "content": "剧本"}], preview=True)
+    stream = codex_image._preview_chat(tmp_path / "codex.exe", body)
+    task = asyncio.create_task(anext(stream))
+    await asyncio.wait_for(started.wait(), 2)
+    assert codex_image._text_lock.locked()
+    task.cancel()
+    try:
+        await asyncio.wait_for(killed.wait(), 0.5)
+    finally:
+        killed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not codex_image._text_lock.locked()
 
 
 def test_catalog_entry_advertises_text_and_ratio_only():

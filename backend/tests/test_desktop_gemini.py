@@ -94,6 +94,45 @@ async def test_login_persists_limit_and_routes_text_and_image_only_to_the_deskto
 
 
 @pytest.mark.asyncio
+async def test_setup_restores_managed_models_without_changing_limits_or_defaults(database, monkeypatch):
+    calls = []
+    async def request(path):
+        calls.append(path)
+        return {"state": "connected", "browser": "Edge", "detail": ""}
+
+    monkeypatch.setattr(gem, "call", request)
+    async with database() as session:
+        info = await desktop_gemini_settings(GeminiDesktopAction(action="setup"), None, session)
+        assert info["connected"] and info["limit"] == 5
+        await gem.control(session, await providers.get_provider(session, gem.KEY), "status", 8)
+        rows = (await session.scalars(select(ModelEntry))).all()
+        rows[0].is_default = True
+        await session.delete(rows[1])
+        await session.commit()
+        again = await desktop_gemini_settings(GeminiDesktopAction(action="setup"), None, session)
+        assert calls == ["/setup", "/status", "/setup"]
+        assert again["limit"] == 8
+        assert rows[0].is_default
+        restored = (await session.scalars(select(ModelEntry))).all()
+        assert len(restored) == 2 and {m.model_str for m in restored} == {gem.TEXT, gem.IMAGE}
+
+
+@pytest.mark.asyncio
+async def test_saved_login_does_not_claim_idle_or_error_is_connected(database, monkeypatch):
+    async with database() as session:
+        await gem.ensure_provider(session, get_settings())
+        row = await providers.get_provider(session, gem.KEY)
+        row.api_key_enc = "desktop-managed"
+        for state in ("idle", "checking", "error", "login"):
+            async def request(path):
+                return {"state": state, "browser": "Edge", "detail": ""}
+            monkeypatch.setattr(gem, "call", request)
+            info = await gem.control(session, row, "status", None)
+            assert not info["connected"]
+            assert row.api_key_enc == "desktop-managed"
+
+
+@pytest.mark.asyncio
 async def test_website_does_not_register_or_expose_desktop_bridge(database, monkeypatch):
     from fastapi import HTTPException
 

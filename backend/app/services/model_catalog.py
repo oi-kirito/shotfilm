@@ -1498,7 +1498,12 @@ async def list_available(session: AsyncSession, user: User, scene: str) -> dict:
         caps = dict(m.capabilities or {})
         if m.model_str == "codex-local:codex-text":
             model = settings.codex_text_model or "Codex 默认模型"
-            caps["runtime_label"] = " · ".join(filter(None, (model, settings.codex_text_reasoning_effort)))
+            tier = getattr(settings, "codex_text_service_tier", "")
+            effort = settings.codex_text_reasoning_effort
+            if tier == "fast":
+                tier = "加速"
+                effort = "轻度" if effort == "low" else effort
+            caps["runtime_label"] = " · ".join(filter(None, (model, effort, tier)))
         elif m.model_str == "codex-local:codex-image":
             caps["runtime_label"] = "内置生图 · 版本由 Codex 决定"
 

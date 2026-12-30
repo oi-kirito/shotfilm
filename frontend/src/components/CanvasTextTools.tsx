@@ -121,7 +121,9 @@ export default function CanvasTextTools({
     setTask({ mode, since: Date.now() })
     setError('')
     setShowPresets(false)
-    const options = { method: 'POST', signal: controller.signal, timeoutMs: !model || model.startsWith('codex-local:') ? 640000 : 130000 }
+    // Gemini 在本机排队后才开始计时，等待桌面端返回具体结果，仍可随时停止等待。
+    const timeoutMs = model.startsWith('gemini-desktop:') ? 0 : !model || model.startsWith('codex-local:') ? 640000 : 130000
+    const options = { method: 'POST', signal: controller.signal, timeoutMs }
     try {
       let text: string
       let mock = false

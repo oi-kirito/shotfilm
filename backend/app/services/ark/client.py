@@ -294,6 +294,10 @@ class ArkClient:
         resolved_url = base_url or active.get("base_url") or settings.ark_base_url
         resolved_key = api_key if api_key is not None else (active.get("api_key") or settings.ark_api_key)
         self.base_url = (resolved_url or settings.ark_base_url).rstrip("/")
+        self.desktop_preview = settings.desktop_mode and (
+            (self.provider_key == "codex-local" and self.base_url == f"http://127.0.0.1:{settings.port}/api/v1/codex-image")
+            or (self.provider_key == desktop_gemini.KEY and self.base_url == desktop_gemini.BASE)
+        )
         # 本机桥接携带专用令牌，检测和生成都直连，避免受系统代理启动顺序影响。
         self._trust_env = not (
             self.base_url.endswith("/codex-image")
@@ -381,8 +385,16 @@ class ArkClient:
         read_sec: float | None = None,
         retries: int = DEFAULT_RETRIES,
         retry_on_timeout: bool = True,
+        on_preview=None,
     ) -> dict[str, Any]:
         """带重试的 JSON 请求。返回解析后的 dict。"""
+        if on_preview and self.desktop_preview and method == "POST" and path == "/chat/completions":
+            if self.provider_key == desktop_gemini.KEY:
+                return await desktop_gemini.generate(path, json_body or {}, on_preview=on_preview)
+            from app.services.generation_stream import desktop_completion
+
+            async with httpx.AsyncClient(timeout=self._timeout(read_sec), trust_env=False) as client:
+                return await desktop_completion(client, self._url(path), self._headers(), json_body or {}, on_preview)
         if self.provider_key == desktop_gemini.KEY and self.base_url == desktop_gemini.BASE:
             if method != "POST" or path not in ("/chat/completions", "/images/generations"):
                 raise ArkError("Gemini 内置只支持文本和文生图")

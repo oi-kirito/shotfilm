@@ -14,6 +14,22 @@ from app.services.ark import text
 MODEL = "codex-local:codex-text"
 
 
+@pytest.mark.asyncio
+async def test_desktop_gemini_reports_its_actionable_error_instead_of_generic_or_mock_result(route):
+    from app.services.ark import ArkError
+    key = "gemini-desktop"
+    model = key + ":gemini-web"
+    route.resolve.return_value = SimpleNamespace(model_str=model, provider_key=key, upstream_model="gemini-web")
+    route.client.provider_key = key
+    route.chat.side_effect = ArkError("Gemini 网页未确认收到请求。未自动重发。", status_code=400)
+    with pytest.raises(HTTPException, match="未确认") as error:
+        await generations.text_draft(TextDraftIn(instruction="写故事", model_str=model), object(), object())
+    assert error.value.status_code == 502
+    with pytest.raises(HTTPException, match="未确认"):
+        await generations.polish_prompt(PromptPolishIn(text="雨夜", model_str=model), object(), object())
+    assert route.chat.await_count == 2
+
+
 @pytest.fixture
 def route(monkeypatch):
     entry = SimpleNamespace(model_str=MODEL, provider_key="codex-local", upstream_model="codex-text")

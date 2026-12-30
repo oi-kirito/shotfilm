@@ -40,12 +40,17 @@ export default function GeminiSettings({ connected, defaults, onDefault, onChang
         if (id !== sequence.current) return
         setManualClose(!closed)
       }
-      const next = await post<GeminiStatus>('/models/desktop-gemini', { action: action === 'close' ? 'status' : action, limit })
+      let next = await post<GeminiStatus>('/models/desktop-gemini', { action: action === 'close' ? 'status' : action, limit })
+      if (id !== sequence.current) return
+      if (action === 'status' && connected && next.state === 'idle' && !next.running) {
+        setBusy('check')
+        next = await post<GeminiStatus>('/models/desktop-gemini', { action: 'check' })
+      }
       if (id !== sequence.current) return
       if (next.state !== 'login') setManualClose(false)
       setInfo(next)
       setError('')
-      if (next.connected !== connected) await onChanged()
+      if (['connected', 'signed_out', 'missing'].includes(next.state) && next.connected !== connected) await onChanged()
     } catch (e) {
       if (id === sequence.current) setError(e instanceof Error ? e.message : '连接失败，请稍后重试')
     } finally {
@@ -67,7 +72,7 @@ export default function GeminiSettings({ connected, defaults, onDefault, onChang
   }, [info, busy, error, waiting, update])
 
   const missing = info?.state === 'missing'
-  const ready = info?.connected && !waiting && info.state !== 'error' && !error
+  const ready = info?.state === 'connected' && info.connected && !waiting && !error
   const disabled = !!busy || waiting || missing
   const state = loginOpen ? '等待关闭登录窗口' : checking ? '正在检查'
     : missing ? '缺少浏览器' : error || info?.state === 'error' ? '需要检查' : ready ? '已连接' : '未登录'
@@ -75,8 +80,8 @@ export default function GeminiSettings({ connected, defaults, onDefault, onChang
     ? manualClose ? '请手动关闭 ShotFilm 打开的 Gemini 登录窗口，关闭后会自动检查连接。'
       : '看到 Gemini 对话框后，关闭专用登录窗口即可开始检查。关闭窗口会保留登录状态。'
     : checking ? '正在验证 Gemini 登录状态，请稍候，无需重复登录。'
-    : missing ? '需要 Chrome 或 Edge 浏览器，安装后请重启 ShotFilm。'
-    : ready ? '选用内置模型后自动连接，无需浏览器插件。项目和节点中单独选定的模型优先。'
+    : missing ? '需要 Chrome 或 Edge 浏览器，安装后点击上方「一键配置 Gemini」重新检测。'
+    : ready ? '已验证网页登录，生成受账号额度和网络影响。项目和节点中单独选定的模型优先。'
     : `首次使用会打开专用的 ${info?.browser || '浏览器'} 窗口。登录后关掉窗口，以后无需单独启动插件或服务。`
 
   return (

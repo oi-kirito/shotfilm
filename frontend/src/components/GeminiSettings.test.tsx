@@ -17,6 +17,16 @@ afterEach(() => {
   vi.resetAllMocks()
 })
 
+it('rechecks a saved session after restart instead of showing connected for an idle browser', async () => {
+  api.mockResolvedValueOnce({ ...initial, connected: true })
+    .mockResolvedValueOnce({ ...initial, state: 'signed_out' })
+  render(<GeminiSettings {...props} connected />)
+  await waitFor(() => expect(api).toHaveBeenCalledWith('/models/desktop-gemini', { action: 'check' }))
+  expect(screen.queryByText('已连接')).toBeNull()
+  expect(props.onChanged).toHaveBeenCalledOnce()
+  expect((screen.getByText('设为默认文本') as HTMLButtonElement).disabled).toBe(true)
+})
+
 it('shows a separate browser login and saves a limit of ten without changing either model', async () => {
   api.mockResolvedValueOnce(initial).mockResolvedValueOnce({ ...initial, limit: 10 })
     .mockResolvedValueOnce({ ...initial, limit: 10, state: 'login' })

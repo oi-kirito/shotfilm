@@ -17,6 +17,7 @@ from app.services import providers
 from app.services import model_cleanup
 from app.services.ark import ArkError, get_ark_client
 from app.services import desktop_gemini
+from app.services.desktop_defaults import ensure_desktop_codex
 from app.services.model_catalog import (
     TIER_NAMES,
     create_entry,
@@ -81,8 +82,24 @@ async def available(scene: str, user: CurrentUser, session: SessionDep) -> dict:
     return data
 
 
+@router.post("/desktop-codex", summary="检查本机 Codex 并在需要时打开浏览器登录")
+async def setup_desktop_codex(admin: AdminUser, session: SessionDep) -> dict:
+    settings = get_settings()
+    if not settings.desktop_mode:
+        raise HTTPException(404, "仅桌面版可用")
+    try:
+        await ensure_desktop_codex(session, settings, setup=True)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    await session.commit()
+    await providers.refresh_active_provider(session)
+    from app.services.ark import reset_ark_client
+    reset_ark_client()
+    return {"connected": True}
+
+
 class GeminiDesktopAction(BaseModel):
-    action: Literal["status", "login", "check"] = "status"
+    action: Literal["status", "login", "check", "setup"] = "status"
     limit: int | None = Field(default=None, ge=1, le=10, strict=True)
 
 
@@ -90,6 +107,9 @@ class GeminiDesktopAction(BaseModel):
 async def desktop_gemini_settings(body: GeminiDesktopAction, admin: AdminUser, session: SessionDep) -> dict:
     if not desktop_gemini.installed(get_settings()):
         raise HTTPException(404, "仅桌面版可用")
+    if body.action == "setup":
+        await desktop_gemini.ensure_provider(session, get_settings(), setup=True)
+        await session.commit()
     row = await providers.get_provider(session, desktop_gemini.KEY)
     if not row or row.base_url != desktop_gemini.BASE:
         raise HTTPException(404, "未启用内置 Gemini")

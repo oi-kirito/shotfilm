@@ -54,6 +54,43 @@ test('closing the normal login window checks the saved profile once even when se
   await gem.stop()
 })
 
+test('one click opens first login only when necessary, and never on a connection error', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shotfilm-setup-'))
+  const gem = new DesktopGemini(dir, { name: 'Edge', executablePath: 'msedge.exe' })
+  t.after(async () => {
+    await gem.stop()
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
+  const login = t.mock.method(gem, 'login', async () => ({ state: 'login' }))
+  let state = 'connected'
+  const check = t.mock.method(gem, 'check', async () => ({ state }))
+  assert.equal((await gem.setup()).state, 'login')
+  assert.equal(check.mock.callCount(), 0)
+  fs.mkdirSync(path.join(gem.profile, 'Default'), { recursive: true })
+  assert.equal((await gem.setup()).state, 'connected')
+  state = 'error'
+  assert.equal((await gem.setup()).state, 'error')
+  state = 'signed_out'
+  assert.equal((await gem.setup()).state, 'login')
+  assert.equal(login.mock.callCount(), 2)
+})
+
+test('an idle browser releases the profile before another task opens it', async t => {
+  const gem = new DesktopGemini(os.tmpdir(), { name: 'Chrome', executablePath: 'chrome.exe' })
+  let release
+  gem.context = Promise.resolve({ close: () => new Promise(resolve => { release = resolve }) })
+  const next = Object.assign(new EventEmitter(), { close() {} })
+  const launch = t.mock.method(require('playwright-core').chromium, 'launchPersistentContext', async () => next)
+  const closing = gem.closeContext()
+  const opening = gem.getContext()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(launch.mock.callCount(), 0)
+  release()
+  await closing
+  assert.equal(await opening, next)
+  await gem.stop()
+})
+
 test('finish login only asks our dedicated window to close, and waits for the real close event', {
   skip: process.platform !== 'win32',
 }, async t => {
@@ -105,9 +142,7 @@ const pageHtml = `<!doctype html><meta charset="utf-8">
   }
   </script>`
 
-test('ten isolated browser pages handle mixed jobs, stale drafts, cancellation and logout', {
-  skip: !findBrowser(), timeout: 60000,
-}, async t => {
+async function browserFixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shotfilm-gemini-test-'))
   const gem = new DesktopGemini(dir)
   t.after(async () => {
@@ -115,9 +150,38 @@ test('ten isolated browser pages handle mixed jobs, stale drafts, cancellation a
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
   })
   const context = await gem.getContext()
-  const initial = context.pages().length
   let html = pageHtml
   await context.route('**/*', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: html }))
+  return { gem, context, serve: page => { html = page } }
+}
+
+test('script previews show partial JSON before the page finishes, without thought text', {
+  skip: !findBrowser(), timeout: 20000,
+}, async t => {
+  const { gem, serve } = await browserFixture(t)
+  serve(pageHtml.replace('document.body.append(result)', `
+    result.insertAdjacentHTML('afterbegin', '<model-thoughts><div class="markdown">private</div></model-thoughts>')
+    result.setAttribute('aria-busy', 'true')
+    result.querySelector('code').textContent = '{"title":"风'
+    document.body.append(result)
+    setTimeout(() => {
+      result.querySelector('code').textContent = '{"title":"风铃"}'
+      result.removeAttribute('aria-busy')
+    }, 1500)
+  `))
+  const previews = []
+  const result = await gem.run(text('JSON'), false, undefined, value => previews.push(value))
+  assert.equal(previews[0], '')
+  assert.equal(previews[1], '{"title":"风')
+  assert.equal(previews.at(-1), '{"title":"风铃"}')
+  assert.equal(result.choices[0].message.content, '{"title":"风铃"}')
+})
+
+test('ten isolated browser pages handle mixed jobs, stale drafts, cancellation and logout', {
+  skip: !findBrowser(), timeout: 60000,
+}, async t => {
+  const { gem, context, serve } = await browserFixture(t)
+  const initial = context.pages().length
   assert.equal((await gem.check()).state, 'connected')
   const jobs = Array.from({ length: 10 }, (_, n) => n % 2
     ? gem.run(image('画面 ' + n), true) : gem.run(text('角色 ' + n + '\n第二行'), false))
@@ -135,10 +199,85 @@ test('ten isolated browser pages handle mixed jobs, stale drafts, cancellation a
   controller.abort()
   await assert.rejects(pending, /已取消/)
   assert.equal((await gem.run(text('JSON'), false)).choices[0].message.content, '{"ok":true}')
-  html = pageHtml.replace('min-height:40px">', 'min-height:40px">保留草稿')
+  serve(pageHtml.replace('min-height:40px">', 'min-height:40px">保留草稿'))
   await assert.rejects(gem.run(text('停止'), false), /已保留/)
-  html = '<a href="https://accounts.google.com/ServiceLogin">登录</a>'
+  serve('<a href="https://accounts.google.com/ServiceLogin">登录</a>')
   assert.equal((await gem.check()).state, 'signed_out')
   assert.equal(gem.busy, 0)
   assert.equal(context.pages().length, initial)
+})
+
+test('Gemini accepts only completed replies and reports rejected submissions without resending', {
+  skip: !findBrowser(), timeout: 40000,
+}, async t => {
+  const { gem, context, serve } = await browserFixture(t)
+  let clicks = 0
+  await context.exposeFunction('recordSend', () => { clicks++ })
+  serve(pageHtml + `<script>
+    document.querySelector('button.send-button').onclick = () => {
+      window.recordSend()
+      const editor = document.querySelector('rich-textarea div:last-child')
+      const input = editor.innerText
+      if (input === 'ignored') return
+      if (input === 'expired') {
+        document.body.innerHTML = '<a href="https://accounts.google.com/ServiceLogin">登录</a>'
+        return
+      }
+      if (input === 'limited') {
+        document.body.insertAdjacentHTML('beforeend', '<div role="alert">You have reached your daily limit</div>')
+        return
+      }
+      editor.innerText = ''
+      document.body.insertAdjacentHTML('beforeend', '<user-query>请求</user-query><model-response hidden></model-response>')
+      const result = document.createElement('model-response')
+      document.body.append(result)
+      result.innerHTML = '<message-content>未完成</message-content><button data-test-id="stop-button">停止</button>'
+      if (input === 'stream') {
+        setTimeout(() => {
+          result.innerHTML = '<message-content>完整回复</message-content><button hidden aria-label="Stop response"></button>'
+        }, 2800)
+      } else {
+        result.innerHTML += '<message-actions>复制</message-actions>'
+        setTimeout(() => {
+          const canvas = document.createElement('canvas')
+          canvas.width = canvas.height = 256
+          result.innerHTML = '<generated-image><img src="' + canvas.toDataURL() + '"></generated-image>'
+        }, 5900)
+      }
+    }
+  </script>`)
+  assert.equal((await gem.check()).state, 'connected')
+  const request = input => gem.run(text(input), false, AbortSignal.timeout(20000))
+  const results = await Promise.allSettled([
+    request('ignored'), request('limited'), request('stream'),
+    gem.run(image('slow picture'), true, AbortSignal.timeout(12000)),
+  ])
+  assert.match(results[0].reason?.message || '', /未确认.*未自动重发/)
+  assert.match(results[1].reason?.message || '', /额度/)
+  assert.equal(results[2].value?.choices[0].message.content, '完整回复')
+  assert.match(results[3].value?.data[0].b64_json || '', /^iVBOR/)
+  await assert.rejects(gem.run(text('expired'), false, AbortSignal.timeout(5000)), /登录/)
+  assert.equal(gem.state, 'signed_out')
+  assert.equal(clicks, 5)
+  assert.equal(gem.busy, 0)
+})
+
+test('the new Gemini editor becomes sendable after the button appears and may restore a draft', {
+  skip: !findBrowser(), timeout: 18000,
+}, async t => {
+  const { gem, serve } = await browserFixture(t)
+  const editor = `document.querySelector('rich-textarea div:last-child')`
+  const delayed = pageHtml.replace('class="send-button">发送', 'aria-label="发送">发送')
+    .replace("'.send-button'", "'[aria-label=发送]'")
+  serve(delayed + `<script>
+    const button = document.querySelector('[aria-label=发送]')
+    const ready = button.onclick
+    button.onclick = null
+    ${editor}.addEventListener('input', () => setTimeout(() => { button.onclick = ready }, 300))
+  </script>`)
+  assert.equal((await gem.run(text('纸船'), false, AbortSignal.timeout(7000))).choices[0].message.content, '纸船')
+  serve(delayed + `<script>
+    ${editor}.addEventListener('input', () => setTimeout(() => { ${editor}.innerText = '同步的草稿' }, 200))
+  </script>`)
+  await assert.rejects(gem.run(text('保留'), false, AbortSignal.timeout(5000)), /发生变化/)
 })

@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, resolve_codex_binary
 from app.models import AppSetting, ModelEntry, ModelProvider, User
+from app.services import desktop_codex
 from app.services.model_catalog import clear_default, entry_defaults
 from app.services.providers import get_provider
 
@@ -126,35 +127,57 @@ async def ensure_desktop_agnes(session: AsyncSession) -> bool:
     return created
 
 
-async def ensure_desktop_codex(session: AsyncSession, settings: Settings) -> None:
+async def ensure_desktop_codex(session: AsyncSession, settings: Settings, *, setup: bool = False) -> None:
     """只管理桌面版自动创建的桥接。重启后端口会变，用户的开关和已有默认选择不变。"""
     marker = await session.get(AppSetting, CODEX_SEED_MARKER_KEY)
     provider = await get_provider(session, "codex-local")
-    available = bool(settings.codex_image_token and resolve_codex_binary(settings.codex_image_bin))
-    if marker is None:
-        if provider is not None or not available:
-            return
-        fresh = await session.scalar(select(User.id).limit(1)) is None
+    if provider and (not marker or marker.value.get("provider_id") != provider.id):
+        if setup:
+            raise ValueError("同名 Codex 渠道由你手动配置，已保留。请在该渠道中检查连接")
+        return
+    binary = resolve_codex_binary(settings.codex_image_bin)
+    if not binary or not settings.codex_image_token:
+        if setup:
+            raise ValueError("未找到本机或随软件提供的 Codex，请使用完整桌面版")
+        if provider:
+            provider.api_key_enc = None
+        return
+    if marker and not provider and not setup:
+        return
+    if setup:
+        await session.commit()  # 授权期间不占用数据库连接。
+    available = await desktop_codex.authorize(binary, interactive=setup)
+    if setup and not available:
+        raise ValueError("没有检测到 Codex 登录，请完成浏览器授权后重试")
+    created = provider is None
+    if created:
         provider = ModelProvider(
             key="codex-local", name="本机 Codex", protocol="openai", sort_order=50, mock_mode="off"
         )
         session.add(provider)
         await session.flush()
-        session.add(AppSetting(
+        await session.merge(AppSetting(
             key=CODEX_SEED_MARKER_KEY, value={"provider_id": provider.id}, description="桌面版 Codex 连接"
+        ))
+    if created or setup:
+        fresh = created and available and await session.scalar(select(User.id).limit(1)) is None
+        existing = set(await session.scalars(
+            select(ModelEntry.upstream_model).where(ModelEntry.provider_key == provider.key)
         ))
         for scene, model, name in (
             ("text_generation", "codex-text", "Codex 文本"),
             ("image_generation", "codex-image", "Codex 文生图"),
         ):
+            if model in existing:
+                continue
             if fresh:
                 await clear_default(session, scene, None)
             session.add(ModelEntry(
                 provider_key=provider.key, scene=scene, upstream_model=model,
                 display_name=name, is_default=fresh, **entry_defaults(scene, model, name),
             ))
-    elif provider is None or marker.value.get("provider_id") != provider.id:
-        return
+    if setup:
+        provider.enabled = True
     provider.base_url = f"http://127.0.0.1:{settings.port}/api/v1/codex-image"
     provider.api_key_enc = settings.codex_image_token if available else None
     await session.flush()

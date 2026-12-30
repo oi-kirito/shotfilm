@@ -17,6 +17,12 @@ export type TaskLiveBoard = {
   steps: GenStep[]
   items: GenItem[]
   attemptLabel: string
+  previous?: { label: string; text: string; items: GenItem[] }
+  reconnecting?: boolean
+}
+
+function analysisStep(steps: GenStep[]) {
+  return [...steps].reverse().find((step) => step.state !== 'todo' && step.state !== 'skipped')
 }
 
 const EMPTY: TaskLiveBoard = { live: false, text: '', thinking: false, steps: [], items: [], attemptLabel: '' }
@@ -39,6 +45,7 @@ export function useTaskLiveBoard(taskId: string | null | undefined, enabled: boo
     let timer: number | null = null
     let frame: number | null = null
     let failures = 0
+    let completed: TaskLiveBoard['previous']
 
     /* 一帧最多刷新一次：长文本打字机效果也不卡 */
     const flush = () => {
@@ -73,6 +80,8 @@ export function useTaskLiveBoard(taskId: string | null | undefined, enabled: boo
         const out = await subscribeTaskLive(taskId, {
           onSnapshot: (snap) => commit({
             live: true,
+            reconnecting: false,
+            previous: !snap.text ? completed : undefined,
             text: snap.text ?? '',
             thinking: !!snap.thinking,
             steps: snap.steps ?? [],
@@ -84,15 +93,24 @@ export function useTaskLiveBoard(taskId: string | null | undefined, enabled: boo
           onSteps: (steps) => commit({ steps }),
           onStep: () => undefined,
           onItem: (item) => commit({ items: [...liveRef.current.items, item] }),
-          onAttempt: (label) => commit({ text: '', items: [], thinking: false, attemptLabel: label }),
+          onAttempt: (label) => {
+            completed = undefined
+            commit({ text: '', items: [], thinking: false, attemptLabel: label, previous: undefined })
+          },
         }, c.signal)
         if (stopped) return
         failures = 0
         if (out === 'absent') {
           /* 没有看板：退回轮询显示 */
-          commit(EMPTY, true)
-          later(Date.now() - taskStreamMissing.at < 5_000 ? MISSING_COOLDOWN_MS : ABSENT_RETRY_MS)
+          if (analysis && liveRef.current.text) commit({ reconnecting: true }, true)
+          else commit(EMPTY, true)
+          later(Date.now() - taskStreamMissing.at < 5_000 ? MISSING_COOLDOWN_MS : analysis ? 800 : ABSENT_RETRY_MS)
           return
+        }
+        // 同一任务换阶段会重开看板，只保留上一轮成功返回的可读内容。
+        if (analysis && out.status === 'done' && liveRef.current.text) {
+          const step = analysisStep(liveRef.current.steps)
+          if (step) completed = { label: step.detail || step.label, ...analysisPreview(liveRef.current.text, step.key) }
         }
         /* end 或连接断开：任务多半还在跑（effect 还在就说明调用方认为它没结束），稍后重新订阅 */
         commit({ thinking: false }, true)
@@ -101,7 +119,8 @@ export function useTaskLiveBoard(taskId: string | null | undefined, enabled: boo
       } catch {
         if (stopped) return
         failures += 1
-        commit(EMPTY, true)
+        if (analysis && liveRef.current.live) commit({ reconnecting: true, thinking: false }, true)
+        else commit(EMPTY, true)
         later(Math.min(30_000, 3_000 * 2 ** (failures - 1)))
       } finally {
         if (ctrl === c) ctrl = null
@@ -121,7 +140,9 @@ export function useTaskLiveBoard(taskId: string | null | undefined, enabled: boo
   const board = current.taskId === taskId && enabled ? current.board : EMPTY
   return useMemo(() => {
     if (!analysis || !board.live) return board
-    const phase = [...board.steps].reverse().find((step) => step.state !== 'todo' && step.state !== 'skipped')
-    return { ...board, ...analysisPreview(board.text, phase?.key ?? '') }
+    const preview = analysisPreview(board.text, analysisStep(board.steps)?.key ?? '')
+    const previous = !preview.text && !preview.items.length ? board.previous : undefined
+    const attemptLabel = board.reconnecting ? '正在重连' : previous ? '上一步 · ' + previous.label : board.attemptLabel
+    return { ...board, ...(previous || preview), attemptLabel }
   }, [analysis, board])
 }

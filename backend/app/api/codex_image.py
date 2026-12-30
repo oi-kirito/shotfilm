@@ -7,17 +7,19 @@ import os
 import re
 import secrets
 import subprocess
+from contextlib import aclosing
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
-from urllib.request import getproxies
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from PIL import Image
 from pydantic import BaseModel, Field
 
 from app.config import get_settings, resolve_codex_binary
+from app.services.desktop_codex import cli_env, stream_text
 
 router = APIRouter(prefix="/codex-image", include_in_schema=False)
 MODEL_ID = "codex-image"
@@ -30,10 +32,6 @@ _CHAT_IMAGE_MAX_PIXELS = 4096 * 4096
 _image_lock = asyncio.Lock()
 _text_lock = asyncio.Lock()
 _THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-_SAFE_ENV = {
-    "APPDATA", "CODEX_HOME", "HOME", "LOCALAPPDATA", "PATH", "PROGRAMDATA",
-    "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "WINDIR",
-}
 
 
 class ImageIn(BaseModel):
@@ -53,6 +51,7 @@ class ChatIn(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1)
     max_tokens: int | None = Field(default=None, gt=0)
     response_format: dict | None = None
+    preview: bool = False
 
 
 def _local_cli(request: Request) -> Path:
@@ -95,11 +94,7 @@ def _validate_chat_image(data: bytes, extension: str) -> None:
 
 
 def _run_cli(binary: Path, instruction: str, *, image: bool, references: list[str] | None = None) -> list[dict]:
-    env = {k: v for k, v in os.environ.items() if k.upper() in _SAFE_ENV}
-    # Windows 桌面代理可能只在系统设置中，CLI 子进程需要显式继承。
-    for scheme, value in getproxies().items():
-        if scheme in {"https", "no"}:
-            env[f"{scheme.upper()}_PROXY"] = value
+    env = cli_env()
     model_args = []
     if not image:
         settings = get_settings()
@@ -107,6 +102,8 @@ def _run_cli(binary: Path, instruction: str, *, image: bool, references: list[st
             model_args.extend(["--model", settings.codex_text_model])
         if settings.codex_text_reasoning_effort:
             model_args.extend(["-c", "model_reasoning_effort=" + json.dumps(settings.codex_text_reasoning_effort)])
+        if getattr(settings, "codex_text_service_tier", ""):
+            model_args.extend(["--service-tier", settings.codex_text_service_tier])
     with TemporaryDirectory(prefix="shotfilm-codex-") as workdir:
         attachments = []
         for index, reference in enumerate(references or []):
@@ -215,7 +212,7 @@ async def generate(body: ImageIn, binary: Path = Depends(_local_cli)) -> dict:
     return {"data": [{"b64_json": base64.b64encode(data).decode("ascii")}]}
 
 
-def _run_chat(binary: Path, body: ChatIn) -> dict:
+def _chat_input(body: ChatIn) -> tuple[str, list[str]]:
     json_mode = (body.response_format or {}).get("type") == "json_object"
     # 图片单独作为 CLI 附件，避免把整段 base64 写进对话。
     messages = []
@@ -252,6 +249,11 @@ def _run_chat(binary: Path, body: ChatIn) -> dict:
         "Keep it within the target token budget while returning a complete answer.\n"
         + json.dumps(conversation, ensure_ascii=False)
     )
+    return instruction, references
+
+
+def _run_chat(binary: Path, body: ChatIn) -> dict:
+    instruction, references = _chat_input(body)
     if references:
         events = _run_cli(binary, instruction, image=False, references=references)
     else:
@@ -265,7 +267,11 @@ def _run_chat(binary: Path, body: ChatIn) -> dict:
             break
     if not completed or not answer:
         raise HTTPException(422, "本机 Codex 没有返回完整文本")
-    if json_mode:
+    return _chat_result(body, answer, completed.get("usage") or {})
+
+
+def _chat_result(body: ChatIn, answer: str, usage: dict) -> dict:
+    if (body.response_format or {}).get("type") == "json_object":
         if answer.startswith("```") and answer.endswith("```"):
             answer = answer.partition("\n")[2][:-3].strip()
         try:
@@ -274,7 +280,6 @@ def _run_chat(binary: Path, body: ChatIn) -> dict:
             raise HTTPException(422, "本机 Codex 未返回完整 JSON") from exc
         if not isinstance(value, dict):
             raise HTTPException(422, "本机 Codex 未返回 JSON 对象")
-    usage = completed.get("usage") or {}
     prompt_tokens = usage.get("input_tokens", 0)
     output_tokens = usage.get("output_tokens", 0)
     choice = {"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}
@@ -290,10 +295,35 @@ def _run_chat(binary: Path, body: ChatIn) -> dict:
     }
 
 
+async def _preview_chat(binary: Path, body: ChatIn):
+    try:
+        instruction, _ = _chat_input(body)
+        stream = stream_text(binary, instruction, get_settings())
+        async with asyncio.timeout(_TEXT_TIMEOUT), _text_lock, aclosing(stream) as events:
+            async for event in events:
+                if "answer" in event:
+                    packet = {"result": _chat_result(body, event["answer"], event["usage"])}
+                else:
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+    except HTTPException as exc:
+        packet = {"error": exc.detail}
+    except TimeoutError:
+        packet = {"error": "本机 Codex 分析超时，未自动重发"}
+    except RuntimeError as exc:
+        packet = {"error": str(exc)}
+    except (OSError, KeyError, ValueError):
+        packet = {"error": "本机 Codex 无法启动或读取结果，请检查本机 Codex 版本"}
+    yield json.dumps(packet, ensure_ascii=False) + "\n"
+
+
 @router.post("/chat/completions")
-async def chat(body: ChatIn, binary: Path = Depends(_local_cli)) -> dict:
+async def chat(body: ChatIn, binary: Path = Depends(_local_cli)):
     if body.model != TEXT_MODEL_ID:
         raise HTTPException(422, "本机 Codex 渠道没有这个文本模型")
     if (body.response_format or {}).get("type") not in (None, "text", "json_object"):
         raise HTTPException(422, "本机 Codex 文本仅支持纯文本或 JSON 对象")
+    if body.preview and get_settings().desktop_mode:
+        if any(not isinstance(message.content, str) for message in body.messages):
+            raise HTTPException(422, "剧本分析预览仅支持文本")
+        return StreamingResponse(_preview_chat(binary, body), media_type="application/x-ndjson")
     return await _run_serial(_text_lock, _run_chat, binary, body)

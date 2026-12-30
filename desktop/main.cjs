@@ -317,6 +317,8 @@ async function startLocalBackend() {
   if (app.isPackaged) {
     env.FFMPEG_PATH = path.join(process.resourcesPath, 'bin', 'ffmpeg.exe')
     env.FFPROBE_PATH = path.join(process.resourcesPath, 'bin', 'ffprobe.exe')
+    env.FRONTEND_DIST ||= path.join(process.resourcesPath, 'app')
+    env.SHOTFILM_BUNDLED_CODEX = path.join(process.resourcesPath, 'codex', 'bin', 'codex.exe')
   }
 
   const child = spawn(launch.command, launch.args, {

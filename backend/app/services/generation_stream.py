@@ -154,6 +154,38 @@ def _delta_reasoning(delta: dict) -> int:
     return total
 
 
+async def desktop_completion(client, url: str, headers: dict, body: dict, on_preview) -> dict:
+    """本机桥接用 NDJSON 分开发送预览和最终结果。断流时不能把半稿当成成稿或重复扣费。"""
+    import httpx
+
+    from app.services.ark.client import ArkError
+
+    text = ""
+    # 本机 API 的 GZip 中间件会攒满压缩块才输出，短剧本会一直等到整轮结束。
+    headers = {**headers, "Accept-Encoding": "identity"}
+    try:
+        async with client.stream("POST", url, headers=headers, json={**body, "preview": True}) as response:
+            if response.status_code >= 400:
+                await response.aread()
+                data = response.json()
+                raise ArkError(data.get("detail") or data.get("error") or "本机模型请求失败",
+                               status_code=response.status_code)
+            async for line in response.aiter_lines():
+                if not line:
+                    continue
+                event = json.loads(line)
+                if event.get("error"):
+                    raise ArkError(event["error"], status_code=409)
+                if "result" in event:
+                    return event["result"]
+                if "preview" in event or "delta" in event:
+                    text = event["preview"] if "preview" in event else text + event["delta"]
+                    _call(on_preview, text)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise ArkError("本机模型连接中断，未自动重发，请检查连接", status_code=409) from exc
+    raise ArkError("本机模型未返回完整结果，未自动重发", status_code=409)
+
+
 async def stream_completion(
     client,
     body: dict,

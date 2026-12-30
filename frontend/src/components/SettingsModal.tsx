@@ -1606,6 +1606,9 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
   const [loadError, setLoadError] = useState('')
   const [selectedId, setSelectedId] = useState(() => readLocal(LAST_VENDOR_KEY))
   const [tests, setTests] = useState<Record<string, TestState>>({})
+  const [configuring, setConfiguring] = useState<'Codex' | 'Gemini'>()
+  const [setupError, setSetupError] = useState('')
+  const [geminiSession, setGeminiSession] = useState(0)
   const detailRef = useRef<HTMLDivElement>(null)
 
   const loadProviders = useCallback(async () => {
@@ -1737,6 +1740,31 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
     if (ok) await loadUsage()
   }
 
+  async function setupLocal(name: 'Codex' | 'Gemini') {
+    if (configuring) return
+    const codex = name === 'Codex'
+    const key = codex ? 'codex-local' : 'gemini-desktop'
+    setConfiguring(name)
+    setSetupError('')
+    try {
+      const info = await post<{ connected: boolean }>(
+        codex ? '/models/desktop-codex' : '/models/desktop-gemini', codex ? {} : { action: 'setup' },
+      )
+      await refreshAll()
+      if (!codex) setGeminiSession(n => n + 1)
+      setTests(current => ({ ...current, [key]: {} }))
+      select('provider:' + key)
+      if (info.connected) {
+        window.dispatchEvent(new Event(REFRESH_MODELS_EVENT))
+        toast.ok(name + ' 已连接，可在模型选择器中使用')
+      }
+    } catch (error) {
+      setSetupError(errorText(error))
+    } finally {
+      setConfiguring(undefined)
+    }
+  }
+
   if (providers === null) return <div className="sh-set-loading"><Spin />正在读取模型服务…</div>
 
   const providerOf = (key: string) => providers.find((item) => item.key === key)
@@ -1792,6 +1820,7 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
       name: nameOf(winner),
       runtimeLabel: typeof runtime === 'string' ? runtime.trim() || undefined : undefined,
       sub: down && provider?.base_url === 'shotfilm://gemini' ? '到 Gemini 内置中登录'
+        : down && localDesktop && winner.provider_key === 'codex-local' ? '点一键配置登录 Codex'
         : down ? `${providerName} · ${provider && !provider.has_key ? '还没填 API Key' : '暂时用不了'}` : mock ? `${providerName} · 只返回演示素材` : providerName,
       vendor: provider ? `provider:${provider.key}` : firstVendorFor(scene),
       choices,
@@ -1811,7 +1840,8 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
     const test = tests[provider.key]
     if (test?.testing) return { tone: 'muted', text: '测试中' }
     if (!provider.enabled) return { tone: 'muted', text: '已停用' }
-    if (provider.base_url === 'shotfilm://gemini' && !provider.has_key) return { tone: 'warn', text: '待登录' }
+    if (provider.base_url === 'shotfilm://gemini') return provider.has_key ? { tone: 'ok', text: '已配置' } : { tone: 'warn', text: '待登录' }
+    if (localDesktop && provider.key === 'codex-local' && !provider.has_key) return { tone: 'warn', text: '待登录' }
     if (!provider.has_key && provider.protocol !== 'muse2api') return { tone: 'warn', text: '缺 Key' }
     if (test?.result && !test.result.ok) return { tone: 'bad', text: '未通过' }
     return { tone: 'ok', text: '可用' }
@@ -1874,8 +1904,19 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
       <section className="sh-set-usage" aria-label="当前使用的模型">
         <header>
           <b>当前使用</b>
-          <small>没在节点或项目里单独选模型时，用的就是这几个</small>
+          <small>{configuring === 'Codex' ? '正在检查登录，如打开浏览器请完成授权' : configuring === 'Gemini' ? '正在检查专用浏览器和登录状态' : '没在节点或项目里单独选模型时，用的就是这几个'}</small>
+          {localDesktop && isAdmin && <>
+            <span className="sh-grow" />
+            {(['Codex', 'Gemini'] as const).map(name => (
+              <button type="button" key={name} className="sh-set-btn sm" disabled={!!configuring}
+                onClick={() => void setupLocal(name)}>
+                {configuring === name ? <Spin size={13} /> : <Link2 size={13} />}
+                {configuring === name ? '正在配置 ' : '一键配置 '}{name}
+              </button>
+            ))}
+          </>}
         </header>
+        {setupError && <div className="sh-set-note warn" role="alert">{setupError}</div>}
         <div className="cells">
           {SCENE_ORDER.map((scene) => {
             const info = sceneUse(scene.key)
@@ -1919,6 +1960,7 @@ function ModelsSection({ isAdmin }: { isAdmin: boolean }) {
         <div ref={detailRef} className="sh-set-vdetail">
           {localDesktop && selected?.kind === 'provider' && selected.provider.base_url === 'shotfilm://gemini' ? (
             <GeminiSettings
+              key={geminiSession}
               connected={selected.provider.has_key}
               defaults={{ text: sceneUse('text').value, image: sceneUse('image').value }}
               onDefault={setDefault}
@@ -2051,7 +2093,7 @@ function ProviderPanel({
         <span className="ab">{abbrOf(provider.name)}</span>
         <b>{view.name}</b>
         {provider.active ? <Badge tone="accent">默认</Badge> : null}
-        {!provider.enabled ? <Badge tone="muted">已停用</Badge> : !provider.has_key ? <Badge tone="warn">缺 Key</Badge> : !testing && !result ? <Badge tone="ok">可用</Badge> : null}
+        {!provider.enabled ? <Badge tone="muted">已停用</Badge> : !provider.has_key ? <Badge tone="warn">{automaticCodex ? '待登录' : '缺 Key'}</Badge> : !testing && !result ? <Badge tone="ok">可用</Badge> : null}
         {testing ? <Badge tone="muted"><Spin size={11} />测试中…</Badge> : result ? <Badge tone={result.ok ? 'ok' : 'bad'}>{result.ok ? '通过' : '未通过'}</Badge> : null}
         <span className="sh-grow" />
         {isAdmin ? (
@@ -2081,7 +2123,7 @@ function ProviderPanel({
       {automaticCodex && <div className="sh-set-note">
         {provider.has_key
           ? '地址与密钥由桌面版自动管理。生成时使用本机 Codex 的登录状态和额度。'
-          : '未找到本机 Codex。安装后重新打开 ShotFilm 即可连接。'}
+          : '点击上方「一键配置 Codex」完成登录，无需填写地址和密钥。'}
       </div>}
 
       <div className="sh-set-grid2">

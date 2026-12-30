@@ -14,7 +14,8 @@ from app.deps import CurrentUser, SessionDep
 from app.models import ComfyWorkflow, Conversation
 from app.schemas import ImageGenIn, PromptPolishIn, TextDraftIn, VideoGenIn
 from app.services import tasks as task_svc
-from app.services.ark import get_ark_client
+from app.services.ark import ArkError, get_ark_client
+from app.services import desktop_gemini
 from app.services.ark.text import chat as ark_chat
 from app.services.model_catalog import resolve
 from app.services.comfyui import detect_fields, is_h3_video_workflow
@@ -222,6 +223,8 @@ async def text_draft(body: TextDraftIn, user: CurrentUser, session: SessionDep) 
             timeout_sec=120,
         )
     except Exception as exc:
+        if entry.provider_key == desktop_gemini.KEY and isinstance(exc, ArkError):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "文本模型请求失败，请稍后重试或检查模型服务") from exc
     if not (result.text or "").strip():
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "文本模型没有返回正文，请重试")
@@ -290,6 +293,8 @@ async def polish_prompt(body: PromptPolishIn, user: CurrentUser, session: Sessio
             timeout_sec=60,
         )
     except Exception as exc:  # noqa: BLE001 —— 上游挂了不该让按钮报错，退回本地兜底
+        if entry and entry.provider_key == desktop_gemini.KEY and isinstance(exc, ArkError):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
         if h3 and body.workflow_id:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, "H3 英文预览解析失败，请重试") from exc
         logger.warning("提示词解析失败，退回本地兜底：%s", exc)

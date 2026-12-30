@@ -27,7 +27,7 @@ def describe(monkeypatch, tmp_path):
     monkeypatch.setattr(codex_image, "get_settings", lambda: SimpleNamespace(
         codex_text_model="local-text", codex_text_reasoning_effort="low",
     ))
-    monkeypatch.setattr(codex_image, "getproxies", lambda: {})
+    monkeypatch.setattr("app.services.desktop_codex.getproxies", lambda: {})
     monkeypatch.setattr(codex_image.subprocess, "run", lambda *a, **kw: pytest.fail("Unexpected CLI call"))
     client = TestClient(app)
 
