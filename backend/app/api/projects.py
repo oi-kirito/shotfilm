@@ -2768,9 +2768,14 @@ async def _split_mismatch_episode_ids(
     cfg = project.config_json if isinstance(project.config_json, dict) else {}
     per_episode = cfg.get("episode_video_models") if isinstance(cfg.get("episode_video_models"), dict) else {}
     targets = {eid: str(per_episode.get(eid) or cfg.get("video_model") or "") for eid in suspects}
+    from app.services.tasks.handlers.h3_precompile import api_h3_entry
+
+    api_models = {v for v in set(targets.values()) if not v.startswith(_COMFY_VIDEO_PREFIX)
+                  and await api_h3_entry(session, v) is not None}
+    mismatches = {eid for eid, v in targets.items() if v in api_models}
     wf_ids = {v[len(_COMFY_VIDEO_PREFIX):] for v in targets.values() if v.startswith(_COMFY_VIDEO_PREFIX)}
     if not wf_ids:
-        return set()
+        return mismatches
     rows = (
         await session.execute(
             select(ComfyWorkflow).where(ComfyWorkflow.id.in_(wf_ids), ComfyWorkflow.user_id == user_id)
@@ -2780,7 +2785,7 @@ async def _split_mismatch_episode_ids(
         row.id for row in rows
         if row.output_type == "video" and comfy_service.is_h3_video_workflow(row.workflow_json or {})
     }
-    return {
+    return mismatches | {
         eid for eid, v in targets.items()
         if v.startswith(_COMFY_VIDEO_PREFIX) and v[len(_COMFY_VIDEO_PREFIX):] in h3_ids
     }

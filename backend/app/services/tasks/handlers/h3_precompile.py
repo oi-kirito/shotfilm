@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from app.models import ComfyWorkflow, Project, ProjectAsset, ProjectClip, ProjectFragment
 from app.services import comfyui as comfy_service
+from app.services.ark import chenyu
 from app.services.h3_compile_cache import (
     PRECOMPILE_CONCURRENCY,
     PRECOMPILE_TASK_TYPE,
@@ -44,6 +45,32 @@ def video_target(project, episode_id: str | None = None, models: dict | None = N
     return str(raw or config.get("video_model") or "")
 
 
+def is_api_h3(entry) -> bool:
+    """与出片按同一模型配置和渠道协议识别 H3，不依赖显示名称。"""
+    from app.services.ark import get_ark_client
+    from app.services.video_prompt_profiles import H3, resolve_video_prompt_profile
+
+    if not getattr(entry, "upstream_model", None):
+        return False
+    if chenyu.is_entry(entry):
+        return True
+    provider = getattr(entry, "provider_key", None)
+    protocol = getattr(get_ark_client(provider), "protocol", None) if provider else None
+    return resolve_video_prompt_profile(entry, protocol) is H3
+
+
+async def api_h3_entry(session, target=""):
+    """仅在未指定目标时使用可用的默认模型，避免覆盖本集的选择。"""
+    from app.services.model_catalog import resolve
+
+    if (target and ":" not in target) or (not target and session is None):
+        return None
+    entry = await resolve(session, target or None, scene="video_generation")
+    if target and getattr(entry, "model_str", target) != target:
+        return None
+    return entry if is_api_h3(entry) else None
+
+
 def needs_text_compile(fields: dict) -> bool:
     """U24 多参考工作流且走文本模型编译（不是原生首帧、不是直提工作台稿、不是本地看图）。"""
     if fields.get("first_frame"):
@@ -67,10 +94,10 @@ async def h3_text_workflow(session, user_id: str, project, episode_id: str | Non
 
 async def u24_text_workflow(session, user_id: str, project, episode_id: str | None = None,
                             models: dict | None = None):
-    """目标视频是 U24 这类走文本编译的 H3 工作流时返回工作流（不看提示词方式）。"""
+    """返回需要 H3 文本编译的本地工作流或 API 模型条目。"""
     target = video_target(project, episode_id, models)
     if not target.startswith(COMFY_VIDEO_PREFIX):
-        return None
+        return await api_h3_entry(session, target)
     workflow = await session.get(ComfyWorkflow, target[len(COMFY_VIDEO_PREFIX):].strip())
     if workflow is None or workflow.user_id != user_id or (workflow.output_type or "") != "video":
         return None
@@ -119,7 +146,7 @@ async def h3_compile_inputs(session, project, clip, workflow, *,
     """复现出片时 U24 路径交给编译器的输入；稿件不是六段式（不需要编译）时返回 None。
 
     出片：native_frames → reference_offset=0；reference_limit=_comfy_reference_limit；
-    人物参考方式 resolve_character_reference_mode(None, fields)；include_saved_edits=True；
+    人物参考方式取自工作流字段或视频模型配置；include_saved_edits=True；
     附加参考图 = 成员 ref_image_urls 的绝对地址去重后接在身份参考图后面。
     参考图超过工作流上限时抛 ValueError（中文原因，与出片时相同）。
     """
@@ -127,21 +154,20 @@ async def h3_compile_inputs(session, project, clip, workflow, *,
     from app.services.tasks.handlers import comic as comic_handlers
     from app.services.video_prompt_profiles import H3, resolve_character_reference_mode
 
-    graph = workflow.workflow_json or {}
-    fields = {**comfy_service.detect_fields(graph), **(workflow.field_map or {})}
+    fields = comic_handlers._h3_target_fields(workflow)
     members = (await session.execute(select(ProjectFragment).where(
         ProjectFragment.clip_id == clip.id,
     ).order_by(ProjectFragment.index.asc()))).scalars().all()
     if not members:
         return None
     limit = comic_handlers.ComicRenderEpisode._comfy_reference_limit(workflow)
-    mode = resolve_character_reference_mode(None, fields)
+    mode = resolve_character_reference_mode(workflow, fields)
     clip_cast = await comic_handlers._clip_character_override(session, clip, members)
     source, _ = await comic_handlers._clip_video_prompt(
         session, clip, list(members), profile=H3, project=project, reference_limit=limit,
         override_character_ids=clip_cast,
         character_reference_mode=mode, reference_offset=0,
-        include_reference_definitions=True, include_saved_edits=True,
+        include_reference_definitions=True, include_saved_edits=True, t8=chenyu.is_entry(workflow),
     )
     if require_workbench and not source.startswith("subject_definitions:"):
         return None

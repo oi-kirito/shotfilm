@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from app.models import ComfyWorkflow, ProjectAsset
 from app.services import comfyui, h3_official, model_catalog, storage
+from app.services.ark import chenyu
 from app.services.clip_looks import apply_clip_looks
 from app.services.tasks.handlers import comic
 from app.services.video_prompt_profiles import AGNES, GENERIC, H3, MUSE, resolve_video_prompt_profile
@@ -24,6 +25,8 @@ async def _target(session, user_id, model):
     entry = await model_catalog.resolve(session, model, scene="video_generation")
     if not entry:
         return "", GENERIC, None, None
+    if chenyu.is_entry(entry):
+        return entry.display_name or entry.upstream_model, H3, chenyu.MAX_IMAGES, {}
     protocol = getattr(comic.get_ark_client(entry.provider_key), "protocol", None)
     profile = resolve_video_prompt_profile(entry, protocol)
     limit = comic._openai_ref_limit(entry.upstream_model) if profile is AGNES else None

@@ -2,7 +2,8 @@ import { expect, test } from '@playwright/test'
 
 test('clip shows its episode voice, manual override, and saved choice after reopening', async ({ page }) => {
   const episode = { id: 'e2', project_id: 'stage-voice', index: 2, title: '第二集', status: 'ready' }
-  const looks = ['幼年', '少年'].map((label, i) => ({ id: String(i), label, url: `/portrait-${i}.png` }))
+  const looks = ['幼年', '少年', '成年', '青年', '学生', '制服', '正装', '晚年']
+    .map((label, i) => ({ id: String(i), label, url: `/portrait-${i}.png` }))
   const plans = looks.map((look, i) => ({
     id: 'p' + i, label: look.label, from_episode: i + 1, look_id: look.id, voice_key: i ? 'male_young' : 'child',
   }))
@@ -30,7 +31,7 @@ test('clip shows its episode voice, manual override, and saved choice after reop
     return route.fulfill({ json })
   })
   await page.goto('/comic/stage-voice?episode=e2')
-  const picker = page.getByRole('combobox', { name: '陆云的片段形象' })
+  const picker = page.getByRole('button', { name: '陆云的片段形象' })
   await expect(page.getByText('声音 · 少年 · 青年男声')).toBeVisible()
   const thumb = page.locator('[data-peek-anchor="lu"]')
   await expect(thumb.locator('img')).toHaveAttribute('src', /portrait-1/)
@@ -41,14 +42,30 @@ test('clip shows its episode voice, manual override, and saved choice after reop
   await preview.getByRole('button', { name: '试听声音：青年男声' }).click()
   await sample
   await page.keyboard.press('Escape')
-  await picker.selectOption('0')
+  await picker.press('ArrowDown')
+  const auto = page.getByRole('option', { name: '自动：少年' })
+  await expect(auto).toBeFocused()
+  await auto.press('End')
+  const last = page.getByRole('option', { name: '晚年' })
+  await expect(last).toBeFocused()
+  await expect(last).toBeInViewport({ ratio: 0.98 })
+  await last.press('Escape')
+  await expect(picker).toBeFocused()
+  await picker.press('Enter')
+  await expect(auto).toBeFocused()
+  await auto.press('ArrowDown')
+  const current = page.getByRole('option', { name: '幼年（当前）' })
+  await expect(current).toBeFocused()
+  await current.press('Enter')
   await expect(page.getByText('声音 · 幼年 · 童声')).toBeVisible()
+  await expect(picker).toBeFocused()
   await expect(thumb.locator('img')).toHaveAttribute('src', /portrait-0/)
   await expect(page.getByRole('button', { name: '试听声音：童声' })).toBeVisible()
   await page.reload()
-  await expect(picker).toHaveValue('0')
+  await expect(picker).toHaveText('幼年（当前）')
   await expect(page.getByText('声音 · 幼年 · 童声')).toBeVisible()
-  await picker.selectOption('')
+  await picker.click()
+  await auto.click()
   await expect(page.getByText('声音 · 少年 · 青年男声')).toBeVisible()
 })
 

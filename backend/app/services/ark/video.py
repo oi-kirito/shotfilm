@@ -21,6 +21,7 @@ import logging
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
+from app.services.ark import chenyu
 from app.services.ark.client import ArkClient, ArkError
 
 logger = logging.getLogger(__name__)
@@ -307,7 +308,8 @@ def _openai_media(
 
 
 def _openai_ref_limit(model: str) -> int:
-    """Flash 参考图最多 5 张，其余档位最多 8 张。"""
+    if model == chenyu.MODEL:
+        return chenyu.MAX_IMAGES
     if "flash" in (model or "").lower():
         return _OPENAI_FLASH_REF_LIMIT
     return _OPENAI_REF_LIMIT
@@ -358,6 +360,7 @@ async def _create_openai_video_task(
     resolution: str,
     ratio: str | None,
     timeout_sec: float | None,
+    h3: bool = False,
 ) -> str:
     """OpenAI Videos 兼容渠道建任务：`POST /videos`，字段平铺。
 
@@ -375,7 +378,7 @@ async def _create_openai_video_task(
         "model": model,
         "prompt": prompt,
         "mode": mode,
-        "seconds": "15" if duration == 15 and is_qingyu_h3(client, model) else _openai_seconds(duration),
+        "seconds": "15" if duration == 15 and (h3 or is_qingyu_h3(client, model)) else _openai_seconds(duration),
         "size": _openai_size(resolution, model),
         "n": 1,
     }
@@ -419,6 +422,7 @@ async def create_video_task(
     timeout_sec: float | None = None,
     protocol: str | None = None,
     video_version: str | None = None,
+    h3: bool = False,
 ) -> str:
     """提交视频任务，返回上游 task id。"""
     # 建任务本该秒回；上游不回时不能跟着全局 read 超时（300s）干等 5 分钟。
@@ -440,6 +444,22 @@ async def create_video_task(
         bool(image_url),
     )
     _require_live_client(client)
+
+    if model == chenyu.MODEL:
+        from app.services.tasks.video_submission import video_create_request
+
+        chenyu.check_client(client)
+        if ref_video_urls or last_frame_url or image_role == "last_frame":
+            raise ArkError("晨羽 T8 仅支持图片和音频参考，请移除参考视频或指定尾帧", status_code=400)
+        body = chenyu.request_body(
+            prompt=prompt, images=([image_url] if image_url else []) + (extra_ref_urls or []),
+            audios=ref_audio_urls or [], duration=duration, ratio=ratio, resolution=resolution,
+        )
+        data = await video_create_request(client, "/videos", json_body=body, read_sec=timeout_sec)
+        task_id = _openai_task_id(data)
+        if not task_id:
+            raise ArkError("晨羽 T8 未返回任务编号，请在晨羽后台核对后再试")
+        return task_id
 
     if last_frame_url:
         channel = getattr(client, "protocol", "ark")
@@ -496,6 +516,7 @@ async def create_video_task(
             resolution=resolution,
             ratio=ratio,
             timeout_sec=timeout_sec,
+            h3=h3,
         )
 
     content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
@@ -579,6 +600,8 @@ async def poll_video_task(
 ) -> VideoTaskStatus:
     """查询一次任务状态。poller 会周期性调用它。"""
     _require_live_client(client)
+    if model == chenyu.MODEL:
+        chenyu.check_client(client)
 
     if protocol == "muse2api" or getattr(client, "protocol", "") == "muse2api":
         from app.services.ark import muse
@@ -595,7 +618,7 @@ async def poll_video_task(
         return await _poll_media_video_task(client, task_id)
 
     if _is_openai(client):
-        if is_qingyu_h3(client, model):
+        if model == chenyu.MODEL or is_qingyu_h3(client, model):
             data = await client.request("GET", f"/videos/{quote(task_id, safe='')}")
         else:
             data = await client.request("GET", _openai_poll_path(task_id, model))
@@ -609,6 +632,8 @@ async def poll_video_task(
             url = url or _openai_video_url(data)
             data = {**data, **payload, "status": raw_status}
         status = _STATUS_MAP.get(raw_status, "running")
+        if model == chenyu.MODEL and status == "succeeded":
+            url = url or payload.get("content_url") or chenyu.content_url(task_id)
         error = None
         if status == "failed":
             err = data.get("error")

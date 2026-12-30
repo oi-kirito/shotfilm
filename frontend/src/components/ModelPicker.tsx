@@ -4,6 +4,7 @@ import type { ChipOption } from './ChipSelect'
 import { IconCheck, IconChevron } from './Icons'
 import { openSettings, REFRESH_MODELS_EVENT } from '../lib/settingsEvents'
 import { get } from '../lib/api'
+import { isChenyuT8 } from '../lib/chenyuT8'
 import { useToast } from '../lib/store'
 import type { ModelItem, ModelsOut } from '../lib/types'
 import { placeFloating, placeSide, samePlacement, type FloatingPlacement } from '../lib/floatingPlacement'
@@ -330,7 +331,8 @@ function SceneModelPicker({
   onChange: (modelStr: string) => void
   disabled?: boolean
   onSpecs?: (specs: Record<string, string[] | number[]>) => void
-  onH3ReferenceWorkflow?: (id: string | null) => void
+  /** H3 多参考目标。ComfyUI 返回工作流 id，API 返回含渠道的完整 model_str。 */
+  onH3ReferenceWorkflow?: (target: string | null) => void
   /**
    * 列表拉回来后，value 为空时是否自动选中默认模型。
    * 默认 true（独立使用时省得父组件自己挑一个；优先用该用途「上次用过」的模型）；
@@ -509,12 +511,6 @@ function SceneModelPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, value, autoDefault, preserveUnavailable])
 
-  useEffect(() => {
-    const selected = comfyWorkflows.find((workflow) => value === COMFY_WORKFLOW_VALUE_PREFIX + workflow.id)
-    const fields = { ...selected?.detected_fields, ...selected?.field_map }
-    onH3ReferenceWorkflow?.(selected?.prompt_profile === 'h3' && !fields.first_frame ? selected.id : null)
-  }, [comfyWorkflows, onH3ReferenceWorkflow, value])
-
   const sceneDefault = followScene && data ? usableDefaultOf(data.models) : undefined
   useEffect(() => {
     if (data) {
@@ -684,16 +680,17 @@ function SceneModelPicker({
       (models || []).find((m) => m.is_default && unavailableReason(m) === ''),
     [models],
   )
-  const promptFormat = (() => {
-    if (!onPromptFormat || loading) return ''
-    if (value.startsWith(COMFY_WORKFLOW_VALUE_PREFIX)) {
-      const wf = comfyWorkflows.find((w) => `${COMFY_WORKFLOW_VALUE_PREFIX}${w.id}` === value)
-      const key = String(wf?.prompt_profile || 'generic').toLowerCase()
-      return wf ? PROMPT_FORMAT_LABELS[key] || PROMPT_FORMAT_LABELS.generic : ''
-    }
-    const m = value ? (models || []).find((x) => x.model_str === value) : fallbackModel
-    return m ? PROMPT_FORMAT_LABELS[modelPromptFormat(m)] : ''
-  })()
+  const workflow = isWorkflow ? comfyWorkflows.find(w => COMFY_WORKFLOW_VALUE_PREFIX + w.id === value) : undefined
+  const selectedModel = value ? models?.find(m => m.model_str === value) : fallbackModel
+  const profile = workflow ? String(workflow.prompt_profile || 'generic').toLowerCase()
+    : selectedModel ? modelPromptFormat(selectedModel) : isChenyuT8(value) ? 'h3' : ''
+  useEffect(() => {
+    const fields = { ...workflow?.detected_fields, ...workflow?.field_map }
+    onH3ReferenceWorkflow?.(profile === 'h3' && !fields.first_frame
+      ? workflow?.id || selectedModel?.model_str || value : null)
+  }, [workflow, selectedModel, profile, value, onH3ReferenceWorkflow])
+  const promptFormat = onPromptFormat && !loading && profile
+    ? PROMPT_FORMAT_LABELS[profile] || PROMPT_FORMAT_LABELS.generic : ''
   const onPromptFormatRef = useRef(onPromptFormat)
   onPromptFormatRef.current = onPromptFormat
   useEffect(() => {

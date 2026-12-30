@@ -24,6 +24,7 @@ import {
 import { createPortal, flushSync } from 'react-dom'
 import { buildProductionNodes } from '../lib/productionWorkflow'
 import { batchVideoOrder, canvasReadingOrder, cutForCast, durationPresets, editedShotParams, shotVoiceActors, voiceOutsideShot } from '../lib/canvasShot'
+import { isChenyuT8, T8_RATIOS, T8_RESOLUTIONS, videoResolution } from '../lib/chenyuT8'
 import {
   ArrowRight, ArrowUp, AudioLines, Camera, Clapperboard, Columns2, Crop, EyeOff, PenLine, FlipHorizontal, Grid3x3, Group, Hand, ImagePlus, Layers, LayoutGrid,
   ListChecks, Maximize2, MoreHorizontal, MousePointer2, MoveDiagonal2, Rewind, RotateCw, Scissors, ScrollText, Search, SkipBack, SkipForward,
@@ -324,7 +325,8 @@ export function promptPolishContext(node: FlowNode, nodes: FlowNode[], edges: Ed
       ? generation.data.workflow_id || null : null,
     duration: generation?.data.nodeType === 'video_generation'
       ? Number(generation.data.params?.duration ?? generation.data.duration) || null : null,
-    input_mode: useComfy && references ? 'ref2va'
+    input_mode: generation && isChenyuT8(generationPickerValue(generation.data)) && (references || first) ? 'ref2va'
+      : useComfy && references ? 'ref2va'
       : first && last ? 'fl2va' : first ? 'i2va' : last ? 'l2va'
       : references ? 'ref2va' : 't2va',
   }
@@ -335,8 +337,15 @@ export function comfyWorkflowIsV2V(workflow?: ComfyWorkflowOption): boolean {
 }
 
 function isH3VideoNode(data: CanvasGraphNodeData, workflows: ComfyWorkflowOption[]) {
-  return data.nodeType === 'video_generation' && data.execution_engine === 'comfyui' &&
-    workflows.some((workflow) => workflow.id === data.workflow_id && workflow.prompt_profile === 'h3')
+  return data.nodeType === 'video_generation' && (
+    isChenyuT8(generationPickerValue(data)) || (data.execution_engine === 'comfyui' &&
+      workflows.some((workflow) => workflow.id === data.workflow_id && workflow.prompt_profile === 'h3'))
+  )
+}
+
+function h3PromptTarget(data: CanvasGraphNodeData) {
+  const model = generationPickerValue(data)
+  return isChenyuT8(model) ? model : data.workflow_id
 }
 
 export function comfyWorkflowLabel(workflow: ComfyWorkflowOption): string {
@@ -1470,7 +1479,7 @@ function nodeSummary(data: FlowData) {
   if (data.nodeType === 'video_generation') {
     const params = data.params || {}
     if (data.execution_engine === 'comfyui') return 'ComfyUI 视频'
-    return `${params.duration || 5} 秒 · ${params.resolution || '720p'}`
+    return `${params.duration || 5} 秒 · ${videoResolution(generationPickerValue(data), params)}`
   }
   if (data.nodeType === 'audio_generation') {
     const params = data.params || {}
@@ -1505,7 +1514,7 @@ function composerSettingsSummary(data: FlowData) {
     return `${String(params.ratio || '9:16')} · ${String(params.size || '2K')}`
   }
   if (data.nodeType === 'video_generation') {
-    return `${String(params.ratio || '9:16')} · ${String(params.resolution || '720p')} · ${Number(params.duration || 5)}s`
+    return `${String(params.ratio || '9:16')} · ${videoResolution(generationPickerValue(data), params)} · ${Number(params.duration || 5)}s`
   }
   if (data.nodeType === 'audio_generation') {
     return `${Number(params.duration || 30)}s · ${params.instrumental ? '纯音乐' : '含人声'}`
@@ -2518,12 +2527,13 @@ function videoInputs(id: string, data: FlowData, editor: CanvasEditorActions, as
       editor.comfyWorkflows.find(item => item.id === data.workflow_id)?.operation === 'character_swap') {
     return { frameSlots: [], references: assets }
   }
+  const t8 = isChenyuT8(generationPickerValue(data))
   const frameSlots = (['first_frame', 'tail_frame'] as const).map(role => {
     const source = editor.upstream.find(item => item.role === role) ||
       (role === 'first_frame' ? editor.upstream.find(item => item.role === 'continuity') : undefined)
     const assetId = source && editor.referenceNodeAssetIdsByNode.get(id)?.get(source.id)
     return { role, source, asset: assets.find(item => item.id === assetId) }
-  })
+  }).filter(slot => !t8 || slot.role !== 'tail_frame' || slot.source)
   return { frameSlots, references: assets.filter(asset => !frameSlots.some(slot => slot.asset === asset)) }
 }
 
@@ -3849,7 +3859,7 @@ export const PromptTextarea = forwardRef<PromptTextareaHandle, PromptTextareaPro
             <span>上传素材</span>
             <input
               type="file"
-              accept="image/*,video/*,audio/*"
+              accept={isChenyuT8(generationPickerValue(data)) ? 'image/*,audio/*' : 'image/*,video/*,audio/*'}
               multiple
               onChange={(event) => {
                 void uploadReferenceFiles(event.currentTarget.files)
@@ -5266,6 +5276,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   }, [showEditor])
   const referenceAssets = referenceAssetsProp
   const isV2V = nodeUsesV2VWorkflow(data, editor.comfyWorkflows)
+  const t8 = isChenyuT8(generationPickerValue(data))
   const isCharacterSwap = editor.comfyWorkflows.find((workflow) => workflow.id === data.workflow_id)?.operation === 'character_swap'
   useLayoutEffect(() => {
     if (!selected) return
@@ -5497,13 +5508,14 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
     data.nodeType === 'comfyui' ||
     Boolean(data.asset_url || data.audioUrl)
   const sourcePrompt = String(data.source_prompt ?? data.prompt ?? '')
-  const candidate = !candidateProp?.workflowId || candidateProp.workflowId === data.workflow_id
+  const h3Target = h3PromptTarget(data)
+  const candidate = !candidateProp?.workflowId || candidateProp.workflowId === h3Target
     ? candidateProp : null
   const h3Video = isH3VideoNode(data, editor.comfyWorkflows)
-  const showEnglish = h3Video && englishWorkflow === data.workflow_id
-  const englishDraft = candidate?.workflowId === data.workflow_id &&
+  const showEnglish = h3Video && englishWorkflow === h3Target
+  const englishDraft = candidate?.workflowId === h3Target &&
     candidate?.source === String(data.prompt || '').trim() && !candidate?.mock ? candidate?.prompt : undefined
-  const lastEnglish = data.run_state?.h3_workflow_id === data.workflow_id
+  const lastEnglish = data.run_state?.h3_workflow_id === h3Target
     ? data.run_state?.h3_execution_prompt : undefined
   const supportsPromptOptimization = !isCharacterSwap && [
     'prompt',
@@ -5559,7 +5571,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
   const composerQuality = String(
     isProjectAsset || data.nodeType === 'image_generation'
       ? data.params?.size || '2K'
-      : data.params?.resolution || '720p',
+      : videoResolution(generationPickerValue(data), data.params),
   )
   /* grsai gpt-image 这类模型不按档位出图：档位换成「自动尺寸」 */
   const composerSizeByModel = useSizeDecidedByModel(
@@ -5574,7 +5586,8 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
         : composerQuality
   const composerDuration = Number(data.params?.duration || 5)
   const audioSource = selected ? videoAudioSource(data, editor) : ''
-  const audioLabel = audioSource || `生成音频已${data.params?.generate_audio ? '开启' : '关闭'}`
+  const audioEnabled = t8 ? data.params?.generate_audio !== false : data.params?.generate_audio
+  const audioLabel = audioSource || `生成音频已${audioEnabled ? '开启' : '关闭'}`
   const mediaRatio = nodeAspectRatio(data)
   const ratioParts = mediaRatio.split('/').map((part) => Number(part.trim()))
   const ratioValue =
@@ -5593,7 +5606,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
       : data.nodeType === 'image_generation'
         ? `${String(data.params?.ratio || '9:16')} · ${String(data.params?.size || '2K')}`
         : data.nodeType === 'video_generation'
-          ? `${String(data.params?.duration || 5)} 秒 · ${String(data.params?.resolution || '720p')}`
+          ? `${String(data.params?.duration || 5)} 秒 · ${videoResolution(generationPickerValue(data), data.params)}`
           : data.nodeType === 'audio_generation'
             ? `${String(data.params?.duration || 30)} 秒 · ${data.params?.instrumental ? '纯音乐' : '含人声'}`
           : ''
@@ -7104,7 +7117,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                 <div className="sf-node-composer-media">
                   {/* 11-26：工作台同步来的片段（workspace_id）首尾帧连线不会保存、出片也不用，不显示这两个槽 */}
                   {frameSlots.length ? (
-                    <div className="sf-node-frame-inputs" aria-label="首尾帧输入">
+                    <div className="sf-node-frame-inputs" aria-label={t8 ? '开场参考图' : '首尾帧输入'}>
                       <input type="file" ref={frameInputRef} accept="image/png,image/jpeg,image/webp,image/gif" hidden
                         onChange={event => {
                           const input = event.currentTarget
@@ -7113,7 +7126,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                           input.value = ''
                         }} />
                       {frameSlots.map(({ role, source, asset }) => {
-                        const label = railRoleLabels[role]
+                        const label = t8 && role === 'first_frame' ? '开场' : railRoleLabels[role]
                         const continuity = source && source.role === 'continuity'
                         const action = source ? `定位${continuity ? '接戏视频' : label} ${source.label}` : `上传${label}`
                         return source ? (
@@ -7123,7 +7136,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                                 onMention={asset.type === 'image' ? image => composerPromptRef.current?.insertConnectedReference(image) : undefined} />
                             </div>}
                             <button type="button" className="sf-node-frame-slot is-linked"
-                              data-ro-ok title={action} aria-label={action}
+                              data-ro-ok title={t8 ? (role === 'tail_frame' ? '晨羽 T8 不支持指定尾帧，请断开这条连线' : '作为开场参考图发送，不锁定第一帧') : action} aria-label={action}
                               onClick={() => editor.focusNode(source.id)}>
                               <span>{continuity ? '接戏' : label}</span>
                             </button>
@@ -7136,7 +7149,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                           </div>
                         ) : (
                           <button type="button" key={role} className="sf-node-frame-slot" data-canvas-input-role={role}
-                            aria-label={action} title={`${label}：点击上传、拖入图片或连接图片节点`}
+                            aria-label={action} title={t8 ? '上传开场参考图，不锁定第一帧' : `${label}：点击上传、拖入图片或连接图片节点`}
                             onClick={() => {
                               const input = frameInputRef.current
                               if (!input) return
@@ -7172,9 +7185,9 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                     <button
                       type="button"
                       className="sf-node-composer-upload"
-                      aria-label={isCharacterSwap ? '上传目标角色图' : isV2V ? '上传参考图片或音频' : '上传参考素材'}
+                      aria-label={isCharacterSwap ? '上传目标角色图' : isV2V || t8 ? '上传参考图片或音频' : '上传参考素材'}
                       title={
-                        isCharacterSwap ? '上传一张目标角色参考图' : isV2V
+                        t8 ? '晨羽 T8 最多支持 9 张图片（含开场参考）和 3 段音频' : isCharacterSwap ? '上传一张目标角色参考图' : isV2V
                           ? '上传参考图片或音频；动作源视频请使用左侧专用槽'
                           : '上传图片、视频或音频并引用到当前节点'
                       }
@@ -7228,7 +7241,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                       <button type="button" aria-pressed={!showEnglish} onClick={() => setEnglishWorkflow(undefined)}>
                         中文
                       </button>
-                      <button type="button" aria-pressed={showEnglish} onClick={() => setEnglishWorkflow(data.workflow_id)}>
+                      <button type="button" aria-pressed={showEnglish} onClick={() => setEnglishWorkflow(h3Target)}>
                         English
                       </button>
                     </div>
@@ -7297,7 +7310,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                   className="sf-node-prompt-input nodrag nowheel"
                   aria-label={englishDraft ? '英文提示词预览' : '上次提交的英文提示词'}
                   value={englishDraft || lastEnglish || ''}
-                  placeholder="生成后可查看实际提交给 ComfyUI 的英文提示词"
+                  placeholder={isChenyuT8(h3Target) ? '生成后可查看实际提交给晨羽 T8 的英文提示词' : '生成后可查看实际提交给 ComfyUI 的英文提示词'}
                   readOnly
                 />
                 <button
@@ -7399,7 +7412,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
               <input
                 ref={referenceInputRef}
                 type="file"
-                accept={isCharacterSwap ? 'image/*' : isV2V ? 'image/*,audio/*' : 'image/*,video/*,audio/*'}
+                accept={isCharacterSwap ? 'image/*' : isV2V || t8 ? 'image/*,audio/*' : 'image/*,video/*,audio/*'}
                 aria-label="选择参考素材文件"
                 multiple={!isCharacterSwap}
                 hidden
@@ -7493,7 +7506,7 @@ const CanvasNodeCard = memo(function CanvasNodeCard({
                             }}
                           >
                             <span>{composerDuration}s</span>
-                            {audioSource ? <AudioLines size={12} /> : data.params?.generate_audio ? <IconVolume size={12} /> : <IconVolumeOff size={12} />}
+                            {audioSource ? <AudioLines size={12} /> : audioEnabled ? <IconVolume size={12} /> : <IconVolumeOff size={12} />}
                             <IconChevron size={10} />
                           </button>
                         ) : null}
@@ -7726,7 +7739,7 @@ function VoiceInputSettings({ id, data, editor }: { id: string; data: FlowData; 
   const muted = mode === 'silent' || mode === 'singing' || data.params?.generate_audio === false
   const problem = assigned.some(item => !actors.includes(item.voiceActor || '')) ? '台词已变，请重新选择角色'
     : assigned.length && assigned.length < inputs.length ? '角色音色与演唱不能混用，请分别指定角色'
-    : assigned.length && data.execution_engine !== 'comfyui' && actors.length > 1 ? '多人音色请拆镜或选用 H3 工作流'
+    : assigned.length && !isH3VideoNode(data, editor.comfyWorkflows) && data.execution_engine !== 'comfyui' && actors.length > 1 ? '多人音色请拆镜或选用 H3 工作流'
     : ''
   return (
     <div className="sf-voice-inputs">
@@ -7780,7 +7793,9 @@ function NodeInlineSettings({
   videoSpecs?: Record<string, string[] | number[]>
 }) {
   const params = data.params || {}
-  const durations = durationPresets(videoSpecs?.duration)
+  const model = generationPickerValue(data)
+  const t8 = isChenyuT8(model)
+  const durations = durationPresets(t8 ? [3, 5, 8, 10, 12, 15] : videoSpecs?.duration)
   function presetHint(field: 'ratio' | 'resolution', fallback: string) {
     const choices = videoSpecs?.[field]
     const value = String(params[field] || fallback).toLowerCase()
@@ -7949,7 +7964,7 @@ function NodeInlineSettings({
             <ParamSection title="选择比例" hint={presetHint('ratio', '9:16')}>
               <ParamChoiceGrid
                 value={String(params.ratio || '9:16')}
-                options={[
+                options={t8 ? T8_RATIOS.map(value => ({ value, label: value })) : [
                   { value: '16:9', label: '16:9' },
                   { value: '4:3', label: '4:3' },
                   { value: '1:1', label: '1:1' },
@@ -7962,20 +7977,20 @@ function NodeInlineSettings({
             </ParamSection>
           ) : null}
           {shows('resolution') ? (
-            <ParamSection title="选择清晰度" hint={presetHint('resolution', '720p')}>
+            <ParamSection title="选择清晰度" hint={t8 ? '晨羽 T8' : presetHint('resolution', '720p')}>
               <ParamSegments
-                value={String(params.resolution || '720p')}
-                options={[
+                value={videoResolution(model, params)}
+                options={t8 ? T8_RESOLUTIONS.map(value => ({ value, label: value.toUpperCase() })) : [
                   { value: '480p', label: '480P' },
                   { value: '720p', label: '720P' },
                   { value: '1080p', label: '1080P' },
                 ]}
-                onChange={(value) => editor.updateParam(id, 'resolution', value)}
+                onChange={(value) => editor.updateParam(id, t8 ? 'chenyu_t8_resolution' : 'resolution', value)}
               />
             </ParamSection>
           ) : null}
           {shows('duration') ? (
-            <ParamSection title="选择视频时长" hint={durations.length
+            <ParamSection title="选择视频时长" hint={t8 ? '3–15 秒' : durations.length
               ? durations.includes(Number(params.duration || 5)) ? '模型预设' : '当前时长不在模型预设内'
               : undefined}>
               {durations.length > 0 && (
@@ -7993,8 +8008,8 @@ function NodeInlineSettings({
                 <input
                   type="range"
                   aria-label="视频时长（秒）"
-                  min={2}
-                  max={30}
+                  min={t8 ? 3 : 2}
+                  max={t8 ? 15 : 30}
                   step={1}
                   value={Number(params.duration || 5)}
                   onChange={(event) =>
@@ -8010,7 +8025,7 @@ function NodeInlineSettings({
               <VoiceInputSettings id={id} data={data} editor={editor} />
               {(!audioSource || autoVoice) && (
                 <ParamSegments
-                  value={(autoVoice ? params.generate_audio !== false : params.generate_audio) ? 'on' : 'off'}
+                  value={(autoVoice || t8 ? params.generate_audio !== false : params.generate_audio) ? 'on' : 'off'}
                   options={[
                     { value: 'on', label: '开启' },
                     { value: 'off', label: '关闭' },
@@ -8367,7 +8382,7 @@ function ExpandedQuickSettings({
   const quality = String(
     data.nodeType === 'image_generation'
       ? params.size || '2K'
-      : params.resolution || '720p',
+      : videoResolution(generationPickerValue(data), params),
   )
   const sizeByModel = useSizeDecidedByModel(
     generationPickerValue(data),
@@ -12103,7 +12118,7 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
         source: out.source_prompt?.trim() || source,
         prompt: out.prompt.trim() || source,
         mock: Boolean(out.mock),
-        workflowId: isH3VideoNode(node.data, comfyWorkflows) ? node.data.workflow_id : undefined,
+        workflowId: isH3VideoNode(node.data, comfyWorkflows) ? h3PromptTarget(node.data) : undefined,
       })
       toast.ok(out.mock ? '本地优化已生成' : '优化结果已生成')
     } catch (error) {
@@ -12355,6 +12370,11 @@ function ProjectCanvasPage({ nodeClipboardRef }: { nodeClipboardRef: { current: 
       return
     }
     const targetUsesV2V = nodeUsesV2VWorkflow(target.data, comfyWorkflows)
+    if (isChenyuT8(generationPickerValue(target.data)) &&
+        (role === 'tail_frame' || files.some(file => file.type.startsWith('video/')))) {
+      toast.warn('晨羽 T8 仅支持图片和音频参考，不支持视频或指定尾帧')
+      return
+    }
     if (role === 'source_video') {
       if (!targetUsesV2V) {
         toast.err('当前工作流不支持源视频输入')

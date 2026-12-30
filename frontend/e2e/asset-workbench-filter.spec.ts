@@ -1,5 +1,38 @@
 import { expect, test } from '@playwright/test'
 
+test('retrying failed assets accounts for ungenerated alternate looks and keeps the selected model', async ({ page }) => {
+  const id = 'retry-assets'
+  const model = 'gemini-desktop:gemini-web-image'
+  const assets = Array.from({ length: 15 }, (_, i) => ({
+    id: String(i), name: '素材' + i, description: '测试', prompt: '', ref_urls: [],
+    kind: i < 2 ? 'character' : i < 5 ? 'scene' : 'prop',
+    status: i === 14 ? 'ready' : i < 10 ? 'failed' : 'pending',
+    image_url: i === 14 ? '/saved.png' : null,
+    look_plans: i === 1 ? [{ id: 'a', label: '幼年' }, { id: 'b', label: '成年' }] : [],
+  }))
+  const submissions: string[] = []
+  await page.addInitScript(() => localStorage.setItem('sf_token', 'ui-test'))
+  await page.route('**/api/v1/**', route => {
+    const { pathname, searchParams } = new URL(route.request().url())
+    if (pathname.endsWith('/assets/generate-all')) {
+      submissions.push(searchParams.get('model_str') || '')
+      return route.fulfill({ json: { task: { id: 'batch' } } })
+    }
+    const json = pathname.endsWith('/auth/me') ? { user: { id: 'ui-test', role: 'admin' } } :
+      pathname.endsWith('/projects/' + id) ? { project: { id, title: '出图测试', config: { stage: 'assets', image_model: model } } } :
+      pathname.endsWith('/script') ? { summary: { logline: '测试' }, raw_text: '', characters: [], episodes: [] } :
+      pathname.endsWith('/image-prompt') ? { prompt: '' } :
+      { items: pathname.endsWith('/assets') ? assets : [], entries: [], models: [], routes: [] }
+    return route.fulfill({ json })
+  })
+  await page.goto('/comic/' + id)
+  await page.getByRole('button', { name: '全部生成（14）' }).click()
+  await expect(page.getByText(/预计生成 15 张图/)).toBeVisible({ timeout: 2500 })
+  expect(submissions).toHaveLength(0)
+  await page.getByRole('button', { name: '开始生成', exact: true }).click()
+  await expect.poll(() => submissions).toEqual([model])
+})
+
 test('filters the asset inspector and batch selection, then returns from narrow detail', async ({ page }) => {
   const id = 'asset-filter-test'
   const assets = [

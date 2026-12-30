@@ -73,6 +73,21 @@ async def test_official_adjust_uses_only_selected_base_without_copying_the_draft
     assert (await db.scalar(select(ProjectClipVersion))).prompt == DRAFT
 
 
+async def test_h3_models_send_identical_u24_writer_messages(scene):
+    _, project, clip, member = scene
+    ctx = await _submit(scene)
+    # 拦在文本请求处，避免第一次写回改变后两个模型看到的底稿。
+    comic.ark_chat.side_effect = RuntimeError("captured")
+    for model in ("", comic.chenyu.MODEL, "minimax-h3-next"):
+        workflow = SimpleNamespace(workflow_json={}, field_map={}, upstream_model=model, provider_key="t8",
+                                   capabilities={"video_protocol": "openai"})
+        with pytest.raises(RuntimeError, match="captured"):
+            await comic._generate_official_h3_impl(ctx, project, clip, [member], [], workflow)
+    u24, t8, added = [call.kwargs["messages"] for call in comic.ark_chat.await_args_list]
+    assert u24 == t8 == added
+    assert NOTE in u24[1]["content"] and DRAFT in u24[1]["content"]
+
+
 @pytest.mark.parametrize("kw,code", [
     ({"expected_version": 1}, 409), ({"expected_version": None}, 422),
     ({"clip_ids": []}, 422), ({"clip_ids": ["c", "d"]}, 422), ({"h3_preview_workflow": "h3"}, 422),

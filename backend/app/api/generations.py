@@ -14,7 +14,7 @@ from app.deps import CurrentUser, SessionDep
 from app.models import ComfyWorkflow, Conversation
 from app.schemas import ImageGenIn, PromptPolishIn, TextDraftIn, VideoGenIn
 from app.services import tasks as task_svc
-from app.services.ark import ArkError, get_ark_client
+from app.services.ark import ArkError, chenyu, get_ark_client
 from app.services import desktop_gemini
 from app.services.ark.text import chat as ark_chat
 from app.services.model_catalog import resolve
@@ -259,6 +259,7 @@ async def polish_prompt(body: PromptPolishIn, user: CurrentUser, session: Sessio
                     body = body.model_copy(update={"input_mode": "ref2va"})
         system_prompt = _visual_polish_system(body, workflow)
         h3 = _is_h3_polish(body, workflow)
+    require_h3_preview = h3 and (body.workflow_id or chenyu.is_target(body.target_model))
     if not h3:
         text = _clean_polished_prompt(source_prompt) or body.text.strip()
 
@@ -269,7 +270,7 @@ async def polish_prompt(body: PromptPolishIn, user: CurrentUser, session: Sessio
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "所选文本模型或渠道不可用，请重新选择")
 
     if entry is None or not client.enabled:
-        if h3 and body.workflow_id:
+        if require_h3_preview:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "请先配置可用的文本模型，再生成 H3 英文预览")
         # mock 模式下也给一个确定的结果，前端能标出「未接真上游」
         return {
@@ -295,7 +296,7 @@ async def polish_prompt(body: PromptPolishIn, user: CurrentUser, session: Sessio
     except Exception as exc:  # noqa: BLE001 —— 上游挂了不该让按钮报错，退回本地兜底
         if entry and entry.provider_key == desktop_gemini.KEY and isinstance(exc, ArkError):
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-        if h3 and body.workflow_id:
+        if require_h3_preview:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, "H3 英文预览解析失败，请重试") from exc
         logger.warning("提示词解析失败，退回本地兜底：%s", exc)
         return {
@@ -313,7 +314,7 @@ async def polish_prompt(body: PromptPolishIn, user: CurrentUser, session: Sessio
         polished = _clean_polished_prompt(polished.strip('"').strip())
     used_fallback = not polished
     if not polished:
-        if h3 and body.workflow_id:
+        if require_h3_preview:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, "文本模型未返回 H3 英文提示词")
         polished = _mock_polish(text, body.scene)
     return {

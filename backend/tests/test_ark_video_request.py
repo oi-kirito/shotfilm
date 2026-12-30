@@ -51,6 +51,81 @@ def _create(client, **kwargs):
     return asyncio.run(create_video_task(client, **params))
 
 
+T8 = "minimax-h3-comfyui-max-10021"
+
+
+def _t8_client(response=None):
+    client = FakeClient(response)
+    client.base_url = "https://api.chenyu.cn/v1"
+    return client
+
+
+def test_chenyu_t8_preserves_h3_prompt_duration_and_independent_media_order():
+    from app.services.ark.video import _openai_ref_limit
+    from app.services.model_catalog import entry_defaults
+
+    client = _t8_client({"id": "job-1"})
+    prompt = '镜头 1：<Picture 9> 中的人听见 <Audio 1>，保持闭口。'
+    images = [f"https://example.com/{n}.jpg" for n in range(9)]
+    audio = ["https://example.com/voice.wav", "https://example.com/b.mp3"]
+    task_id = _create(client, model=T8, prompt=prompt, duration=15, ratio="9:16",
+                      image_url=images[0], image_role="reference_image",
+                      extra_ref_urls=images[1:], ref_audio_urls=audio)
+    assert task_id == "job-1"
+    assert client.calls == [("POST", "/videos", {
+        "model": T8, "prompt": prompt, "duration": 15, "resolution": "768P", "ratio": "9:16",
+        "generation_category": "reference_to_video", "prompt_expansion": "disabled",
+        "inputs": [{"role": "reference_image", "index": i, "url": url}
+                   for i, url in enumerate(images, 1)] + [
+            {"role": "reference_audio", "index": i, "url": url}
+            for i, url in enumerate(audio, 1)],
+    })]
+    assert _openai_ref_limit(T8) == 9
+    defaults = entry_defaults("video_generation", T8, "T8")
+    assert defaults["capabilities"]["prompt_profile"] == "h3"
+    assert defaults["specs"]["duration"] == list(range(3, 16))
+    assert defaults["specs"]["ref_mode"] == ["reference_image"]
+
+
+def test_chenyu_t8_text_video_and_authenticated_content_route():
+    client = _t8_client()
+    _create(client, model=T8, resolution="480p", duration=3)
+    body = client.calls[0][2]
+    assert body["inputs"] == [] and body["generation_category"] == "text_to_video"
+    assert body["duration"] == 3 and body["resolution"] == "480P"
+    client.response = {"status": "completed"}
+    result = asyncio.run(poll_video_task(client, "video-1", model=T8))
+    assert client.calls[-1] == ("GET", "/videos/video-1", None)
+    assert result.status == "succeeded"
+    assert result.video_url == client.base_url + "/videos/video-1/content"
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"ref_video_urls": ["https://example.com/clip.mp4"]},
+    {"ref_audio_urls": ["https://example.com/one.wav"]},
+    {"extra_ref_urls": [f"https://example.com/{i}.png" for i in range(10)]},
+    {"last_frame_url": "https://example.com/b.png"},
+    {"prompt": "主角是 <Picture 2>", "image_url": "https://example.com/a.png"},
+    {"image_url": "http://127.0.0.1/static/abc.jpg"},
+    {"ratio": "1:1"}, {"duration": 16}, {"duration": 2},
+])
+def test_chenyu_t8_rejects_invalid_or_missing_inputs_before_billing(kwargs):
+    client = _t8_client()
+    with pytest.raises(ArkError, match="晨羽"):
+        _create(client, model=T8, **kwargs)
+    assert client.calls == []
+
+
+def test_chenyu_t8_does_not_fall_back_to_another_provider():
+    client = FakeClient()
+    client.base_url = "https://api.other.example/v1"
+    with pytest.raises(ArkError, match="晨羽"):
+        _create(client, model=T8)
+    with pytest.raises(ArkError, match="晨羽"):
+        asyncio.run(poll_video_task(client, "video-1", model=T8))
+    assert not client.calls
+
+
 def test_openai_text_mode_posts_documented_fields():
     client = FakeClient()
     task_id = _create(client, ratio="16:9")

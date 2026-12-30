@@ -961,10 +961,10 @@ export default function ComfySettings({ workflowsOnly = false, machines, scanReq
                       : 'bust'
                   }
                   options={[
-                    { value: 'bust', label: '单人裁切' },
+                    { value: 'bust', label: '正面头像' },
                     { value: 'sheet', label: '完整多视图' },
                   ]}
-                  title="不确定时用单人裁切；支持多视图设定的工作流可保留整张角色设定图"
+                  title="正面头像会从每个角色的设定图取正面特写，减少重复出镜。完整多视图保留服装和体态。两种方式都支持多人同框。"
                   onChange={(value) =>
                     void setWorkflowOption(workflow, 'character_reference_mode', value)
                   }

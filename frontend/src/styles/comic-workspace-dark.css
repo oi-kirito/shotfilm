@@ -454,7 +454,7 @@ button.sh-ref-pill.voice:not(.bound) { opacity: 0.85; }
 
 .sh-ed-editor { flex: 1 1 auto; min-height: 160px; overflow: hidden; display: flex; flex-direction: column; }
 .sh-ed-editor .sf-prompt-edit { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
-.sh-ed-editor .sf-prompt-area { flex: 1; min-height: 0 !important; max-height: none !important; overflow-y: auto; background: transparent !important; border: 0 !important; padding: 4px 34px 4px 6px !important; font-size: 15px; line-height: 1.75; color: #ececf1; }
+.sh-ed-editor .sf-prompt-area { flex: 1; min-height: 0 !important; max-height: none !important; resize: none !important; overflow-y: auto; background: transparent !important; border: 0 !important; padding: 4px 34px 4px 6px !important; font-size: 15px; line-height: 1.75; color: #ececf1; }
 .sh-ed-editor .sf-prompt-edit-tools { position: absolute; right: 4px; top: 0; z-index: 2; }
 /* 行内图和名称一起参与文本选择，复制时保留 @名称 和原有换行。 */
 .sh-ed-editor .sf-prompt-inline-ref {
@@ -1808,10 +1808,12 @@ body:has(.sh-ws) .sf-junction.is-break { border-style: dashed; color: #c9a7ff; }
 }
 .sh-clook-item { display: inline-flex; flex-wrap: wrap; max-width: 100%; min-width: 0; align-items: center; gap: 6px; font-size: 12px; color: #c9c9d2; }
 .sh-clook-item img { width: 22px; height: 22px; border-radius: 5px; object-fit: cover; object-position: top left; border: 1px solid #3a3a44; }
-.sh-clook-item select {
-  min-width: 0; max-width: min(100%, 15em); height: 30px; border-radius: 7px; border: 1px solid #3a3a44;
-  background: #18181d; color: #e6e6ec; font-size: 12px; padding: 0 6px; text-overflow: ellipsis;
+.sh-clook-item .sf-chip-select { min-width: 0; max-width: min(100%, 15em); }
+.sh-clook-item .sf-cs-btn {
+  width: 100%; min-width: 0; height: 30px; border-radius: 7px; border: 1px solid #3a3a44;
+  background: #18181d; color: #e6e6ec; font-size: 12px; padding: 0 8px;
 }
+.sh-clook-item .sf-cs-caret { flex: none; margin-left: auto; color: #bdb4d6; }
 .sh-clook-item span { min-width: 0; overflow-wrap: anywhere; }
 .sh-clook-name { color: #e6e6ec; font-weight: 600; max-width: calc(100% - 30px); }
 .sh-clook-open {
@@ -1819,16 +1821,17 @@ body:has(.sh-ws) .sf-junction.is-break { border-style: dashed; color: #c9a7ff; }
   max-width: min(100%, 156px); color: #e3dcff; background: #23202e; border: 1px solid #41395a;
   border-radius: 7px; cursor: pointer; font: inherit; font-weight: 600;
 }
-.sh-clook-open:hover:not(:disabled), .sh-clook-open:focus-visible { border-color: #a58df6; background: #30274b; }
+.sh-clook-open:hover:not(:disabled), .sh-clook-open:focus-visible,
+.sh-clook-item .sf-cs-btn:hover:not(:disabled), .sh-clook-item .open .sf-cs-btn { border-color: #a58df6; background: #30274b; }
 .sh-clook-open:disabled { opacity: .65; cursor: default; }
 .sh-clook-open :is(svg, img) { flex: none; }
 .sh-clook-open span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sh-clook-open svg, .sh-clook-voice { color: #bdb4d6; }
-.sh-clook-item select:focus-visible { outline: 2px solid #b0a2ff; outline-offset: -2px; }
+.sh-clook-item .sf-cs-btn:focus-visible { outline: 2px solid #b0a2ff; outline-offset: -2px; }
 @media (max-width: 640px) {
   .sh-clook-item { width: 100%; }
-  .sh-clook-item select, .sh-clook-open { height: 34px; }
-  .sh-clook-item select:not(.sh-clook-until) { flex: 1 1 min(45%, 132px); max-width: 100%; }
+  .sh-clook-item .sf-cs-btn, .sh-clook-open { height: 34px; }
+  .sh-clook-item .sf-chip-select:not(.sh-clook-until) { flex: 1 1 min(45%, 132px); max-width: 100%; }
   .sh-clook-open { max-width: 48%; }
 }
 .sh-clook-busy { color: #9a9aa4; }

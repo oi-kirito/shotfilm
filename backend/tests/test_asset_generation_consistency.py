@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.models import Project, ProjectAsset, TaskRun
+from app.models import ModelEntry, Project, ProjectAsset, TaskRun
 from app.models.base import Base
 from app.services.image_prompt import build_asset_image_prompt
 from app.services.tasks.context import TaskContext
@@ -64,7 +64,7 @@ def test_default_negatives_follow_the_medium_lock_and_drop_empty_clauses(profile
     assert "平淡光线" not in prompt and "避免。" not in prompt and "【排除】。" not in prompt
 
 
-async def _capture_request(monkeypatch, protocol, *, plan_label=None, refs=(), kind="character"):
+async def _capture_request(monkeypatch, protocol, *, plan_label=None, refs=(), kind="character", model=None, error=None):
     """让真实处理器与协议适配器跑完，仅拦截网络、计时统计与文件写入。"""
     sent = {}
 
@@ -73,10 +73,11 @@ async def _capture_request(monkeypatch, protocol, *, plan_label=None, refs=(), k
             sent.update(kwargs["json_body"])
         return {"id": "job", "status": "completed", "data": [{"url": "https://example.invalid/result.png"}]}
 
-    client = SimpleNamespace(enabled=True, provider_key="test", protocol=protocol,
+    if model is None:
+        model = SimpleNamespace(provider_key="test", model_str="test:ep-1", upstream_model="ep-1",
+                                capabilities={"image_protocol": protocol, "seedream_generation": "5.0"})
+    client = SimpleNamespace(enabled=True, provider_key=model.provider_key, protocol=protocol,
                              request=request, base_url="https://example.invalid")
-    model = SimpleNamespace(provider_key="test", model_str="test:ep-1", upstream_model="ep-1",
-                            capabilities={"image_protocol": protocol, "seedream_generation": "5.0"})
     save = AsyncMock(return_value=SimpleNamespace(id="new"))
     monkeypatch.setattr(comic, "pick_model", AsyncMock(return_value=model))
     monkeypatch.setattr(comic, "get_ark_client", lambda _: client)
@@ -86,7 +87,9 @@ async def _capture_request(monkeypatch, protocol, *, plan_label=None, refs=(), k
     monkeypatch.setattr(comic.storage, "inline_image", lambda url: url)
     monkeypatch.setattr(comic, "download_to_local", AsyncMock(return_value=(None, "/new.png")))
 
-    project = Project(id="p", user_id="u", title="test", config_json={"aspect_ratio": "9:16"})
+    project = Project(id="p", user_id="u", title="test", config_json={
+        "aspect_ratio": "9:16", "style_key": "korean-urban-soft-light", "style_prompt": "暖色柔光，低饱和度",
+    })
     task = TaskRun(id="t", user_id="u", domain="comic", task_type="extract_assets", status="running",
                    payload={"project_id": "p", "asset_ids": ["a"], "size": "4K"})
     asset = ProjectAsset(id="a", project_id="p", name="测试", kind=kind, status="pending",
@@ -106,12 +109,35 @@ async def _capture_request(monkeypatch, protocol, *, plan_label=None, refs=(), k
             session.add_all([project, task, asset])
             await session.commit()
             outcome = await comic.ComicExtractAssets().run(TaskContext(session, task, SimpleNamespace(id="u")))
+            if error:
+                assert outcome.status == "failed" and error in outcome.error
+                assert not sent and asset.status == "failed" and asset.ref_urls == list(refs)
+                save.assert_not_awaited()
+                return
             assert outcome.status == "requeued", outcome.error
             save.assert_awaited_once()
             assert save.call_args.kwargs["prompt"] == sent["prompt"]
             return sent, save.call_args.kwargs["params"]
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,plan", [("character", None), ("scene", None), ("prop", None), ("character", "幼年")])
+async def test_desktop_gemini_uses_style_text_without_attaching_a_sample(monkeypatch, kind, plan):
+    model = ModelEntry(provider_key="gemini-desktop", upstream_model="gemini-web-image",
+                       capabilities={"input_formats": ["text"]})
+    sent, _ = await _capture_request(monkeypatch, "openai", model=model, kind=kind, plan_label=plan)
+    assert "image" not in sent and "ref_images" not in sent
+    assert "【画风锚点】" not in sent["prompt"] and "第 1 张参考图" not in sent["prompt"]
+    assert "暖色柔光" in sent["prompt"]
+    assert sent["ratio"] == ("9:16" if kind == "scene" else "16:9")
+
+
+@pytest.mark.asyncio
+async def test_desktop_gemini_never_discards_explicit_asset_reference(monkeypatch):
+    model = ModelEntry(provider_key="gemini-desktop", upstream_model="gemini-web-image", capabilities={})
+    await _capture_request(monkeypatch, "openai", model=model, refs=("/user.png",), error="支持参考图")
 
 
 @pytest.mark.asyncio

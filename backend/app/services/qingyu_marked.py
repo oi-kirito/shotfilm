@@ -406,7 +406,7 @@ def source_issues(source: str, script: str, *, skip_line=None, limit: int = 30) 
 # ---------------------------------------------------------------- 剧本阶段：输出格式规则（只在官方 H3 模式追加）
 def template_rules(live_action: bool) -> str:
     """轻语官方小说转剧本模板的规则部分（「一」到「十六」，去掉输出模板、检查清单和 {{小说原文}}）。
-    和 h3_official.storyboard_rules 读同一个文件，但不把 4—5 镜改成 3—5 镜（剧本阶段照轻语原文）。"""
+    和 h3_official.storyboard_rules 共用轻语原文，每组 4—5 镜。"""
     from app.services.h3_official import _read
 
     text = _read("qingyu_storyboard_official_live.md" if live_action else "qingyu_storyboard_official_3d.md")

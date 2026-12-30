@@ -9,8 +9,9 @@ from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api import projects
-from app.models import Base, ComfyWorkflow, Project, ProjectAsset, ProjectClip, ProjectEpisode, ProjectFragment, TaskRun
+from app.models import Base, ComfyWorkflow, ModelEntry, Project, ProjectAsset, ProjectClip, ProjectEpisode, ProjectFragment, TaskRun
 from app.services import model_catalog, storage
+from app.services.ark import chenyu
 from app.services.tasks.context import TaskContext
 from app.services.tasks.handlers import comic, h3_precompile
 
@@ -53,19 +54,56 @@ async def check(db, model=None):
     return await projects.clip_picture_check("p", "c", SimpleNamespace(id="u"), db, model)
 
 
-async def submit(db, monkeypatch):
-    """执行出片处理器，截获交给 ComfyUI 子任务的实参。"""
+async def render_context(db):
     task = TaskRun(id="task", user_id="u", domain="comic", task_type="render_episode", status="running",
                    payload={"project_id": "p", "episode_id": "e", "render_parent_id": "parent", "fragment_ids": ["f"]})
     db.add_all([task, TaskRun(id="parent", user_id="u", domain="comic", task_type="render_episode", status="running")])
     await db.flush()
+    return TaskContext(session=db, task=task, user=SimpleNamespace(id="u"))
+
+
+async def submit(db, monkeypatch):
+    """执行出片处理器，截获交给 ComfyUI 子任务的实参。"""
     queue = AsyncMock(return_value=SimpleNamespace(id="child"))
     monkeypatch.setattr(comic, "create_task_run", queue)
     monkeypatch.setattr(comic, "pick_model", AsyncMock(side_effect=AssertionError("已有官方稿，不应调用模型")))
     monkeypatch.setattr(comic, "_prev_clip_scene_frame", AsyncMock(return_value=None))
-    await comic.ComicRenderEpisode()._run(TaskContext(session=db, task=task, user=SimpleNamespace(id="u")))
+    await comic.ComicRenderEpisode()._run(await render_context(db))
     queue.assert_awaited_once()
     return queue.call_args.kwargs["payload"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,expected", [(None, "bust.png"), ("sheet", "coat.png")])
+async def test_t8_character_references_match_preview_and_render_with_opening(shot, monkeypatch, tmp_path, mode, expected):
+    db, clip, frag, _ = shot
+    entry = ModelEntry(provider_key="chenyu-t8", upstream_model=chenyu.MODEL, display_name="T8",
+                       scene="video_generation", **model_catalog.entry_defaults("video_generation", chenyu.MODEL, "T8"))
+    if mode:
+        entry.capabilities = {**entry.capabilities, "character_reference_mode": mode}
+    project = await db.get(Project, "p")
+    project.config_json = {"episode_video_models": {"e": entry.model_str}}
+    frag.first_frame_origin = "manual"
+    frag.first_frame_url = "https://example.invalid/opening.jpg"
+    frag.character_asset_ids = ["green"]
+    clip.prompt = "Scene：@车厢\nCharacters：@青禾\nObjects：@背包\nH3 Mode：T2VA\nintegrated_multimodal_description:\n[Shot 1] On the train."
+    ctx = await render_context(db)
+    monkeypatch.setattr(storage, "local_path", lambda url: tmp_path / "coat.png" if str(url).endswith("/coat.png") else None)
+    monkeypatch.setattr(storage, "is_single_character_reference", lambda path: False)
+    monkeypatch.setattr(storage, "crop_character_bust", lambda path: tmp_path / "bust.png")
+    monkeypatch.setattr(storage, "public_url", lambda path: "/bust.png")
+    monkeypatch.setattr(h3_precompile, "h3_system_prompt", AsyncMock(return_value="local"))
+    monkeypatch.setattr(comic, "pick_model", AsyncMock(return_value=entry))
+    monkeypatch.setattr(comic, "get_ark_client", lambda key: SimpleNamespace(protocol="openai", base_url=chenyu.BASE_URL))
+    compiled = await h3_precompile.h3_compile_inputs(db, project, clip, entry, require_workbench=False)
+    handler = comic.ComicRenderEpisode()
+    handler._queue_comfy_video = AsyncMock(return_value=comic.TaskOutcome.awaiting("test"))
+    await handler._run(ctx)
+    payload = handler._queue_comfy_video.await_args.kwargs
+    assert payload["first_frame_url"] == frag.first_frame_url
+    assert "Characters：<Picture 2>" in payload["prompt"]
+    for refs in (compiled.pictures, payload["reference_image_urls"]):
+        assert [u.rsplit("/", 1)[-1] for u in refs] == [expected, "train.png", "bag.png"]
 
 
 @pytest.mark.asyncio

@@ -843,7 +843,11 @@ SCENE_HINTS: list[tuple[str, tuple[str, ...]]] = [
 
 def guess_scene(model_id: str) -> str:
     """按模型 id 猜场景，猜不出来当文本模型。"""
+    from app.services.video_prompt_profiles import H3, infer_video_prompt_profile
+
     low = (model_id or "").lower()
+    if infer_video_prompt_profile(low, None) == H3.name:
+        return "video_generation"
     for scene, words in SCENE_HINTS:
         if any(w in low for w in words):
             return scene
@@ -864,6 +868,8 @@ def entry_defaults(scene: str, upstream_model: str, display_name: str) -> dict:
     只借模板的 capabilities / specs（那是「这个场景要哪些旋钮」，跟具体模型无关）；
     price_multiplier 一律给 1.0 —— 拿别人的倍率顶上就是编数据了。
     """
+    from app.services.ark import chenyu
+
     tpl = _scene_template(scene)
     caps = dict(tpl.get("capabilities") or {})
     # 打磨 6：模板（默认图像条目 = Seedream 5.0 Flash）上的像素范围和 Seedream 版本是那一个模型自己的，
@@ -872,6 +878,17 @@ def entry_defaults(scene: str, upstream_model: str, display_name: str) -> dict:
         caps.pop(own, None)
     caps["model_alias"] = upstream_model
     caps["display_name"] = display_name
+    if scene == "video_generation" and upstream_model == chenyu.MODEL:
+        return {
+            "capabilities": _video_caps(
+                ["text", "image", "audio"], ["video"], upstream_model, display_name, prompt_profile="h3",
+            ),
+            "specs": {
+                "ratio": list(chenyu.RATIOS), "resolution": list(chenyu.RESOLUTIONS),
+                "duration": list(range(3, 16)), "ref_mode": ["reference_image"],
+            },
+            "price_multiplier": 1.0,
+        }
     if scene == "text_generation" and upstream_model == "codex-text":
         return {
             "capabilities": {
@@ -1542,6 +1559,8 @@ async def list_available(session: AsyncSession, user: User, scene: str) -> dict:
 
 async def resolve(session: AsyncSession, model_str: str | None, *, scene: str | None = None) -> ModelEntry | None:
     """model_str (`ark:doubao-...`) → ModelEntry。找不到时回落到场景默认。"""
+    from app.services.ark import chenyu
+
     usable = providers.usable_channel_keys()
 
     def is_usable(row: ModelEntry | None) -> bool:
@@ -1561,6 +1580,11 @@ async def resolve(session: AsyncSession, model_str: str | None, *, scene: str | 
                 )
             )
         ).scalar_one_or_none()
+        if upstream == chenyu.MODEL and scene == "video_generation" and (
+            not row or provider_key not in usable or row.scene != scene
+        ):
+            # 不把明确指定的付费视频任务回落到其他渠道。
+            return None
         if provider_key == "gemini-desktop" and (
             not row or provider_key not in usable or (scene and row.scene != scene)
         ):
@@ -1595,5 +1619,8 @@ async def resolve(session: AsyncSession, model_str: str | None, *, scene: str | 
                 stmt.order_by(ModelEntry.is_default.desc(), ModelEntry.sort_order.asc()).limit(1)
             )
         ).scalar_one_or_none()
+        if scene == "video_generation" and model_str and chenyu.is_entry(row) and model_str != row.model_str:
+            # 旧项目指定的渠道失效时，不自动将素材转交晨羽付费生成。
+            return None
         return row if is_usable(row) else None
     return None

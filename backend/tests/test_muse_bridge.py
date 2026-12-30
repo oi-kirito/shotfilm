@@ -654,6 +654,7 @@ async def test_analysis_releases_initial_sqlite_write_before_model_wait(monkeypa
     monkeypatch.setattr(comic, "_load_progress", progress)
     monkeypatch.setattr(comic, "pick_model", pick)
     monkeypatch.setattr(comic, "resolve_system_prompt", system)
+    monkeypatch.setattr(comic, "_official_h3_target", AsyncMock(return_value=False))
     monkeypatch.setattr(comic, "get_ark_client", lambda key: object())
     monkeypatch.setattr(comic, "ark_chat", chat)
     values = {"raw_text": "甲：信到了。"}
@@ -677,7 +678,7 @@ async def test_storyboard_publishes_wait_stage_and_groups_for_workbench(monkeypa
             return episode
 
         async def execute(self, stmt):
-            return SimpleNamespace(scalar=lambda: 0)
+            return SimpleNamespace(scalar=lambda: 0, scalar_one_or_none=lambda: None)
 
         async def commit(self):
             committed.append(True)

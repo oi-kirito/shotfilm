@@ -346,12 +346,14 @@ def _clip(index):
 
 
 def _auto_ctx(session):
-    payload = {"episode_id": "e1", "reuse_prompts": False}
+    payload = {"episode_id": "e1", "reuse_prompts": False, "models": {"video_generation": "test:video"}}
     return SimpleNamespace(session=session, task=SimpleNamespace(result={"phase": "prompts"}, progress=16),
                            param=lambda key, default=None: payload.get(key, default))
 
 
 def _auto_patch(monkeypatch, rewrite):
+    monkeypatch.setattr("app.services.model_catalog.resolve", AsyncMock(return_value=None))
+
     async def project(_ctx):
         return SimpleNamespace(id="p1")
 

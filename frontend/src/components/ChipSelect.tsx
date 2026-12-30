@@ -21,6 +21,7 @@ export type ChipOption = {
  */
 export default function ChipSelect({
   label,
+  ariaLabel,
   value,
   options,
   onChange,
@@ -36,6 +37,7 @@ export default function ChipSelect({
 }: {
   /** 左侧的小字说明，如「尺寸」。不传就只显示当前值 */
   label?: string
+  ariaLabel?: string
   value: string
   options: ChipOption[]
   onChange: (v: string) => void
@@ -63,10 +65,16 @@ export default function ChipSelect({
   } | null>(null)
   const boxRef = useRef<HTMLDivElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+  const keyboardPick = useRef(false)
 
   useEffect(() => {
     if (disabled) setOpen(false)
-  }, [disabled])
+    else if (!open && keyboardPick.current) {
+      // 保存期间触发按钮可能临时禁用。恢复后只接回丢失的焦点，不抢走用户的新焦点。
+      keyboardPick.current = false
+      if (document.activeElement === document.body) focusTrigger()
+    }
+  }, [disabled, open])
 
   useEffect(() => {
     if (!open) return
@@ -104,7 +112,9 @@ export default function ChipSelect({
     const boxEl = box
     const menuEl = menu
 
-    function updatePlacement() {
+    function updatePlacement(event?: Event) {
+      // 列表自身滚动不会改变按钮位置。重新量高会临时取消限高，把滚动位置重置到顶部。
+      if (event?.target === menuEl) return
       const button = boxEl.querySelector('button')
       const anchor = (button || boxEl).getBoundingClientRect()
       const edge = 8
@@ -238,6 +248,7 @@ export default function ChipSelect({
           else openByKeyboard()
         }}
         title={title || cur?.label || value}
+        aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
       >
@@ -259,7 +270,7 @@ export default function ChipSelect({
               visibility: placement ? 'visible' : 'hidden',
             }}
             role="listbox"
-            aria-label={label || title || currentLabel}
+            aria-label={ariaLabel || label || title || currentLabel}
             onWheel={(event) => event.stopPropagation()}
             onKeyDown={(event) => {
               const key = event.key
@@ -291,10 +302,9 @@ export default function ChipSelect({
                 title={o.label}
                 onClick={(event) => {
                   if (o.disabled) return
+                  keyboardPick.current = event.detail === 0
                   onChange(o.value)
                   setOpen(false)
-                  /* 键盘选中（Enter）后焦点回到触发按钮；鼠标点的不动 */
-                  if (event.detail === 0) focusTrigger()
                 }}
               >
                 {menuVariant === 'model' && (

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import type { Edge } from '@xyflow/react'
 import { describe, expect, it } from 'vitest'
+import { videoResolution } from '../lib/chenyuT8'
 import type {
   Asset,
   CanvasAgentAction,
@@ -37,6 +38,26 @@ import {
 } from './ProjectCanvas'
 
 describe('model-aware prompt optimization', () => {
+  it('keeps the canvas resolution per model when switching back from T8', () => {
+    const model = 'chenyu-t8:minimax-h3-comfyui-max-10021'
+    const settings = { resolution: '1080p', chenyu_t8_resolution: '672p' }
+    expect(videoResolution(model, { resolution: '720p' })).toBe('768p')
+    expect(videoResolution(model, settings)).toBe('672p')
+    expect(videoResolution('agnes:agnes-video-2.5-flash', settings)).toBe('1080p')
+  })
+
+  it('targets H3 reference mode even when T8 only has an opening picture', () => {
+    const model = 'chenyu-t8:minimax-h3-comfyui-max-10021'
+    const video = flowNode('video', 'video_generation', 500, {
+      execution_engine: 'shotfilm', model_str: model, params: { duration: 15 },
+    })
+    const image = flowNode('image', 'project_asset', 0)
+    expect(promptPolishContext(video, [image, video], [])).toMatchObject({ input_mode: 't2va' })
+    expect(promptPolishContext(video, [image, video], [
+      { id: 'opening', source: image.id, target: video.id, data: { role: 'first_frame' } },
+    ])).toMatchObject({ input_mode: 'ref2va', target_model: model, workflow_id: null, duration: 15 })
+  })
+
   it('keeps the text model separate from the target media model', () => {
     const text = flowNode('text', 'prompt', 0, { model_str: 'codex-local:codex-text' })
     const video = flowNode('video', 'video_generation', 500, { model_str: 'video:h3' })

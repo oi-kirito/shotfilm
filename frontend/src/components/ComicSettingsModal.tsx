@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { get, mediaUrl, patch } from '../lib/api'
+import { isChenyuT8, T8_RATIOS, T8_RESOLUTIONS, videoResolution } from '../lib/chenyuT8'
 import { registerExternalPlayer, stopVoice } from '../lib/voicePlayer'
 import { useToast } from '../lib/store'
 import { friendlyError } from '../lib/friendlyError'
@@ -92,7 +93,7 @@ export default function ComicSettingsModal({
     const clear = window.setTimeout(() => setTypeFieldFlash(false), 1800)
     return () => { window.clearTimeout(t); window.clearTimeout(clear) }
   }, [open, focusField])
-  /* 视频模型是 H3/U24 工作流时 ModelPicker 回传其 id，否则为 null */
+  /* 回传 H3 工作流 id 或 API 模型标识，包含跟随默认模型的情况 */
   const [h3Workflow, setH3Workflow] = useState<string | null>(null)
   const local: Record<string, unknown> = {}
   let typeValue = project?.type ?? ''
@@ -129,10 +130,15 @@ export default function ComicSettingsModal({
   )
   const canRestoreStyle = !!eff.preset && (eff.promptSource === 'custom' || eff.negativeSource === 'custom')
   const ratio = projectRatio(cfg)
-  const resolution = (cfg.resolution as string) || '720p'
   const textModel = (cfg.text_model as string) || ''
   const imageModel = (cfg.image_model as string) || ''
   const videoModel = (cfg.video_model as string) || ''
+  const effectiveVideoModel = videoModel || h3Workflow || ''
+  const t8 = isChenyuT8(effectiveVideoModel)
+  const resolution = videoResolution(effectiveVideoModel, cfg)
+  // 旧项目的 U24 快速模式仍可使用小于 10 秒的自定义档位。
+  const legacyShortTier = videoModel.startsWith('__comfy_workflow__:') && cfg.h3_prompt_mode === 'fast' && shotTierValue < 10
+  const fixedH3Tier = t8 || (h3Workflow && !legacyShortTier)
   /* 11-24：旁白音色（config.narrator_voice_key）。没设时出片用内置中性旁白音色 narrator */
   const [voices, setVoices] = useState<Voice[]>([])
   const [voiceGroups, setVoiceGroups] = useState<string[] | undefined>(undefined)
@@ -312,7 +318,7 @@ export default function ComicSettingsModal({
         <label className="sf-label">画幅</label>
         <ChipSelect
           value={ratio}
-          options={RATIOS.map((r) => ({ value: r, label: ratioLabel(r) }))}
+          options={RATIOS.filter((r) => !t8 || T8_RATIOS.includes(r)).map((r) => ({ value: r, label: ratioLabel(r) }))}
           onChange={(v) => save({ aspect_ratio: v })}
         />
         <div className="sf-hint-d06">成片的横竖比例。改了以后新出的图和片段按新比例，已经出好的不会变；同一集中途改比例，前后画面会对不上。</div>
@@ -321,10 +327,12 @@ export default function ComicSettingsModal({
         <label className="sf-label">出片分辨率</label>
         <ChipSelect
           value={resolution}
-          options={RESOLUTIONS.map((r) => ({ value: r, label: r.toUpperCase() }))}
-          onChange={(v) => save({ resolution: v })}
+          options={(t8 ? T8_RESOLUTIONS : RESOLUTIONS).map((r) => ({ value: r, label: r.toUpperCase() }))}
+          onChange={(v) => save(t8 ? { chenyu_t8_resolution: v } : { resolution: v })}
         />
-        <div className="sf-hint-d06">越高越清楚，但出片更慢、一般也更贵。可以先用 720P 看效果，满意了再调高。</div>
+        <div className="sf-hint-d06">{t8
+          ? '晨羽 T8 支持横屏或竖屏。试片可选 480P，高清选 768P。'
+          : '越高越清楚，但出片更慢、一般也更贵。可以先用 720P 看效果，满意了再调高。'}</div>
       </div>
       {h3Workflow && (
         <div className="sf-field">
@@ -337,7 +345,9 @@ export default function ComicSettingsModal({
             ]}
             onChange={(v) => save({ h3_prompt_mode: v })}
           />
-          <div className="sf-hint-d06">只有视频模型选的是 H3 / U24 工作流时才有这一项；没改过就是「官方模式」。</div>
+          <div className="sf-hint-d06">{t8
+            ? '沿用 U24 的 H3 提示词，关闭平台扩写。最多 9 张图和 3 段音频，使用音频需配图。接戏帧占 1 张参考图，不支持指定尾帧和参考视频。'
+            : 'H3 视频模型共用 U24 的提示词规则，默认使用官方模式。'}</div>
         </div>
       )}
       <div className="sf-field">
@@ -442,15 +452,23 @@ export default function ComicSettingsModal({
       </div>
       <div className="sf-field">
         <label className="sf-label">分镜档位（每个片段多长）</label>
-        <ChipSelect
-          value={String(shotTierValue)}
-          options={shotTiers.map((t) => ({
-            value: String(t),
-            label: t === 30 && !supportsThirtySeconds ? '30 秒（当前视频模型没写明支持，可能出不了）' : `${t} 秒`,
-          }))}
-          onChange={(v) => send({ shot_tier: Number(v) })}
-        />
-        <div className="sf-hint-d06">每个片段大概多长。改了以后，重新拆分镜时才按新时长拆；已经拆好的片段不会自动变。</div>
+        {fixedH3Tier ? (
+          <div className="sf-hint-d06">
+            {t8 ? '晨羽 T8' : 'H3'} 按 15 秒一段拆分，每段包含多个镜头。短稿不凑时长。已有片段需重拆才会改变。
+          </div>
+        ) : (
+          <>
+            <ChipSelect
+              value={String(shotTierValue)}
+              options={shotTiers.map((t) => ({
+                value: String(t),
+                label: t === 30 && !supportsThirtySeconds ? '30 秒（当前视频模型没写明支持，可能出不了）' : `${t} 秒`,
+              }))}
+              onChange={(v) => send({ shot_tier: Number(v) })}
+            />
+            <div className="sf-hint-d06">改了以后，重新拆分镜时才按新时长拆。已经拆好的片段不会自动变。</div>
+          </>
+        )}
       </div>
       <div className="sf-hint">这些设置影响后续所有出图 / 出片；已生成的内容不会自动重做。</div>
     </Modal>

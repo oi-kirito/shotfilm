@@ -36,6 +36,7 @@ from app.models import (
     Asset,
     ComfyInstance,
     ComfyWorkflow,
+    ModelEntry,
     Project,
     ProjectAsset,
     ProjectClip,
@@ -49,7 +50,7 @@ from app.models import (
 from app.models.project import ASSET_KIND_LABELS
 from app.models.task import ACTIVE_STATUSES
 from app.services import comfyui as comfy_service
-from app.services import storage, generation_review
+from app.services import desktop_gemini, storage, generation_review
 from app.services.storage import voice_sample_path as _voice_sample_path
 from app.services.scene_direction import (
     PLAN_SYSTEM,
@@ -63,7 +64,7 @@ from app.services.scene_direction import (
     validate_plan,
 )
 from app.services.ark import chat as ark_chat
-from app.services.ark import generate_image, get_ark_client, synthesize_speech
+from app.services.ark import chenyu, generate_image, get_ark_client, synthesize_speech
 from app.services.ark.client import ArkError
 from app.services.ark.mock import estimate_speech_seconds
 from app.services.ark.video import _openai_ref_limit, is_qingyu_h3
@@ -596,12 +597,14 @@ _SHOT_SYSTEM = """你是分镜师。把一集剧本拆成可直接生成视频�
   - 原文里的动作行（`△ …`）照抄进来；原文没标说话人的对白，按上下文补上说话人前缀
     —— **只加前缀，台词一个字都不许改**。
   - 编排标记（`△`、`【BGM：…】` 这类）可以保留在正文里。
-- 先判断每一镜是文戏还是武戏，再按各自规则拆分：
+"""
+_SHOT_TIMING = """- 先判断每一镜是文戏还是武戏，再按各自规则拆分：
   - **文戏**（对白 / 旁白 / 场景 / 普通镜头）：一集 6–10 镜、总时长 45–70 秒。
     平静对白用 5 秒，普通调度用 8 秒，需要留白或长对白用 10 秒，台词节奏必须装得下。
   - **武戏 / 动作戏**（打斗、追逐、坠落、危险动作）：一集可以用 8–12 镜、总时长 45–90 秒。
     以动作完整和因果清楚为准，不按台词字数限制；宁可多切一镜，也不压缩招式、受力反应或环境变化。
-- 每镜都要能被独立生成：frame_prompt 里写清这一镜开始时画面长什么样，
+"""
+_SHOT_SYSTEM += _SHOT_TIMING + """- 每镜都要能被独立生成：frame_prompt 里写清这一镜开始时画面长什么样，
   video_prompt 里写清这一镜结束时画面变成什么样。
 - **两条提示词里不要写任何编排标记**（例如 `【画面】`、`【BGM】`、`@duration:3`、
   `@asset:11` 这类），只写纯中文描述文字（正文里可以保留）。
@@ -617,7 +620,8 @@ _SHOT_REVIEW_SYSTEM = """
 
 - **先分文戏 / 武戏**：body 以 `△` 开头且主体是打斗、追逐、坠落或危险动作的镜头，`kind` 写动作，
   按武戏规则；对白、旁白、场景和普通镜头按文戏规则。不得用文戏的台词字数限制武戏。
-- **文戏时长**：按正常中文语速大约每秒 4-5 个字估算，台词必须给停顿和表情留出时间。
+"""
+_SHOT_REVIEW_TIMING = """- **文戏时长**：按正常中文语速大约每秒 4-5 个字估算，台词必须给停顿和表情留出时间。
   - 5 秒：最多约 20 字台词。
   - 8 秒：最多约 35 字台词。
   - 10 秒：最多约 45 字台词。
@@ -637,7 +641,8 @@ _SHOT_REVIEW_SYSTEM = """
   这只是节奏参考，不是硬性镜数上限：台词密集或动作因果复杂的集数可以按实际需要超过。
   剧本里的「一行动作描写」不等于一个镜头 —— 同一场戏、同一段连续动作要合并进一镜里演完，
   别一行一镜地拆；也不能为了压到某个镜数而删剧情、并掉不同机位或不同动作拍点。
-- **一镜一连续动作段**：frame_prompt 只写本镜第一帧，video_prompt 只写本镜一段可连续执行的动作。
+"""
+_SHOT_REVIEW_SYSTEM += _SHOT_REVIEW_TIMING + """- **一镜一连续动作段**：frame_prompt 只写本镜第一帧，video_prompt 只写本镜一段可连续执行的动作。
   武戏可以包含有因果关系的多个节拍；不要把互不相关的两段动作或两个镜头硬挤在同一条里。
 - **主要角色与背景群演分开**：具名、需要接戏的角色写进 `character_states`；
   正文明确出现但没有独立资产的无名群体（列队学员 / 卫兵 / 观众等）写进
@@ -1265,8 +1270,11 @@ def _video_duration(seconds: object, entry) -> int:
         v = float(DEFAULT_SHOT_DURATION)
     if v <= 0:
         v = float(DEFAULT_SHOT_DURATION)
-    if _video_prompt_profile_of(entry, None) is H3 and v == 15:
-        return 15
+    if v == 15:
+        from app.services.tasks.handlers.h3_precompile import is_api_h3
+
+        if is_api_h3(entry):
+            return 15
     if _video_prompt_profile_of(entry, None) is MUSE:
         return int(min((d for d in allowed if d >= v), default=max(allowed)))
     return int(min(allowed, key=lambda d: (abs(d - v), d)))
@@ -1563,6 +1571,10 @@ def _video_protocol_of(entry) -> str | None:
     return None
 
 
+def _h3_api_protocol(entry) -> str | None:
+    return _video_protocol_of(entry) or getattr(get_ark_client(entry.provider_key), "protocol", None)
+
+
 def _video_version_of(entry) -> str | None:
     caps = getattr(entry, "capabilities", None)
     if isinstance(caps, dict):
@@ -1579,17 +1591,30 @@ def _video_prompt_profile_of(
 
 
 def _production_video_target(ctx, project, episode=None):
-    config = getattr(project, "config_json", None) or {}
-    models = ctx.param("models") or {}
-    episode_models = config.get("episode_video_models") or {}
-    return (
-        models.get("video_generation")
-        or episode_models.get(str(getattr(episode, "id", "")))
-        or config.get("video_model")
-    )
+    from app.services.tasks.handlers.h3_precompile import video_target
+
+    return video_target(project, getattr(episode, "id", None), ctx.param("models"))
+
+
+async def _h3_video_target(ctx, project, episode=None):
+    from app.services.tasks.handlers.h3_precompile import api_h3_entry
+
+    target = _production_video_target(ctx, project, episode)
+    if target.startswith(_COMFY_VIDEO_PREFIX):
+        workflow = await _production_comfy_workflow(ctx, target)
+        return workflow if comfy_service.is_h3_video_workflow(workflow.workflow_json or {}) else None
+    return await api_h3_entry(getattr(ctx, "session", None), target)
 
 
 _COMFY_VIDEO_PREFIX = "__comfy_workflow__:"
+
+
+def _h3_target_fields(workflow: ComfyWorkflow | ModelEntry) -> dict:
+    from app.services.tasks.handlers.h3_precompile import is_api_h3
+
+    if is_api_h3(workflow):
+        return {}
+    return {**comfy_service.detect_fields(workflow.workflow_json or {}), **(getattr(workflow, "field_map", None) or {})}
 
 
 async def _production_comfy_workflow(ctx, target: str) -> ComfyWorkflow:
@@ -1620,6 +1645,8 @@ async def _clip_group_limit(ctx, project, episode) -> float:
     if await _production_rules(ctx, project, "shots", episode):
         return MUSE_MAX_SECONDS
     target = _production_video_target(ctx, project, episode)
+    if not target.startswith(_COMFY_VIDEO_PREFIX) and await _h3_video_target(ctx, project, episode):
+        return H3_GROUP_MAX_SEC
     if getattr(project, "shot_tier", None) == 30 and target and not target.startswith(_COMFY_VIDEO_PREFIX):
         entry = await resolve_model_entry(ctx.session, target, scene="video_generation")
         if entry is not None and _video_duration(30, entry) == 30:
@@ -2323,6 +2350,14 @@ def _h3_prop_reminder(asset) -> str:
     return line
 
 
+def _assemble_h3_for_target(*, t8: bool, **inputs) -> str:
+    prompt = _assemble_h3_prompt(**inputs)
+    if t8 and len(prompt.encode("utf-8")) > chenyu.MAX_PROMPT_BYTES:
+        # 旧分镜的图鉴和首尾状态表可能比整段预算还长。按结构重组，不能从末尾截掉台词。
+        return _assemble_h3_prompt(**inputs, compact=True)
+    return prompt
+
+
 def _assemble_h3_prompt(
     *,
     shots: list[dict],
@@ -2337,6 +2372,7 @@ def _assemble_h3_prompt(
     reference_offset: int = 0,
     character_reference_mode: str = "bust",
     imageless_props: list | None = None,
+    compact: bool = False,
 ) -> str:
     """Build an H3 T2VA/Ref2VA prompt with its required section order."""
     subjects, subject_by_name = _h3_subjects(
@@ -2490,6 +2526,9 @@ def _assemble_h3_prompt(
         )
     if any(subject["kind"] == "character" for subject in subjects):
         sentences.append(
+            "Anatomy lock: show only the shot's cast, each once with intact limbs. Match each face, age, hair, "
+            "eyewear and outfit to its own reference across cuts. No swaps, duplicates or extra hands."
+            if compact else
             "Anatomy lock: each visible character has exactly one head, one torso, "
             "two arms and two hands attached to that character. Use only the cast "
             "specified for each shot; never render a third hand, duplicated limbs "
@@ -2588,6 +2627,8 @@ def _assemble_h3_prompt(
                 pieces.append(f"Shot size: {shot_size}.")
             spoken = [str(item.get("text") or "") for item in shot.get("speech") or [] if isinstance(item, dict)]
             for key in ("composition", "scene_description", "visual_content"):
+                if compact and key == "scene_description" and any(s["kind"] == "scene" for s in subjects):
+                    continue
                 value = drop_spoken_text(str(shot.get(key) or "").strip(), spoken)
                 if value:
                     pieces.append(value)
@@ -2596,6 +2637,10 @@ def _assemble_h3_prompt(
                 pieces.append("Blocking and subject placement: " + blocking)
             for edge, title in (("start_state", "Opening state"), ("end_state", "Ending state")):
                 state = boundary_text(shot, edge)
+                if compact and shot.get("visual_content") and len(state.encode("utf-8")) > 400:
+                    if edge == "end_state" and shot.get("scene_state_change"):
+                        pieces.append("State change: " + str(shot["scene_state_change"]))
+                    continue
                 if state:
                     pieces.append(f"{title}: {state}.")
             performance = [
@@ -2688,6 +2733,15 @@ def _assemble_h3_prompt(
             "treated as an additional character or location reference."
         )
     for subject in subjects:
+        if compact:
+            line = f"{subject['label']} is {subject['name']}, the {subject['kind_label']} in {subject['picture']}."
+            if subject["kind"] == "character":
+                line += " One person only."
+                items = costume_items(wardrobe.get(subject["name"], ""))
+                if items:
+                    line += " Outfit: " + "、".join(items) + "."
+            subject_lines.append(line)
+            continue
         description = (
             f": {subject['description']}" if subject["description"] else "."
         )
@@ -2739,6 +2793,12 @@ def _assemble_h3_prompt(
             if _name_mentioned(shot_text_by_index[index], subject["name"])
         ]
         where = ", ".join(used_in) if used_in else "[Shot 1]"
+        if compact:
+            rule = ("fully_preserved - face, hair, age and outfit." if subject["kind"] == "character" else
+                    "partially_preserved - layout and light only, no people." if subject["kind"] == "scene" else
+                    "partially_preserved - design only; use scripted count, state and holder.")
+            retention_lines.append(f"{subject['label']} (appears in {where}): {rule}")
+            continue
         retention_lines.append(
             f"{subject['label']} (appears in {where}): " +
             ("fully_preserved - identity, facial features, hairstyle, body proportions and the locked outfit "
@@ -2764,6 +2824,8 @@ def _assemble_h3_prompt(
             "audiovisual shot that continues exactly from <Picture 1>."
         )
     )
+    if compact and subjects:
+        summary = f"[reference generation] {duration:.2f}-second audiovisual scene using the subjects defined above."
     if continuity_reference and subjects:
         summary += " <Picture 1> is the continuity frame for the opening."
     if dialogue or voiceover:
@@ -4608,6 +4670,7 @@ async def _clip_video_prompt(
     reference_offset: int = 0,
     include_reference_definitions: bool = True,
     include_saved_edits: bool = False,
+    t8: bool = False,
     audio_refs: list[tuple[str, str]] | None = None,
     override_character_ids: list[str] | None = None,
     render_shots: list[dict] | None = None,
@@ -4661,7 +4724,8 @@ async def _clip_video_prompt(
                 ),
                 default=5.0,
             )
-        prompt = _assemble_h3_prompt(
+        prompt = _assemble_h3_for_target(
+            t8=t8,
             shots=shots,
             base_settings=getattr(clip, "base_settings", None) if clip else None,
             project=project,
@@ -6172,19 +6236,14 @@ def _imported_screenplay_episodes(source: str) -> list[dict]:
 async def _official_h3_target(ctx, project, episode=None) -> bool:
     """打磨15：这一集的目标出片是不是「官方 H3 模式」（与 _split_episode_shots 里 official_groups 同一判断）。
     判断不了（没选视频模型、工作流不存在等）一律当不是，剧本照原来的写法。"""
-    target = _production_video_target(ctx, project, episode)
-    if not target or not str(target).startswith(_COMFY_VIDEO_PREFIX):
-        return False
-    try:
-        workflow = await _production_comfy_workflow(ctx, target)
-        if not comfy_service.is_h3_video_workflow(workflow.workflow_json or {}):
-            return False
-        from app.services.h3_official import prompt_mode
-        from app.services.tasks.handlers.h3_precompile import needs_text_compile
+    from app.services.h3_official import prompt_mode
+    from app.services.tasks.handlers.h3_precompile import needs_text_compile
 
-        return prompt_mode(project) == "official" and bool(needs_text_compile(
-            {**comfy_service.detect_fields(workflow.workflow_json or {}), **(getattr(workflow, "field_map", None) or {})}
-        ))
+    try:
+        workflow = await _h3_video_target(ctx, project, episode)
+        return workflow is not None and prompt_mode(project) == "official" and needs_text_compile(
+            _h3_target_fields(workflow)
+        )
     except Exception:  # noqa: BLE001 - 只决定剧本格式，判断失败按老写法
         logger.warning("判断官方 H3 模式失败，剧本按原来的格式写", exc_info=True)
         return False
@@ -6351,11 +6410,6 @@ class ComicAnalyzeScript:
             f"（约 {_EPISODE_SOURCE_TARGET} 字）算，**本作应该分 {lo}–{hi} 集** —— "
             f"这是硬指标，落在这个区间之外就是不合格输出。"
         )
-        count_line = (
-            f"目标集数：约 {episode_count} 集。{budget} 用户填的集数只是上限参考。"
-            if episode_count > 0
-            else f"{budget} 一集是 45–70 秒的漫剧体量（约 6–10 个镜头，单镜 5–10 秒）。"
-        )
 
         # 提示词模板（admin 可配，A 方案）：剧本分析按 (题材) 取。
         # 这一步不分风格/时长（工具包的改剧本模板每题材只有一份）。
@@ -6373,7 +6427,8 @@ class ComicAnalyzeScript:
             session, project_type=prompt_type, stage="assets", base=ASSET_EXTRACTION_RULES,
             style=project.prod_style,
         )
-        script_system += await _production_rules(ctx, project, "script")
+        production_rules = await _production_rules(ctx, project, "script")
+        script_system += production_rules
         script_system += _script_mode_rules(project)
         # 轻语网关的短篇控制大纲与资产描述的篇幅。
         compact_outline = entry.provider_key == "qy" and len(raw_text) <= 12000
@@ -6382,6 +6437,21 @@ class ComicAnalyzeScript:
             if not assets_only and (project.config_json or {}).get("imported_asset_ids")
             else []
         )
+        official_outline = (
+            not (assets_only or prepared_episodes or production_rules)
+            and await _official_h3_target(ctx, project)
+        )
+        default_pacing = "约 6–10 个镜头，单镜 5–10 秒"
+        pacing = "每段 15 秒，每段 4–5 镜，单镜 1–5 秒" if official_outline else default_pacing
+        if official_outline:
+            # 内置正文也可能从模板表读取，解析后再替换旧的单镜时长。
+            script_system = script_system.replace(default_pacing, pacing)
+        count_line = (
+            f"目标集数：约 {episode_count} 集。{budget} 用户填的集数只是上限参考。"
+            if episode_count > 0 else budget
+        )
+        if episode_count <= 0 or official_outline:
+            count_line += f" 一集是 45–70 秒的漫剧体量（{pacing}）。"
         outline_instructions = _OUTLINE_ADDENDUM
         if compact_outline:
             outline_instructions += (
@@ -6645,13 +6715,17 @@ class ComicAnalyzeScript:
         for i, ep in enumerate(episodes, start=1):
             if not isinstance(ep, dict):
                 continue
+            # 大纲偶尔夹带普通剧本，不能因此跳过逐集写 15 秒分镜。已有可直接切分的稿件仍复用。
+            if official_outline and ep.get("script") and not _marked_script_shots(
+                str(ep["script"]), h3_groups=True, qingyu_min_shots=3,
+            ):
+                ep.pop("script")
             session.add(
                 ProjectEpisode(
                     project_id=project.id,
                     index=int(ep.get("index") or i),
                     title=str(ep.get("title") or f"第{i}集")[:120],
                     synopsis=str(ep.get("synopsis") or ""),
-                    # 大纲阶段正常不带剧本；模型硬给了就先用着，后面只补空的
                     script_text=str(ep.get("script") or ""),
                     status="pending",
                 )
@@ -7126,6 +7200,7 @@ class ComicExtractAssets:
         source_asset = nxt
         # 补出另一套形象时拿主图当参考保持同一张脸；但年龄段不同（幼年 / 老年）时不带，免得把年龄也照抄过去
         use_main_ref = bool(plan_only and source_asset.image_url and not plan_changes_age(source_asset, plan or {}))
+        text_only = False
         # 先验证任务选定的渠道，再领取素材。模型失效时不能把卡片留在「生成中」。
         try:
             workflow_id = await self._comfy_workflow_id(ctx)
@@ -7148,6 +7223,8 @@ class ComicExtractAssets:
                     getattr(client, "enabled", False) and entry.provider_key and client.provider_key != entry.provider_key
                 ):
                     raise HandlerError("指定的生图模型或渠道已不可用，请恢复连接或重新选择生图模型")
+                formats = (getattr(entry, "capabilities", None) or {}).get("input_formats")
+                text_only = formats == ["text"] or getattr(entry, "model_str", None) == desktop_gemini.IMAGE
         except HandlerError:
             if not plan_only:
                 source_asset.status = "failed"
@@ -7158,7 +7235,7 @@ class ComicExtractAssets:
         if plan is not None:
             nxt = _PlanAsset(nxt, plan_description(nxt, plan))
 
-        # 先按实际通道排列参考图，再生成对应模板。grsai 不发画风样图，
+        # 先按实际通道排列参考图，再生成对应模板。纯文生图和 grsai 不发画风样图，
         # 若仍然标注「第 1 张只参考画风」，会把用户上传的角色图误认成画风样图。
         protocol = None if workflow_id else image_protocol_of(entry)
         muse = not workflow_id and (protocol == "muse2api" or getattr(client, "protocol", "") == "muse2api")
@@ -7166,7 +7243,7 @@ class ComicExtractAssets:
         if use_main_ref and source_asset.image_url not in reference_urls:
             reference_urls.append(source_asset.image_url)
         style_reference = False
-        if workflow_id != SHEET_ID and (protocol or "").strip().lower() != "grsai":
+        if not text_only and workflow_id != SHEET_ID and (protocol or "").strip().lower() != "grsai":
             style_ref_url = storage.style_reference_url(_style_key_of(project))
             if style_ref_url and style_ref_url not in reference_urls:
                 reference_urls.insert(0, style_ref_url)
@@ -7217,8 +7294,6 @@ class ComicExtractAssets:
                                    "look_plan_label": plan.get("label") or ""}
             return outcome
 
-        # 本地 /static 内联成 data URL：上游拉不到 127.0.0.1。
-        refs = [storage.inline_image(u) for u in reference_urls]
         scope_done, scope_total = await self._scope_counts(session, project.id, only_ids, total)
         live_upstream = bool(getattr(client, "enabled", False))
         expected = expected_image_seconds(
@@ -7249,6 +7324,10 @@ class ComicExtractAssets:
             ctx.task.result.pop("project_asset_id", None)
         await session.commit()
         try:
+            if text_only and reference_urls:
+                raise HandlerError(f"「{nxt.name}」需要参考图，当前模型只支持文生图。请选择支持参考图的生图模型。")
+            # 本地 /static 内联成 data URL：上游拉不到 127.0.0.1。
+            refs = [storage.inline_image(u) for u in reference_urls]
             async with image_slot(
                 entry.upstream_model, ctx.task.id, ctx.task.progress or 0, provider_key=entry.provider_key,
             ), ProgressTicker(
@@ -8370,38 +8449,29 @@ async def _split_episode_shots(
             "请先重写这一集剧本，或直接粘贴剧本正文，再点「拆分镜」"
         )
     production_rules = await _production_rules(ctx, project, "shots", episode)
-    target = _production_video_target(ctx, project, episode)
+    workflow = await _h3_video_target(ctx, project, episode)
     shot_rules = ""
     realistic = getattr(project, "prod_style", None) == "realistic"
-    h3_groups = False
+    h3_groups = workflow is not None
     official_groups = False
-    if target and target.startswith(_COMFY_VIDEO_PREFIX):
-        workflow = await _production_comfy_workflow(ctx, target)
-        if comfy_service.is_h3_video_workflow(workflow.workflow_json or {}):
-            h3_groups = True
-            from app.services.h3_official import prompt_mode
-            from app.services.tasks.handlers.h3_precompile import needs_text_compile
+    if h3_groups:
+        from app.services.h3_official import prompt_mode
+        from app.services.tasks.handlers.h3_precompile import needs_text_compile
 
-            # 官方 H3 模式（U24 默认）：按轻语模板每组 15 秒、4–5 镜
-            official_groups = prompt_mode(project) == "official" and needs_text_compile(
-                {**comfy_service.detect_fields(workflow.workflow_json or {}), **(getattr(workflow, "field_map", None) or {})}
-            )
-            shot_rules = (
-                "\n\nH3 拆镜要求：已经编号的分镜按原镜序和场次切点直接拆出，不合并原有跳切。"
-                "未分镜的原文按可观察动作、对白说完后的反应和因果落点拆分。"
-                "每镜正文只覆盖本镜，保留原台词、标点、说话人、旁白和内心声归属。"
-                "保留场景、服装、道具状态、站位和持物，连续镜头以前镜结束态作为本镜起点。"
-                "换场直接按原文切，不补过场、人物、动机或事件。"
-                "frame_prompt 写可见的冻结构图；video_prompt 按播放顺序写动作、运镜和结束状态。"
-                "本阶段保持中文和现有 JSON 字段，参考编号及英文 H3 格式由出片时的实际工作流生成。"
-            )
-    elif target:
-        video_entry = await resolve_model_entry(session, target, scene="video_generation")
-        if video_entry is not None:
-            h3_groups = _video_prompt_profile_of(video_entry).name == H3.name
+        official_groups = prompt_mode(project) == "official" and needs_text_compile(_h3_target_fields(workflow))
+        shot_rules = (
+            "\n\nH3 拆镜要求：已经编号的分镜按原镜序和场次切点直接拆出，不合并原有跳切。"
+            "未分镜的原文按可观察动作、对白说完后的反应和因果落点拆分。"
+            "每镜正文只覆盖本镜，保留原台词、标点、说话人、旁白和内心声归属。"
+            "保留场景、服装、道具状态、站位和持物，连续镜头以前镜结束态作为本镜起点。"
+            "换场直接按原文切，不补过场、人物、动机或事件。"
+            "frame_prompt 写可见的冻结构图；video_prompt 按播放顺序写动作、运镜和结束状态。"
+            "本阶段保持中文和现有 JSON 字段，参考编号及英文 H3 格式由出片时的实际工作流生成。"
+        )
     if realistic:
         shot_rules += "\n\n" + LIVE_ACTION_SHOT_PLAN
-    group_sec = H3_GROUP_MAX_SEC if official_groups else _h3_group_seconds(project)
+    fixed_h3_duration = official_groups or getattr(workflow, "upstream_model", None)
+    group_sec = H3_GROUP_MAX_SEC if fixed_h3_duration else _h3_group_seconds(project)
     min_shots = 4 if official_groups else _h3_group_min_shots(group_sec)  # 官方原文：每组 4–5 镜
     # 打磨15：剧本里已经写了轻语式分镜标记 → 下面按标记切、不调模型，拆镜规则用不上，不再追加
     if official_groups and not qingyu_marked.has_timed_marks(text):
@@ -8433,16 +8503,15 @@ async def _split_episode_shots(
             h3_groups=h3_groups, preserve_boundaries=True,
         )
     entry = await pick_model(ctx, "text_generation")
+    system = await resolve_system_prompt(session, project_type=project.type, stage=STAGE_SHOTS, base=_SHOT_SYSTEM)
+    if h3_groups:
+        # 内置正文也可能来自数据库。只移除旧的单镜档位，保留用户模板和共用的连戏要求。
+        system = system.replace(_SHOT_TIMING, "").replace(_SHOT_REVIEW_TIMING, "").replace(
+            "  别为了减少片段数把不同机位的镜头并成一组 —— 同一个片段里模型不会自己切镜。",
+            "  同一 production_group 内可以切换机位，按镜头顺序表演。",
+        ).replace('    "duration": 4,', '    "production_group": 1,\n    "duration": 4,')
     messages = [
-        {
-            "role": "system",
-            "content": await resolve_system_prompt(
-                session,
-                project_type=project.type,
-                stage=STAGE_SHOTS,
-                base=_SHOT_SYSTEM,
-            ) + production_rules + shot_rules,
-        },
+        {"role": "system", "content": system + production_rules + shot_rules},
         {
             "role": "user",
             "content": (
@@ -8607,14 +8676,12 @@ async def _split_episode_shots(
                     _normalize_production_groups(batch_shots)
                     try:
                         _validate_live_action_groups(
-                            batch, batch_shots, group_sec=group_sec, allow_short=len(batches) == 1,
-                            min_shots=min_shots,
+                            "" if official_groups and attempt else batch, batch_shots,
+                            group_sec=group_sec, allow_short=len(batches) == 1,
+                            min_shots=3 if official_groups and attempt else min_shots,
                         )
                     except ValueError as exc:
-                        if official_groups and attempt:
-                            logger.warning("官方拆镜分组未完全符合（已放行，仅提醒）：%s", exc)
-                        else:
-                            issues.append(str(exc))
+                        issues.append(str(exc))
                 if batch_shots and not issues:
                     break
                 if attempt:
@@ -8727,11 +8794,12 @@ async def _split_episode_shots(
                     if isinstance(shot, dict)
                 ],
             )
-            if dialogue_issues:
-                if attempt == 1:
-                    # 用户要求（11-23）：台词覆盖问题只提醒，不拦截拆镜
-                    logger.warning("拆镜原文覆盖未完全符合（已放行，仅提醒）：%s", "；".join(dialogue_issues[:6]))
+            if dialogue_issues and attempt:
+                # 台词覆盖只提醒，仍需检查 H3 分组，避免旧档位覆盖已保存分镜。
+                logger.warning("拆镜原文覆盖未完全符合（已放行，仅提醒）：%s", "；".join(dialogue_issues[:6]))
+                if not h3_groups or not data.get("shots"):
                     break
+            elif dialogue_issues:
                 messages.extend([
                     {"role": "assistant", "content": result.text},
                     {"role": "user", "content": (
@@ -8747,14 +8815,10 @@ async def _split_episode_shots(
                         validate_muse_duration(float(shot.get("duration") or 5))
             if h3_groups:
                 _normalize_production_groups(data.get("shots") or [])
-                try:
-                    _validate_live_action_groups(
-                        text, data.get("shots") or [], group_sec=group_sec, min_shots=min_shots,
-                    )
-                except ValueError as exc:
-                    if not (official_groups and attempt):
-                        raise
-                    logger.warning("官方拆镜分组未完全符合（已放行，仅提醒）：%s", exc)
+                _validate_live_action_groups(
+                    "" if official_groups and attempt else text, data.get("shots") or [],
+                    group_sec=group_sec, min_shots=3 if official_groups and attempt else min_shots,
+                )
             break
         except ValueError as exc:
             if attempt:
@@ -11807,7 +11871,7 @@ class ComicRenderEpisode:
         ctx: TaskContext,
         *,
         project: Project,
-        workflow: ComfyWorkflow,
+        workflow: ComfyWorkflow | ModelEntry,
         prompt: str,
         first_frame_url: str | None,
         last_frame_url: str | None,
@@ -11831,15 +11895,24 @@ class ComicRenderEpisode:
             validate_reference_contract,
         )
 
-        h3 = comfy_service.is_h3_video_workflow(workflow.workflow_json or {})
+        from app.services.tasks.handlers.h3_precompile import is_api_h3
+
+        api_h3 = is_api_h3(workflow)
+        t8 = chenyu.is_entry(workflow)
+        if t8 and last_frame_url:
+            raise HandlerError("晨羽 T8 不支持指定尾帧，请移除尾帧后再生成")
+        if t8 and duration > 15:
+            raise HandlerError("晨羽 T8 单段最长 15 秒，请拆分片段后再生成")
+        h3 = api_h3 or comfy_service.is_h3_video_workflow(workflow.workflow_json or {})
         from app.services.h3_prompt_template import H3_REF2VA_SYSTEM
-        fields = {**comfy_service.detect_fields(workflow.workflow_json or {}), **(workflow.field_map or {})}
+        fields = _h3_target_fields(workflow)
+        overrides = {} if api_h3 else (workflow.field_map or {})
         native_keyframe = h3 and bool(fields.get('first_frame'))
         # U24 这类 T8 工作流：首尾帧按需接到条件节点自己的 first_frame/last_frame，
         # 不占 <Picture N> 编号；没有这个能力的多参考工作流才把接戏帧当 Picture 1。
         dynamic_frames = h3 and not native_keyframe and bool(fields.get("frame_slots"))
         frame_is_picture = bool(first_frame_url) and not (
-            (workflow.field_map or {}).get("first_frame") or dynamic_frames
+            overrides.get("first_frame") or dynamic_frames
         )
         direct_h3 = h3 and not native_keyframe and fields.get("prompt_optimizer") == "workbench"
         from app.services import h3_official
@@ -11891,14 +11964,14 @@ class ComicRenderEpisode:
             if scene_state_reference in reference_image_urls:
                 raise HandlerError("H3 接戏帧与身份参考重复，无法确定参考职责")
             picture = len(reference_image_urls) + 1 + int(frame_is_picture)
-            if h3 and prompt.startswith('subject_definitions:') and (workflow.field_map or {}).get('prompt_optimizer') != 'local_vision':
+            if h3 and prompt.startswith('subject_definitions:') and overrides.get('prompt_optimizer') != 'local_vision':
                 # The text compiler does not see this image. Bind its fixed role
                 # after rewriting so the model cannot omit or repurpose it.
                 deferred_scene_picture = picture
             else:
                 prompt = bind_previous_state(prompt, picture)
                 reference_image_urls.append(scene_state_reference)
-        if audio_refs:
+        if audio_refs and not api_h3:
             if comfy_service.audio_reference_slot_capacity(workflow.workflow_json or {}) <= 0:
                 raise HandlerError("所选视频工作流不支持角色音色参考，请选择支持参考音频的工作流")
         if h3 and not direct_h3 and not official and prompt.startswith("subject_definitions:"):
@@ -11916,7 +11989,7 @@ class ComicRenderEpisode:
                     prompt = await compile_keyframe_h3(prompt, duration, get_ark_client(entry.provider_key),
                         entry.upstream_model, boundary_images=images, first_frame_only=not bool(last_frame_url),
                         system_guidance=LIVE_ACTION_H3 + "\n\n" + LIVE_ACTION_H3_OUTPUT if live_action else "")
-                elif (workflow.field_map or {}).get('prompt_optimizer') == 'local_vision':
+                elif overrides.get('prompt_optimizer') == 'local_vision':
                     from app.services.h3_local_optimizer import compile_local_h3
 
                     instance = await comfy_service.choose_instance(
@@ -12024,6 +12097,49 @@ class ComicRenderEpisode:
                 )
             except ValueError as exc:
                 raise HandlerError(str(exc)) from exc
+        if api_h3:
+            # 到这里为止与 U24 共用同一份最终稿、图序、音色和口型约束。只换提交方式。
+            from app.services.ark import create_video_task
+
+            protocol = None if t8 else _h3_api_protocol(workflow)
+            version = None if t8 else _video_version_of(workflow)
+            pictures = ([first_frame_url] if frame_is_picture else []) + reference_image_urls
+            resolution = ctx.param("resolution")
+            if t8:
+                prompt = chenyu.fit_prompt(prompt)
+                cfg = project.config_json or {}
+                if not resolution or resolution in ("720p", "1080p"):
+                    resolution = cfg.get("chenyu_t8_resolution") or resolution or cfg.get("resolution")
+                resolution = chenyu.resolution_for(resolution)
+            else:
+                resolution = resolution or "720p"
+            images = await _in_thread(lambda: [_upstream_image(url) for url in pictures])
+            opening = images.pop(0) if frame_is_picture and not t8 else None
+            task_id = await create_video_task(
+                get_ark_client(workflow.provider_key), model=workflow.upstream_model, prompt=prompt,
+                image_url=opening, extra_ref_urls=images, ref_audio_urls=[url for _, url in (audio_refs or [])],
+                duration=_video_duration(duration, workflow), ratio=ctx.param("ratio") or _ratio_of(project),
+                resolution=resolution, protocol=protocol, video_version=version, h3=True,
+            )
+            ctx.task.upstream_task_id = task_id
+            ctx.task.poll_count = 0
+            state = dict(ctx.task.result or {})
+            for key in ("comfy_child_task_id", "comfy_workflow_id", "clip_id", "fragment_id",
+                        "video_protocol", "video_version", "h3_prompt_mode", "h3_official_warnings"):
+                state.pop(key, None)
+            state.update({
+                "upstream_task_id": task_id, "model": workflow.upstream_model,
+                "provider_key": workflow.provider_key, "prompt_profile": H3.name, "resolution": resolution,
+                "native_audio": bool(audio_refs), "video_prompt": prompt, "prompt_version": prompt_version,
+                "submitted_first_frame": first_frame_url or "",
+                "submitted_scene_state_reference": scene_state_reference or "",
+                **({"video_protocol": protocol, "video_version": version} if not t8 else {}),
+                **({"clip_id": clip_id} if clip_id else {"fragment_id": fragment_id}),
+                **({"h3_prompt_mode": "official", "h3_official_warnings": official_warnings} if official else {}),
+            })
+            ctx.task.result = state
+            return TaskOutcome.awaiting(task_id, poll_after_sec=POLL_INTERVAL_SEC, progress=progress,
+                                        stage=stage.replace("ComfyUI", "晨羽 T8" if t8 else "H3"))
         child = await create_task_run(
             ctx.session,
             ctx.user,
@@ -12170,9 +12286,15 @@ class ComicRenderEpisode:
             logger.warning("整集英文稿预编译排队失败 clip=%s", clip_id, exc_info=True)
 
     @staticmethod
-    def _comfy_reference_limit(workflow: ComfyWorkflow) -> int | None:
+    def _comfy_reference_limit(workflow: ComfyWorkflow | ModelEntry) -> int | None:
         """工作流能接几张参考图：Autogrow 容器给到上限，其余沿用槽位数。"""
+        from app.services.tasks.handlers.h3_precompile import is_api_h3
 
+        if chenyu.is_entry(workflow):
+            return chenyu.MAX_IMAGES
+        if is_api_h3(workflow):
+            protocol = _h3_api_protocol(workflow)
+            return _openai_ref_limit(workflow.upstream_model) if protocol == "openai" else MAX_UPSTREAM_IMAGES
         fields = dict(workflow.field_map or {})
         raw = fields.get("reference_images")
         fallback: int | None = None
@@ -12329,6 +12451,8 @@ class ComicRenderEpisode:
             return fail_outcome(ctx, exc)
 
     async def _run(self, ctx: TaskContext) -> TaskOutcome:
+        from app.services.ark.video import _is_media
+
         session = ctx.session
         parent_id = ctx.param("render_parent_id")
         if parent_id:
@@ -12489,7 +12613,13 @@ class ComicRenderEpisode:
                     entry, getattr(video_client, "protocol", None)
                 )
                 workflow_fields = {}
-                comfy_reference_limit = None
+                if chenyu.is_entry(entry):
+                    chenyu.check_client(video_client)
+                    profile = H3
+                if profile is H3:
+                    workflow = entry
+                comfy_reference_limit = self._comfy_reference_limit(workflow) if workflow is not None else None
+            media_h3 = entry is not None and profile is H3 and _is_media(_h3_api_protocol(entry))
             character_reference_mode = resolve_character_reference_mode(
                 entry, workflow_fields
             )
@@ -12504,11 +12634,11 @@ class ComicRenderEpisode:
             audio_refs = (
                 await _clip_audio_refs(
                     session, clip_candidate, clip_members,
-                    public_samples=workflow is None and is_qingyu_h3(video_client, entry.upstream_model),
+                    public_samples=entry is not None and is_qingyu_h3(video_client, entry.upstream_model),
                     include_narrator=profile is H3,
                     bind_to_assets=profile is H3,
                 )
-                if profile.reference_audio or (profile is H3 and workflow is not None)
+                if profile.reference_audio and not media_h3
                 else []
             )
             native_audio = bool(audio_refs)
@@ -12525,12 +12655,7 @@ class ComicRenderEpisode:
             # Auto-derived first/last frames would override the requested new framing,
             # so only an explicitly supplied manual frame or a true same-camera
             # continuation may use a boundary frame here.
-            reference_video = (
-                profile is H3 and (
-                    not supports_first_frame if workflow is not None
-                    else is_qingyu_h3(video_client, entry.upstream_model)
-                )
-            )
+            reference_video = profile is H3 and not supports_first_frame
             auto_continue = (
                 first_frame_mode == "auto"
                 and not manual_first_frame
@@ -12606,9 +12731,10 @@ class ComicRenderEpisode:
                 and continuity_frame
                 and reference_limit is not None
             ):
-                reference_limit = max(0, reference_limit - 1)
-            # Muse keeps the original references even when an opening frame is present.
-            if continuity_frame and workflow is not None and not native_frames:
+                # media 的真首帧和普通参考互斥，必须在分配图号之前确定图位。
+                reference_limit = 0 if media_h3 else max(0, reference_limit - 1)
+            # 仅旧版 ComfyUI 多参工作流在接戏时强制裁头像。API 按模型设置处理角色图。
+            if continuity_frame and workflow is not None and not native_frames and entry is None:
                 character_reference_mode = "bust"
             crop_character_bust = character_reference_mode == "bust"
             clip_cast = await _clip_character_override(session, clip_candidate, clip_members)
@@ -12626,6 +12752,7 @@ class ComicRenderEpisode:
                 reference_offset=h3_reference_offset,
                 include_reference_definitions=profile is not AGNES,
                 include_saved_edits=workflow is not None,
+                t8=chenyu.is_entry(workflow),
                 audio_refs=audio_refs,
             )
             if prev_frame and profile.name != H3.name and not (profile is AGNES and native_audio):
@@ -12643,7 +12770,7 @@ class ComicRenderEpisode:
                     override_character_ids=clip_cast,
                     limit=reference_limit,
                     crop_bust=crop_character_bust,
-                    members=clip_members, extra_images=extra_h3_images,
+                    members=clip_members, extra_images=None if media_h3 and continuity_frame else extra_h3_images,
                 )
             else:
                 asset_images = list(
@@ -12663,13 +12790,13 @@ class ComicRenderEpisode:
                     has_prev=bool(prev_frame)
                     and (profile.uses_native_speech or native_audio),
                 )
-                if entry is not None
+                if entry is not None and profile is not H3
                 else len(asset_images)
             )
             # 上一段的场景帧：首帧只能用末帧（接戏），场景靠这张参考图带过去
             scene_ref = (
                 await _prev_clip_scene_frame(session, ctx, clip_candidate)
-                if first_frame_mode == "auto" and auto_continue
+                if profile is not H3 and first_frame_mode == "auto" and auto_continue
                 else None
             )
             scene_ref_urls = (
@@ -12677,7 +12804,7 @@ class ComicRenderEpisode:
                 if scene_ref and not native_audio
                 else []
             )
-            ref_images = _ref_images(
+            ref_images = [] if profile is H3 else _ref_images(
                 None,
                 # 原生音色模式已有接戏首帧，不再插场景帧打乱 Picture 编号。
                 scene_ref_urls,
@@ -12747,7 +12874,7 @@ class ComicRenderEpisode:
                 # 同场切镜（衔接台账判定）：上一镜尾帧只作物理状态参考，不当首帧、不锁构图
                 scene_state_ref = await self._cut_state_reference(
                     session, clip_candidate, prev_clip_row, clip_members,
-                    enabled=(profile.name == H3.name and dynamic_frames and not continuity_frame
+                    enabled=(profile.name == H3.name and (dynamic_frames or entry is not None) and not continuity_frame
                              and first_frame_mode == "auto" and not ctx.param("skip_previous_frame")),
                     asset_images=asset_images, limit=comfy_reference_limit, prompt=v_prompt,
                     project=project, extra_images=extra_h3_images,
@@ -12807,10 +12934,7 @@ class ComicRenderEpisode:
                         "\n【图片编号校正】本次 <Picture 1> 是开场接戏帧；"
                         "下方参考图定义中的主体1 / 场景1从 <Picture 2> 开始，依次顺延。"
                     )
-                if profile is H3 and workflow is None:
-                    v_prompt = _bind_h3_voice_references(v_prompt, audio_refs)
-                else:
-                    v_prompt += _audio_reference_block(audio_refs)
+                v_prompt += _audio_reference_block(audio_refs)
             elif scene_ref_urls and send_extra_refs and profile is not AGNES:
                 v_prompt += (
                     "\n【图片编号校正】本次 <Picture 1> 是上一段的场景接戏帧；"
@@ -12961,17 +13085,18 @@ class ComicRenderEpisode:
                     entry, getattr(video_client, "protocol", None)
                 )
                 workflow_fields = {}
-                comfy_reference_limit = None
+                if chenyu.is_entry(entry):
+                    chenyu.check_client(video_client)
+                    profile = H3
+                if profile is H3:
+                    workflow = entry
+                comfy_reference_limit = self._comfy_reference_limit(workflow) if workflow is not None else None
+            media_h3 = entry is not None and profile is H3 and _is_media(_h3_api_protocol(entry))
             character_reference_mode = resolve_character_reference_mode(
                 entry, workflow_fields
             )
             supports_first_frame = bool(workflow_fields.get("first_frame"))
-            reference_video = (
-                profile is H3 and (
-                    not supports_first_frame if workflow is not None
-                    else is_qingyu_h3(video_client, entry.upstream_model)
-                )
-            )
+            reference_video = profile is H3 and not supports_first_frame
             if profile is MUSE:
                 character_reference_mode = "sheet"
                 _check_muse_duration(pending.duration_sec)
@@ -13019,11 +13144,11 @@ class ComicRenderEpisode:
             audio_refs = (
                 await _clip_audio_refs(
                     session, pending_clip, [pending], shot=shot,
-                    public_samples=workflow is None and is_qingyu_h3(video_client, entry.upstream_model),
+                    public_samples=entry is not None and is_qingyu_h3(video_client, entry.upstream_model),
                     include_narrator=profile is H3,
                     bind_to_assets=profile is H3,
                 )
-                if pending_clip is not None and (profile.reference_audio or (profile is H3 and workflow is not None))
+                if pending_clip is not None and profile.reference_audio and not media_h3
                 else []
             )
             native_audio = bool(audio_refs)
@@ -13068,35 +13193,9 @@ class ComicRenderEpisode:
                     clip=pending_clip,
                     override_character_ids=shot_character_override,
                 )
-            if profile.name == H3.name and workflow is not None:
+            if profile.name == H3.name:
                 # 首帧是否占 Picture 1 要到接戏判定后才知道，届时只组装一次。
                 v_prompt = ""
-            elif profile.name == H3.name:
-                reference_limit = comfy_reference_limit
-                if reference_limit is None:
-                    reference_limit = MAX_ASSET_REFS
-                h3_assets = await _h3_reference_assets(
-                    session,
-                    pending_clip,
-                    limit=reference_limit,
-                    text="" if doc_prompt else _shot_text(pending),
-                    override_character_ids=shot_character_override,
-                )
-                v_prompt = _assemble_h3_prompt(
-                    shots=[shot] if shot else [],
-                    base_settings=(
-                        pending_clip.base_settings if pending_clip else None
-                    ),
-                    project=project,
-                    duration=float(pending.duration_sec or 5),
-                    dialogue=dialogue,
-                    voiceover=voiceover,
-                    assets=h3_assets,
-                    doc_prompt=doc_prompt,
-                    fallback_prompt=fallback_prompt,
-                    character_reference_mode=character_reference_mode,
-                    imageless_props=await _h3_imageless_props(session, pending_clip),
-                )
             else:
                 ref_block = (
                     await _reference_definition_block(
@@ -13176,12 +13275,12 @@ class ComicRenderEpisode:
                     has_prev=bool(prev_frame)
                     and (profile.uses_native_speech or native_audio),
                 )
-                if entry is not None
+                if entry is not None and profile is not H3
                 else len(clip_refs) + len(v_refs)
             )
             scene_ref = (
                 await _prev_clip_scene_frame(session, ctx, pending_clip)
-                if first_frame_mode == "auto" and auto_continue
+                if profile is not H3 and first_frame_mode == "auto" and auto_continue
                 else None
             )
             scene_ref_urls = (
@@ -13189,7 +13288,7 @@ class ComicRenderEpisode:
                 if scene_ref and not native_audio
                 else []
             )
-            ref_images = _ref_images(
+            ref_images = [] if profile is H3 else _ref_images(
                 None,
                 # 上一段的场景帧：首帧只能给末帧（接戏），场景靠这张参考图带过去
                 scene_ref_urls,
@@ -13265,7 +13364,7 @@ class ComicRenderEpisode:
                 continuity_frame = first_frame_url
                 _remember_video_first_frame(pending, first_frame_url, first_frame_mode)
             extra_h3_images = []
-            if profile.name == H3.name and workflow is not None:
+            if profile.name == H3.name:
                 from app.services.h3_official import is_official_prompt
 
                 reference_limit = comfy_reference_limit
@@ -13275,7 +13374,7 @@ class ComicRenderEpisode:
                 ):
                     reference_offset = 1
                     if reference_limit is not None:
-                        reference_limit = max(0, reference_limit - 1)
+                        reference_limit = 0 if media_h3 else max(0, reference_limit - 1)
                 if doc_prompt and is_official_prompt(project, doc_prompt):
                     # 逐镜存片的单镜重出也用已保存的官方稿，按 @名称 补图并重绑实际图号。
                     v_prompt, _ = await _clip_video_prompt(
@@ -13290,7 +13389,8 @@ class ComicRenderEpisode:
                         text="" if doc_prompt else _shot_text(pending),
                         override_character_ids=shot_character_override, members=[pending],
                     )
-                    v_prompt = _assemble_h3_prompt(
+                    v_prompt = _assemble_h3_for_target(
+                        t8=chenyu.is_entry(workflow),
                         shots=[shot] if shot else [],
                         base_settings=pending_clip.base_settings if pending_clip else None,
                         project=project,
@@ -13311,7 +13411,7 @@ class ComicRenderEpisode:
                     session,
                     pending_clip,
                     members=[pending],
-                    extra_images=extra_h3_images,
+                    extra_images=None if media_h3 and continuity_frame else extra_h3_images,
                     limit=reference_limit,
                     text="" if doc_prompt else _shot_text(pending),
                     crop_bust=character_reference_mode == "bust",
@@ -13337,17 +13437,14 @@ class ComicRenderEpisode:
                 or native_audio
                 or not first_frame
             )
-            if native_audio:
+            if native_audio and profile is not H3:
                 if first_frame and profile is not AGNES:
                     v_prompt += (
                         "\n【图片编号校正】本次 <Picture 1> 是开场接戏帧；"
                         "下方参考图定义中的主体1 / 场景1从 <Picture 2> 开始，依次顺延。"
                     )
-                if profile is H3 and workflow is None:
-                    v_prompt = _bind_h3_voice_references(v_prompt, audio_refs)
-                else:
-                    v_prompt += _audio_reference_block(audio_refs)
-            elif scene_ref_urls and send_extra_refs and profile is not AGNES:
+                v_prompt += _audio_reference_block(audio_refs)
+            elif scene_ref_urls and send_extra_refs and profile not in (AGNES, H3):
                 v_prompt += (
                     "\n【图片编号校正】本次 <Picture 1> 是上一段的场景接戏帧；"
                     "下方参考图定义中的主体1 / 场景1从 <Picture 2> 开始，依次顺延。"
@@ -15558,7 +15655,7 @@ async def _generate_official_h3_impl(ctx, project, clip, members, assets, workfl
 
     session = ctx.session
     live_action = _is_live_action(project)
-    fields = {**comfy_service.detect_fields(workflow.workflow_json or {}), **(workflow.field_map or {})}
+    fields = _h3_target_fields(workflow)
     limit = ComicRenderEpisode._comfy_reference_limit(workflow)
     members = sorted(members, key=lambda f: f.index or 0)
     # 修改现稿时先在非持久化副本上计算新镜头和引用，等待模型时的 commit 不应改变原稿。
@@ -15934,11 +16031,18 @@ class ComicGenerateClipPrompt:
         preview = ctx.param("h3_preview_workflow")
         if preview:
             clip = rows[0]
-            workflow = await _production_comfy_workflow(ctx, _COMFY_VIDEO_PREFIX + preview)
-            graph = workflow.workflow_json or {}
-            if not comfy_service.is_h3_video_workflow(graph):
-                raise HandlerError("请选择 H3 视频工作流")
-            fields = {**comfy_service.detect_fields(graph), **(workflow.field_map or {})}
+            api_model = ":" in preview
+            if api_model:
+                from app.services.tasks.handlers.h3_precompile import api_h3_entry
+
+                workflow = await api_h3_entry(session, preview)
+                if workflow is None:
+                    raise HandlerError("所选 H3 视频模型不可用，请检查模型服务")
+            else:
+                workflow = await _production_comfy_workflow(ctx, _COMFY_VIDEO_PREFIX + preview)
+                if not comfy_service.is_h3_video_workflow(workflow.workflow_json or {}):
+                    raise HandlerError("请选择 H3 视频工作流")
+            fields = _h3_target_fields(workflow)
             from app.services.h3_official import is_official_prompt
 
             if is_official_prompt(project, clip.prompt):
@@ -15950,11 +16054,18 @@ class ComicGenerateClipPrompt:
                 TaskRun.user_id == ctx.task.user_id,
                 TaskRun.domain == "comic",
                 TaskRun.result["clip_id"].as_string() == clip.id,
-                TaskRun.result["comfy_workflow_id"].as_string() == workflow.id,
+                TaskRun.result["model"].as_string() == workflow.upstream_model if api_model
+                else TaskRun.result["comfy_workflow_id"].as_string() == workflow.id,
                 TaskRun.result["prompt_version"].as_integer() == clip.version,
-                TaskRun.result["comfy_child_task_id"].as_string().is_not(None),
+                TaskRun.result["provider_key"].as_string() == workflow.provider_key if api_model
+                else TaskRun.result["comfy_child_task_id"].as_string().is_not(None),
             ).order_by(TaskRun.created_at.desc()).limit(1))).first()
-            if submitted:
+            if api_model and submitted and (submitted.result or {}).get("video_prompt"):
+                return TaskOutcome.done(
+                    result={"english_prompt": submitted.result["video_prompt"], "preview_source": "submission"},
+                    stage="已读取本版提交稿",
+                )
+            if submitted and not api_model:
                 state = submitted.result or {}
                 child = await session.get(TaskRun, state["comfy_child_task_id"])
                 child_result = (child.result or {}) if child else {}

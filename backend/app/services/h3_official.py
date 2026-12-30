@@ -252,7 +252,6 @@ def storyboard_rules(live_action: bool) -> str:
     cut = text.find("十七、正式输出模板")
     if cut > 0:
         text = text[:text.rfind("=====", 0, cut)].rstrip("=\n ")
-    text = text.replace("4—5个镜头", "3—5个镜头").replace("4—5镜", "3—5镜")
     return (
         "\n\n## 官方分镜规则（轻语小说转剧本模板）\n" + text
         + "\n\n## 输出适配\n以上规则决定怎么分组、怎么分镜；输出仍按本次要求的 shots JSON："

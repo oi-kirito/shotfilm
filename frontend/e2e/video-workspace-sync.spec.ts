@@ -452,6 +452,36 @@ test('shot cast remains reachable on small screens and saves before video submis
   await expect.poll(() => renders).toBe(1)
 })
 
+test('switching timeline clips keeps only the current English prompt reminders', async ({ page }) => {
+  await workspace(page)
+  const looks = [{ id: 'a', url: '/comic-styles/cinematic-realism.webp', label: '少年' },
+    { id: 'b', url: '/comic-styles/3d-cartoon-animation.webp', label: '成年' }]
+  const actor = { id: 'boy', name: '男孩', kind: 'character', image_url: looks[0].url, looks, episode_indexes: [1] }
+  const items = [1, 2, 3].map(i => ({ ...payload, id: 'f' + i, index: i, clip_id: 'c' + i, clip_index: i, duration_sec: 4 }))
+  const clips = items.map(f => ({ ...clip, id: f.clip_id, index: f.index, source_segment_ids: [f.id],
+    referenced_asset_ids: [actor.id], shots: [{ visual_content: '站台' + f.index }] }))
+  const tasks = clips.slice(0, 2).map(c => ({ ...task, id: 'job' + c.index, status: 'succeeded', task_type: 'render_fragment',
+    result: { clip_id: c.id, h3_prompt_mode: 'official', h3_official_warnings: ['核对站台' + c.index] } }))
+  await page.route('**/projects/film/assets', r => r.fulfill({ json: { items: [actor] } }))
+  await page.route('**/episodes/ep/fragments', r => r.fulfill({ json: { episode: { id: 'ep', index: 1 }, items, clips } }))
+  await page.route('**/tasks?project_id=film', r => r.fulfill({ json: { items: tasks } }))
+  await page.goto('/comic/film?episode=ep')
+  await expect(page.getByRole('group', { name: '按片段选角色形象' })).toBeVisible()
+  const notes = page.locator('.sf-official-note')
+  await notes.locator('summary').click()
+  await expect(notes.locator('li')).toHaveText(['核对站台1'])
+  await expect(notes.locator('li')).toBeVisible()
+  for (const i of [2, 1, 2, 1, 3, 2]) {
+    await page.locator('.sf-clip-slot[data-clip-id="c' + i + '"] .sf-clip').click()
+    await expect(page.locator('.sh-tl-picked')).toHaveText('片段 0' + i)
+    await expect(notes).toHaveCount(i === 3 ? 0 : 1, { timeout: 1500 })
+    if (i !== 3) {
+      await expect(notes.locator('li')).toHaveText(['核对站台' + i])
+      await expect(notes.locator('li')).toBeHidden()
+    }
+  }
+})
+
 test('shot cast offers looks for pinned actors only and blocks generation until the selected range is saved', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 })
   await workspace(page)
@@ -478,19 +508,24 @@ test('shot cast offers looks for pinned actors only and blocks generation until 
   })
   await page.goto('/comic/film?episode=ep')
   const group = page.getByRole('group', { name: '按片段选角色形象' })
-  const scope = group.getByRole('combobox', { name: name + '的形象应用范围' })
-  const choose = group.getByRole('combobox', { name: name + '的片段形象' })
+  const scope = group.getByRole('button', { name: name + '的形象应用范围' })
+  const choose = group.getByRole('button', { name: name + '的片段形象' })
   await expect(choose).toBeVisible({ timeout: 4500 })
-  await expect(scope.locator('option')).toHaveText(['只这一段', '到片段 03'])
+  await scope.click()
+  const menu = page.getByRole('listbox', { name: name + '的形象应用范围' })
+  await expect(menu.getByRole('option')).toHaveText(['只这一段', '到片段 03'])
+  await expect(menu).toBeInViewport({ ratio: 0.98 })
   expect(await group.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
-  await scope.selectOption('last')
+  await menu.getByRole('option', { name: '到片段 03' }).click()
   const generate = page.getByRole('button', { name: '生成视频', exact: true })
   try {
-    await choose.selectOption('b')
+    await choose.click()
+    await page.getByRole('option', { name: looks[1].label }).click()
     await expect.poll(() => updates).toEqual([{ asset_id: actor.id, look_id: 'b', clip_ids: ['c', 'last'] }])
+    await expect(choose).toBeDisabled()
     await expect(generate).toBeDisabled()
   } finally { finish() }
-  await expect(choose).toHaveValue('b')
+  await expect(choose).toHaveText(looks[1].label)
   await expect(generate).toBeEnabled()
   await expect(group.locator('img')).toHaveAttribute('src', /3d-cartoon-animation/)
 })
@@ -532,7 +567,7 @@ test('look preview reuses a saved costume across matching clips only and reports
   const group = page.getByRole('group', { name: '按片段选角色形象' })
   const range = group.getByLabel('林川的形象应用范围')
   const quick = group.getByLabel('林川的片段形象')
-  await expect(quick).toHaveValue('night')
+  await expect(quick).toHaveText(looks[0].label)
   const sizes = [[1366, 768], [375, 667], [320, 568], [414, 320], [480, 320], [568, 320]]
   for (const [width, height] of sizes) {
     await page.setViewportSize({ width, height })
@@ -541,7 +576,8 @@ test('look preview reuses a saved costume across matching clips only and reports
     expect(await group.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
   }
   await page.setViewportSize({ width: 1366, height: 768 })
-  await range.selectOption('later')
+  await range.click()
+  await page.getByRole('option', { name: '到片段 03' }).click()
   const open = group.getByRole('button', { name: '看图选形象 · 林川' })
   await expect(open).toBeVisible({ timeout: 1500 })
   await open.click()
@@ -579,7 +615,7 @@ test('look preview reuses a saved costume across matching clips only and reports
   await use.click()
   await expect(dialog).toHaveCount(0)
   expect(writes).toEqual([{ asset_id: 'lin', look_id: 'night', clip_ids: ['c', 'later'] }])
-  await expect(range).toHaveValue('c')
+  await expect(range).toHaveText('只这一段')
   await open.click()
   await dialog.getByLabel('应用范围').selectOption('later')
   await expect(use).toBeDisabled()
@@ -3462,6 +3498,8 @@ for (const [width, height] of [[1280, 720], [375, 667]]) {
     await page.goto('/comic/film?episode=ep')
     const input = editor(page)
     await expect(input).toHaveText(clip.prompt)
+    await expect(input).toHaveCSS('resize', 'none')
+    await expect(input).toHaveCSS('overflow-y', 'auto')
     const before = (await input.boundingBox())!
     await page.getByRole('button', { name: '展开编辑' }).click({ timeout: 2200 })
     const after = (await input.boundingBox())!

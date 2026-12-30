@@ -1719,7 +1719,7 @@ export default function ComicList({ feed }: { feed: TaskFeed }) {
               </div>
               <div
                 className="sh-pill sh-pill-model"
-                title={'视频模型：决定拆分镜怎么拆、出片用哪个。U24（ComfyUI H3 工作流）按 15 秒一组、每组 4–5 镜拆，其他模型按普通分镜拆。进工作台后也能在项目设置里改'}
+                title="视频模型决定拆分镜和出片方式。U24、晨羽 T8 等 H3 模型默认按 15 秒一段拆分，每段包含多个镜头。短稿不凑时长。"
               >
                 <ModelPicker
                   scene="video_generation"

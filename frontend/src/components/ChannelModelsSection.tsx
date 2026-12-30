@@ -52,7 +52,7 @@ const TIPS =
   '各渠道里打开「展示」的模型会并列出现，各走各的渠道。'
 
 const CHARACTER_REFERENCE_OPTS = [
-  { value: 'bust', label: '单人裁切' },
+  { value: 'bust', label: '正面头像' },
   { value: 'sheet', label: '完整多视图' },
 ]
 
@@ -394,20 +394,70 @@ export default function ChannelModelsSection({
                 }}
               />
               <ChipSelect dark value={e.scene} options={sceneOpts} onChange={(v) => void save(e, { scene: v }, true)} />
+              <div className="sh-set-model-actions">
+                {e.is_default ? (
+                  <span className="sh-set-badge accent" title={`${e.scene_label || '该场景'}的默认模型（全站唯一）`}>默认</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="sh-set-btn xs icon"
+                    title="设为该场景的默认模型（全站唯一，会顶掉其它渠道的默认）"
+                    aria-label={`把「${e.name}」设为默认`}
+                    disabled={busyId === e.id}
+                    onClick={() => void setDefault(e)}
+                  >
+                    <Star size={12} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={e.enabled}
+                  aria-label={`在模型选择器里展示「${e.name}」`}
+                  title={e.enabled ? '展示中：出现在生成页的模型选择器里' : '没展示：用户端看不到，配置留着'}
+                  disabled={busyId === e.id}
+                  className={`sh-set-switch sm${e.enabled ? ' on' : ''}`}
+                  onClick={() => void save(e, { enabled: !e.enabled }, true)}
+                >
+                  <i />
+                </button>
+                <button
+                  type="button"
+                  className="sh-set-btn xs icon danger"
+                  title="从目录里移除"
+                  aria-label={`移除「${e.name}」`}
+                  onClick={() => void remove(e)}
+                  disabled={busyId === e.id}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+              <div className="sh-set-model-id">
+                模型 ID
+                <span className="sh-set-mono id">{e.upstream_model}</span>
+              </div>
               {e.scene === 'video_generation' ? (
-                <ChipSelect
-                  dark
-                  value={e.capabilities?.character_reference_mode === 'sheet' ? 'sheet' : 'bust'}
-                  options={CHARACTER_REFERENCE_OPTS}
-                  title="角色参考图方式：不确定时用单人裁切；支持多视图设定的模型可保留整张设定图"
-                  onChange={(v) =>
-                    void save(
-                      e,
-                      { capabilities: { ...(e.capabilities || {}), character_reference_mode: v } },
-                      true,
-                    )
-                  }
-                />
+                <div className="sh-set-model-ref">
+                  <ChipSelect
+                    dark
+                    label="角色参考"
+                    value={e.capabilities?.character_reference_mode === 'sheet' ? 'sheet' : 'bust'}
+                    options={CHARACTER_REFERENCE_OPTS}
+                    title="分镜逐个处理角色参考图，不改变原图，也不限制同框人数"
+                    onChange={(v) =>
+                      void save(
+                        e,
+                        { capabilities: { ...(e.capabilities || {}), character_reference_mode: v } },
+                        true,
+                      )
+                    }
+                  />
+                  <small>
+                    {e.capabilities?.character_reference_mode === 'sheet'
+                      ? '保留整张设定图，方便参考服装和体态。'
+                      : '按角色取头像，减少重复出镜，可多人同框。'}
+                  </small>
+                </div>
               ) : null}
               {showsSeedreamGeneration(e, providerProtocol) ? (() => {
                 const chosen = normalizeGeneration(e.capabilities?.[SEEDREAM_GENERATION_FIELD])
@@ -415,6 +465,7 @@ export default function ChannelModelsSection({
                 return (
                   <ChipSelect
                     dark
+                    className="sh-set-model-generation"
                     value={chosen || 'auto'}
                     options={seedreamGenerationOpts(e.upstream_model)}
                     title={
@@ -432,44 +483,6 @@ export default function ChannelModelsSection({
                   />
                 )
               })() : null}
-              <span className="sh-set-mono id" title={e.upstream_model}>{e.upstream_model}</span>
-              <span className="sh-grow" />
-              {e.is_default ? (
-                <span className="sh-set-badge accent" title={`${e.scene_label || '该场景'}的默认模型（全站唯一）`}>默认</span>
-              ) : (
-                <button
-                  type="button"
-                  className="sh-set-btn xs icon"
-                  title="设为该场景的默认模型（全站唯一，会顶掉其它渠道的默认）"
-                  aria-label={`把「${e.name}」设为默认`}
-                  disabled={busyId === e.id}
-                  onClick={() => void setDefault(e)}
-                >
-                  <Star size={12} />
-                </button>
-              )}
-              <button
-                type="button"
-                role="switch"
-                aria-checked={e.enabled}
-                aria-label={`在模型选择器里展示「${e.name}」`}
-                title={e.enabled ? '展示中：出现在生成页的模型选择器里' : '没展示：用户端看不到，配置留着'}
-                disabled={busyId === e.id}
-                className={`sh-set-switch sm${e.enabled ? ' on' : ''}`}
-                onClick={() => void save(e, { enabled: !e.enabled }, true)}
-              >
-                <i />
-              </button>
-              <button
-                type="button"
-                className="sh-set-btn xs icon danger"
-                title="从目录里移除"
-                aria-label={`移除「${e.name}」`}
-                onClick={() => void remove(e)}
-                disabled={busyId === e.id}
-              >
-                <Trash2 size={12} />
-              </button>
             </div>
           ))}
         </div>

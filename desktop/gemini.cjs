@@ -13,6 +13,9 @@ const CHAT = 'user-query,[data-test-id="user-query"],' + REPLY
 const SIGN_IN = 'a[href*="accounts.google.com/ServiceLogin"],a[href*="accounts.google.com/AccountChooser"],.sign-in-button'
 const ACCOUNT = 'a[href*="SignOutOptions"],[aria-label*="Google Account" i],[aria-label*="Google 账号"],[aria-label*="Google 帐号"],[aria-label*="Google 帳戶"],[data-test-id="bard-account-switcher"]'
 const LOGIN_HINT = '请在模型服务的「Gemini 内置」中登录，完成后关闭专用登录窗口。'
+const ALERTS = 'response-error,.response-error,[data-test-id="response-error"],[role="alert"],.mat-mdc-snack-bar-label'
+const LIMIT = /quota|too many requests|reached.*limit|limit.*reached|额度|已达.*上限|请求过于频繁/i
+const LIMIT_HINT = 'Gemini 账号已达到额度或频率上限，请稍后再试或降低并发数。'
 
 function findBrowser() {
   const locations = [process.env.LOCALAPPDATA, process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean)
@@ -28,6 +31,7 @@ function findBrowser() {
 }
 
 class GeminiError extends Error {}
+class PauseError extends GeminiError {}
 
 function makePrompt(body, image) {
   if (image) {
@@ -53,53 +57,75 @@ function makePrompt(body, image) {
   }).join('\n\n')
 }
 
-async function checkPage(page) {
-  await page.goto(HOME, { waitUntil: 'commit', timeout: 30000 })
-  const session = await page.waitForFunction(([editor, account, signIn]) => {
-    const visible = selector => [...document.querySelectorAll(selector)].some(el => el.getClientRects().length)
-    if (location.origin !== 'https://gemini.google.com') return 'login'
-    if (visible(signIn) ||
-      [...document.querySelectorAll('button,a')].some(el =>
-        el.getClientRects().length && /^(登录|登入|sign in)$/i.test(el.innerText?.trim()))) return 'login'
-    if (visible(editor) && document.querySelector(account)) return 'ready'
+async function checkSession(page, receiving = false) {
+  const session = await page.waitForFunction(([editor, account, signIn, alerts, limit, receiving]) => {
+    const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
+    const shown = selector => [...document.querySelectorAll(selector)].some(visible)
+    const away = location.origin !== 'https://gemini.google.com'
+    if (away || shown(signIn) || [...document.querySelectorAll('button,a')].some(el =>
+      visible(el) && /^(登录|登入|sign in)$/i.test(el.innerText?.trim()))) {
+      // 页面加载和切换对话时可能短暂显示登录入口。确认期间禁止填写或发送。
+      window.geminiLoginSince ??= Date.now()
+      if (Date.now() - window.geminiLoginSince < 1500) return false
+      return away && location.origin !== 'https://accounts.google.com' ? 'redirect' : 'login'
+    }
+    delete window.geminiLoginSince
+    if ([...document.querySelectorAll(alerts)].some(el => visible(el) && limit.test(el.innerText))) return 'limit'
+    if (receiving || (shown(editor) && document.querySelector(account))) return 'ready'
     return false
-  }, [EDITOR, ACCOUNT, SIGN_IN], { timeout: 25000, polling: 300 })
-  if (await session.jsonValue() !== 'ready') throw new GeminiError(LOGIN_HINT)
+  }, [EDITOR, ACCOUNT, SIGN_IN, ALERTS, LIMIT, receiving], { timeout: 25000, polling: 300 })
+  const state = await session.jsonValue()
+  await session.dispose()
+  if (state === 'redirect') throw new PauseError('Gemini 网页发生异常跳转，请检查专用窗口。')
+  if (state === 'login') throw new PauseError(LOGIN_HINT)
+  if (state === 'limit') throw new PauseError(LIMIT_HINT)
 }
 
-async function submit(page, prompt) {
+function atHome(page) {
+  return /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/?$/.test(page.url().split(/[?#]/)[0])
+}
+
+async function emptyEditor(page) {
   const editor = page.locator(EDITOR).filter({ visible: true }).first()
   await editor.waitFor({ timeout: 12000 })
   // A cloud-synced draft may appear just after the editor. Never overwrite it.
   await page.waitForTimeout(600)
-  const atHome = () => /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/?$/.test(page.url().split(/[?#]/)[0])
-  if (!atHome() || await page.locator(CHAT).count()
+  await checkSession(page)
+  if (!atHome(page) || await page.locator(CHAT).count()
       || await editor.evaluate(el => !!el.innerText.trim() || !!el.querySelector('img,video,[contenteditable=false]'))) {
-    throw new GeminiError('Gemini 当前有草稿或历史对话，已保留。请打开专用窗口处理后重试。')
+    throw new PauseError('Gemini 当前有草稿或历史对话，已保留。请打开专用窗口处理后重试。')
   }
+  return editor
+}
+
+async function submit(page, editor, prompt, guard) {
+  guard()
   await editor.fill(prompt, { timeout: 10000 })
   const send = page.locator('button.send-button,.send-button.submit button,button[data-test-id="send-button"],button:has([data-mat-icon-name="send"],[fonticon="send"])')
     .or(page.getByRole('button', { name: /^(发送|提交|send|submit)(消息|提示|提示词| message| prompt)?$/i }))
     .filter({ visible: true }).first()
-  await send.waitFor({ timeout: 10000 })
+  // 先等到按钮可点击，再复核账号、草稿和其他页面发出的暂停信号。
+  await send.click({ trial: true, timeout: 10000 })
   // The new editor can show an enabled button before its pending input update has settled.
   await page.waitForTimeout(550)
+  await checkSession(page)
   const normalize = value => value.replace(/[\s\u200b]+/gu, ' ').trim()
-  if (!atHome() || normalize(await editor.innerText({ timeout: 3000 })) !== normalize(prompt) || await page.locator(CHAT).count()) {
-    throw new GeminiError('Gemini 输入内容发生变化，已停止发送，请重试。')
+  if (!atHome(page) || normalize(await editor.innerText({ timeout: 3000 })) !== normalize(prompt) || await page.locator(CHAT).count()) {
+    throw new PauseError('Gemini 输入内容发生变化，已停止发送，请重试。')
   }
+  guard()
   await send.click({ timeout: 10000 })
 }
 
-async function readReply(page, image, json, onPreview) {
-  const poll = ({ image, json, replySelector, signIn, started, preview }) => {
+async function readReply(page, image, json, onPreview, onReceipt) {
+  const poll = ({ image, json, replySelector, signIn, alerts, limit, started, preview }) => {
     const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
     const shown = selector => [...document.querySelectorAll(selector)].some(visible)
-    if (location.origin !== 'https://gemini.google.com' || shown(signIn)) return { error: 'login' }
-    const errors = document.querySelectorAll('response-error,.response-error,[data-test-id="response-error"],[role="alert"],.mat-mdc-snack-bar-label')
+    if (location.origin !== 'https://gemini.google.com' || shown(signIn)) return { verify: true }
+    const errors = document.querySelectorAll(alerts)
     for (const el of errors) {
       if (!visible(el) || !el.innerText.trim()) continue
-      if (/quota|too many requests|reached.*limit|limit.*reached|额度|已达.*上限|请求过于频繁/i.test(el.innerText)) return { error: 'limit' }
+      if (limit.test(el.innerText)) return { error: 'limit' }
       if (el.matches('response-error,.response-error,[data-test-id="response-error"]') ||
           /something went wrong|try again|failed to send|出了点问题|发送失败|请.*重试/i.test(el.innerText)) return { error: 'failed' }
     }
@@ -108,7 +134,7 @@ async function readReply(page, image, json, onPreview) {
       || reply?.matches('[aria-busy="true"]') || [...(reply?.querySelectorAll('[aria-busy="true"],[role="progressbar"]') || [])].some(visible)
     if (!window.geminiSubmitted && (reply || generating || shown('user-query,[data-test-id="user-query"]'))) {
       window.geminiSubmitted = true
-      if (preview) return { preview: '' }
+      return { received: true }
     }
     if (!window.geminiSubmitted && Date.now() - started > 12000) return { error: 'unconfirmed' }
     if (!reply) return false
@@ -156,21 +182,25 @@ async function readReply(page, image, json, onPreview) {
     if (image && reply.querySelector('generated-image, img:not([src])')) return false
     return image ? { error: 'no_image' } : { text }
   }
-  const args = { image, json, replySelector: REPLY, signIn: SIGN_IN, started: Date.now(), preview: !!onPreview }
+  const args = { image, json, replySelector: REPLY, signIn: SIGN_IN, alerts: ALERTS, limit: LIMIT, started: Date.now(), preview: !!onPreview }
   const deadline = args.started + (image ? 235000 : onPreview ? 300000 : 140000)
   let result
   do {
     const answer = await page.waitForFunction(poll, args, { polling: 400, timeout: Math.max(1, deadline - Date.now()) })
     result = await answer.jsonValue()
     await answer.dispose()
+    if (result.verify) await checkSession(page, true)
+    if (result.received) {
+      onReceipt()
+      onPreview?.('')
+    }
     if ('preview' in result) onPreview(result.preview)
-  } while ('preview' in result)
-  if (result.error) throw new GeminiError({
-    login: LOGIN_HINT,
+  } while (result.verify || result.received || 'preview' in result)
+  if (result.error === 'size') throw new GeminiError('Gemini 返回的图片尺寸过大。')
+  if (result.error === 'no_image') throw new GeminiError('Gemini 只返回了文字，请检查生图权限或调整提示词。')
+  if (result.error) throw new PauseError({
     unconfirmed: 'Gemini 网页未确认收到请求。请检查连接和专用窗口中的对话，未自动重发。',
-    limit: 'Gemini 账号已达到额度或频率上限，请稍后再试或降低并发数。',
-    size: 'Gemini 返回的图片尺寸过大。',
-    no_image: 'Gemini 只返回了文字，请检查生图权限或调整提示词。',
+    limit: LIMIT_HINT,
     failed: 'Gemini 网页提示生成失败，请检查网络和账号状态。未自动重发。',
   }[result.error])
   if (!image) return { choices: [{ message: { role: 'assistant', content: result.text } }] }
@@ -199,6 +229,7 @@ class DesktopGemini {
     this.state = browser ? 'idle' : 'missing'
     this.detail = ''
     this.busy = 0
+    this.nextSubmission = Promise.resolve()
     this.server = null
     this.context = null
     this.loginWindow = null
@@ -282,11 +313,13 @@ class DesktopGemini {
     this.state = 'checking'
     this.detail = ''
     try {
-      this.verification = this.withPage(null, async () => {})
+      this.verification = this.withPage(null)
       await this.verification
     } catch (error) {
-      this.state = error.message === LOGIN_HINT ? 'signed_out' : 'error'
-      this.detail = error.message
+      if (this.state === 'checking') {
+        this.state = 'error'
+        this.detail = error.message
+      }
     } finally {
       this.verification = null
     }
@@ -313,38 +346,56 @@ class DesktopGemini {
     if (!this.browser || this.closing) throw new GeminiError('无法启动 Gemini，请检查 Chrome 或 Edge。')
     if (this.state === 'login') throw new GeminiError(LOGIN_HINT)
     if (this.busy >= 10) throw new GeminiError('Gemini 已达到 10 路上限。')
+    const guard = () => {
+      if (signal?.aborted || this.closing) throw new GeminiError('已取消。')
+      if (this.state === 'error' || this.state === 'signed_out') {
+        throw new GeminiError('本条未发送。' + this.detail)
+      }
+    }
+    guard()
     clearTimeout(this.idleTimer)
     this.busy++
+    // 同一账号的首页会同步草稿。排到网页确认收件为止，之后各页并行等结果。
+    const previous = this.nextSubmission
+    const turn = Promise.withResolvers()
+    const canceled = Promise.withResolvers()
+    this.nextSubmission = previous.then(() => turn.promise)
     let page
-    let ready = false
-    const cancel = () => { void page?.close().catch(() => {}) }
+    const cancel = () => {
+      canceled.resolve()
+      void page?.close().catch(() => {})
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
     try {
+      await Promise.race([previous, canceled.promise])
+      guard()
       const context = await this.getContext()
-      if (signal?.aborted || this.closing) throw new GeminiError('已取消。')
+      guard()
       page = await context.newPage()
-      signal?.addEventListener('abort', cancel, { once: true })
-      if (signal?.aborted) throw new GeminiError('已取消。')
-      await checkPage(page)
-      ready = true
+      guard()
+      await page.goto(HOME, { waitUntil: 'commit', timeout: 30000 })
+      await checkSession(page)
+      const editor = await emptyEditor(page)
+      guard()
       this.state = 'connected'
       this.detail = ''
-      return await work(page)
+      if (work) return await work(page, editor, guard, turn.resolve)
     } catch (error) {
-      if (signal?.aborted) throw new GeminiError('已取消。')
-      const failure = error instanceof GeminiError ? error : new GeminiError(
+      if (signal?.aborted || this.closing) throw new GeminiError('已取消。')
+      const failure = error instanceof GeminiError ? error : new PauseError(
         !page ? '无法启动 Gemini，请关闭专用登录窗口后重新检查。'
           : error.name === 'TimeoutError' ? '打开 Gemini 网页超时，请检查网络和登录状态。'
           : 'Gemini 页面连接中断，请检查网络和登录状态。')
-      if (failure.message === LOGIN_HINT) {
-        const changed = this.state !== 'signed_out'
-        this.state = 'signed_out'
-        if (changed && signal) this.onSessionChange?.()
-      } else if (!ready || !(error instanceof GeminiError)) {
-        this.state = 'error'
+      if (failure instanceof PauseError && this.state !== 'signed_out') {
+        const logout = failure.message === LOGIN_HINT
+        this.state = logout ? 'signed_out' : 'error'
+        this.detail = failure.message + ' 已暂停新提交，请在「模型服务 → Gemini 内置」检查连接后再重试。'
+        if (logout && signal) this.onSessionChange?.()
+        throw new GeminiError(this.detail)
       }
-      this.detail = failure.message
       throw failure
     } finally {
+      turn.resolve()
       signal?.removeEventListener('abort', cancel)
       await page?.close().catch(() => {})
       this.busy--
@@ -355,15 +406,15 @@ class DesktopGemini {
   async run(body, image, signal, onPreview) {
     const prompt = makePrompt(body, image)
     if (this.verification) await this.verification
-    return this.withPage(signal, async page => {
+    return this.withPage(signal, async (page, editor, guard, onReceipt) => {
       let submitted = false
       try {
-        await submit(page, prompt)
+        await submit(page, editor, prompt, guard)
         submitted = true
-        return await readReply(page, image, /json/i.test(prompt), onPreview)
+        return await readReply(page, image, /json/i.test(prompt), onPreview, onReceipt)
       } catch (error) {
         if (error.name !== 'TimeoutError') throw error
-        throw new GeminiError(submitted
+        throw new PauseError(submitted
           ? 'Gemini 等待' + (image ? '图片' : '文本') + '超时，请先查看专用窗口中的对话，未自动重发。'
           : 'Gemini 发送按钮未就绪，请检查专用窗口是否有提示。未自动重发。')
       }

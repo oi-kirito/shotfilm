@@ -10,7 +10,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.models import Asset, ModelEntry
 from app.services import storage
-from app.services.ark import ArkClient, ArkError, get_ark_client
+from app.services.ark import ArkClient, ArkError, chenyu, get_ark_client
 from app.services.model_catalog import resolve as resolve_model_entry
 from app.services.tasks.context import HandlerError, TaskContext
 from app.services.tasks.error_text import DB_BUSY_TEXT, internal_error_text, is_db_busy
@@ -112,6 +112,8 @@ async def pick_model(ctx: TaskContext, scene: str) -> ModelEntry:
         ctx.session, scene_model or ctx.param("model_str"), scene=scene
     )
     if entry is None:
+        if scene == "video_generation" and (scene_model or ctx.param("model_str")):
+            raise HandlerError("指定的视频模型不可用，请检查原渠道或重新选择视频模型")
         if str(scene_model or ctx.param("model_str") or "").startswith("gemini-desktop:"):
             raise HandlerError("请在桌面版「模型服务 → Gemini 内置」中登录后重试")
         label = {
@@ -201,8 +203,15 @@ async def ref_urls(ctx: TaskContext) -> list[str]:
 
 async def download_to_local(ctx: TaskContext, url: str, *, ext: str = ".png", prefix: str = "gen"):
     """上游产物 → 本地文件。返回 (绝对路径, 对外 URL)。"""
-    client = get_ark_client()
-    data = await client.download(url)
+    result = getattr(ctx.task, "result", None) or {}
+    if (result.get("model") == chenyu.MODEL and ctx.task.upstream_task_id
+            and url == chenyu.content_url(ctx.task.upstream_task_id)):
+        # 仅同一任务的 /content 回退端点需要鉴权。直链和跨域重定向不带 Key。
+        client = get_ark_client(result.get("provider_key"))
+        chenyu.check_client(client)
+        data = await client.download(url, headers=client._headers())
+    else:
+        data = await get_ark_client().download(url)
     return storage.save_bytes(ctx.task.user_id, data, ext=ext, prefix=prefix)
 
 

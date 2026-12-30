@@ -15,7 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from app.config import get_settings
 from app.models import Asset, Conversation, ModelEntry
 from app.services import storage
-from app.services.ark import create_video_task, get_ark_client, poll_video_task
+from app.services.ark import chenyu, create_video_task, get_ark_client, poll_video_task
 from app.services.ark.mock import mock_video_bytes
 from app.services.ark.video import _openai_ref_limit
 from app.services.canvas_graph import missing_shot_setting
@@ -402,6 +402,49 @@ def task_shot_rules(ctx: TaskContext, prompt: str, audio_mode: str, *,
     return (f"\n\n【本镜角色与连戏】\n{rules}" if rules else ""), audio_mode
 
 
+async def _t8_canvas_prompt(ctx, source: str, duration: int, refs: list[str], audio_count: int) -> str:
+    """按画布实际提交顺序复用 H3 工作流编译器，避免串人、串音色。"""
+    from app.services.model_catalog import resolve
+    from app.services.production_prompts import compile_canvas_h3
+
+    ids = ctx.param("ref_asset_ids") or []
+    if len(refs) != len(ids):
+        raise HandlerError("晨羽 T8 参考图缺失，请检查角色和场景连线后再生成")
+    labels = ctx.param("canvas_reference_labels") or {}
+    names = {i: labels[key] for i, key in enumerate(ids, 1) if key in labels}
+    pictures = [f"visual reference ({names[i]})" if i in names else "visual reference"
+                for i in range(1, len(ids) + 1)]
+    if ctx.param("canvas_manual_first_frame") and pictures:
+        pictures[0] = "actual opening frame"
+    if opening := ctx.param("first_frame_url"):
+        refs.insert(0, await run_in_threadpool(storage.inline_image, storage.absolute_url(opening)))
+        pictures.insert(0, "previous frame for physical continuity")
+        names = {i + 1: name for i, name in names.items()}
+    if ctx.param("continuity_reference"):
+        frames = ctx.param("reference_image_urls") or []
+        if len(frames) != 1 or not frames[0]:
+            raise HandlerError("没有可用的上一镜尾帧，请先检查接戏连线")
+        refs.append(await run_in_threadpool(storage.inline_image, storage.absolute_url(frames[0])))
+        pictures.append("previous frame for physical continuity")
+    if len(refs) > chenyu.MAX_IMAGES:
+        raise HandlerError("晨羽 T8 最多接收 9 张图片（含接戏图），请移除多余连线")
+    if audio_count and not refs:
+        raise HandlerError("晨羽 T8 使用参考音频时至少需要 1 张参考图")
+    entry = await resolve(ctx.session, None, scene="text_generation")
+    try:
+        return await compile_canvas_h3(
+            source, duration, get_ark_client(entry.provider_key) if entry else None,
+            entry.upstream_model if entry else None, pictures=pictures, picture_names=names,
+            audio_count=audio_count, voice_actors=ctx.param("canvas_voice_actors"),
+            speaker=str(ctx.param("speaker") or "").strip(), dialogue=str(ctx.param("dialogue") or "").strip(),
+            audio_mode="silent" if ctx.param("generate_audio") is False else str(ctx.param("audio_mode") or "").strip(),
+            characters=ctx.param("characters"), scene=ctx.param("scene_name") or ctx.param("scene"),
+            scene_time=ctx.param("scene_time"),
+        )
+    except ValueError as exc:
+        raise HandlerError(str(exc)) from exc
+
+
 def _video_protocol_of(entry) -> str | None:
     caps = getattr(entry, "capabilities", None)
     if isinstance(caps, dict):
@@ -446,73 +489,90 @@ class VideoGenerate:
         resolution = ctx.param("resolution", "720p") or "720p"
         image_role = ctx.param("image_role", "first_frame") or "first_frame"
         transition_frame = ctx.param("first_frame_url")
+        t8 = chenyu.is_entry(entry)
+        if t8:
+            chenyu.check_client(client)
+            if ctx.param("source_video_asset_id") or ctx.param("ref_video_urls") or ctx.param("last_frame_url"):
+                raise HandlerError("晨羽 T8 只支持图片和音频参考，请移除源视频或指定尾帧")
+            if len(ctx.param("ref_audio_urls") or []) > chenyu.MAX_AUDIO:
+                raise HandlerError("晨羽 T8 最多支持 3 段参考音频")
+            resolution = chenyu.resolution_for(ctx.param("chenyu_t8_resolution") or resolution)
         # 严格接首帧只提交上一镜尾帧，无需再读取不会上传的整组大图。
-        refs = [] if transition_frame else await ref_urls(ctx)
+        refs = [] if transition_frame and not t8 else await ref_urls(ctx)
         lyrics = ctx.param("lyrics")
         music_style = ctx.param("music_style")
         audio_mode = _resolved_audio_mode(
             mode=ctx.param("audio_mode"),
-            generate_audio=bool(ctx.param("generate_audio", False)),
+            generate_audio=bool(ctx.param("generate_audio", t8)),
             lyrics=lyrics,
             music_style=music_style,
             speaker=ctx.param("speaker"),
             dialogue=ctx.param("dialogue"),
         )
-        cues = _task_cues(ctx, prompt, audio_mode)
-        context_rules, audio_mode = task_shot_rules(ctx, prompt, audio_mode, cues=cues)
-        if audio_mode == "silent":
-            prompt = silent_visual_prompt(prompt, str(ctx.param("speaker") or ""), ctx.param("characters"))
-        elif audio_mode not in {"voiceover", "mixed"}:
-            prompt = with_voice_rule(prompt, cues)
-        prompt += context_rules
+        if not t8:
+            cues = _task_cues(ctx, prompt, audio_mode)
+            context_rules, audio_mode = task_shot_rules(ctx, prompt, audio_mode, cues=cues)
+            if audio_mode == "silent":
+                prompt = silent_visual_prompt(prompt, str(ctx.param("speaker") or ""), ctx.param("characters"))
+            elif audio_mode not in {"voiceover", "mixed"}:
+                prompt = with_voice_rule(prompt, cues)
+            prompt += context_rules
 
-        if transition_frame:
-            prompt += f"\n\n{FRAME_CONTINUITY_RULE}"
+            if transition_frame:
+                prompt += f"\n\n{FRAME_CONTINUITY_RULE}"
         audio_refs = await run_in_threadpool(
             _audio_inputs,
             ctx.param("ref_audio_urls") if audio_mode != "silent" else [],
             seconds=float(ctx.param("ref_audio_seconds", 2) or 2),
             start_seconds=ctx.param("ref_audio_start_seconds"),
         )
-        if audio_refs and audio_mode == "singing":
-            prompt += "\n\n" + SINGING_REFERENCE_RULE
-        elif audio_refs and ctx.param("canvas_voice_actors"):
-            if (video_protocol or "").lower() == "media":
-                raise HandlerError("当前视频渠道不支持角色音色，请移除音色连线或选择支持参考音频的模型")
-            actor = ctx.param("canvas_voice_actors")[0]
-            prompt += f"\n\n参考音频只用于「{actor}」的音色。按本镜原台词发声，不复述样本内容，不唱歌，不加入样本背景音。"
-        elif audio_refs and not audio_mode:
-            prompt += f"\n\n{VOICE_CONTINUITY_RULE}"
-        mode_rule = audio_mode_rules(audio_mode, lyrics=lyrics, music_style=music_style)
-        if mode_rule:
-            prompt += f"\n\n{mode_rule}"
-        if audio_mode == "singing":
-            prompt += f"\n\n{SINGING_SEGMENT_RULE}"
-        if transition_frame and audio_mode == "singing":
-            prompt += f"\n\n{SINGING_CONTINUITY_RULE}"
-        first_frame, extra_refs = await run_in_threadpool(
-            _video_inputs, refs, image_role, transition_frame
-        )
+        if t8:
+            first_frame, extra_refs = None, refs
+            if ctx.param("canvas_node_id"):
+                prompt = await _t8_canvas_prompt(ctx, prompt, duration, refs, len(audio_refs))
+            elif transition_frame:
+                first_frame = await run_in_threadpool(storage.inline_image, storage.absolute_url(transition_frame))
+            prompt = chenyu.fit_prompt(prompt)
+        else:
+            if audio_refs and audio_mode == "singing":
+                prompt += "\n\n" + SINGING_REFERENCE_RULE
+            elif audio_refs and ctx.param("canvas_voice_actors"):
+                if (video_protocol or "").lower() == "media":
+                    raise HandlerError("当前视频渠道不支持角色音色，请移除音色连线或选择支持参考音频的模型")
+                actor = ctx.param("canvas_voice_actors")[0]
+                prompt += f"\n\n参考音频只用于「{actor}」的音色。按本镜原台词发声，不复述样本内容，不唱歌，不加入样本背景音。"
+            elif audio_refs and not audio_mode:
+                prompt += f"\n\n{VOICE_CONTINUITY_RULE}"
+            mode_rule = audio_mode_rules(audio_mode, lyrics=lyrics, music_style=music_style)
+            if mode_rule:
+                prompt += f"\n\n{mode_rule}"
+            if audio_mode == "singing":
+                prompt += f"\n\n{SINGING_SEGMENT_RULE}"
+            if transition_frame and audio_mode == "singing":
+                prompt += f"\n\n{SINGING_CONTINUITY_RULE}"
+            first_frame, extra_refs = await run_in_threadpool(
+                _video_inputs, refs, image_role, transition_frame
+            )
 
-        if ctx.param("canvas_node_id") and not transition_frame:
-            anchor = ctx.param("continuity_reference") is True
-            prompt += _canvas_reference_rules(ctx, len(refs), anchor)
-            if anchor:
-                frames = ctx.param("reference_image_urls") or []
-                if len(frames) != 1 or not frames[0]:
-                    raise HandlerError("没有可用的上一镜尾帧，请先检查接戏连线")
-                previous = await run_in_threadpool(storage.inline_image, storage.absolute_url(frames[0]))
-                extra_refs = [*extra_refs, previous]
-            if (video_protocol or "").lower() == "media":
-                if first_frame and extra_refs:
-                    raise HandlerError("当前视频渠道使用首帧时不能同时上传参考图，请选择其中一种")
-                limit = 9
-            elif getattr(client, "protocol", "") == "openai" and video_protocol != "muse2api":
-                limit = _openai_ref_limit(entry.upstream_model)
-            else:
-                limit = None
-            if limit and len(extra_refs) + bool(first_frame) > limit:
-                raise HandlerError(f"当前视频模型最多接收 {limit} 张图片（含接戏图），请移除多余连线再生成")
+            if ctx.param("canvas_node_id") and not transition_frame:
+                anchor = ctx.param("continuity_reference") is True
+                prompt += _canvas_reference_rules(ctx, len(refs), anchor)
+                if anchor:
+                    frames = ctx.param("reference_image_urls") or []
+                    if len(frames) != 1 or not frames[0]:
+                        raise HandlerError("没有可用的上一镜尾帧，请先检查接戏连线")
+                    previous = await run_in_threadpool(storage.inline_image, storage.absolute_url(frames[0]))
+                    extra_refs = [*extra_refs, previous]
+                if (video_protocol or "").lower() == "media":
+                    if first_frame and extra_refs:
+                        raise HandlerError("当前视频渠道使用首帧时不能同时上传参考图，请选择其中一种")
+                    limit = 9
+                elif getattr(client, "protocol", "") == "openai" and video_protocol != "muse2api":
+                    limit = _openai_ref_limit(entry.upstream_model)
+                else:
+                    limit = None
+                if limit and len(extra_refs) + bool(first_frame) > limit:
+                    raise HandlerError(f"当前视频模型最多接收 {limit} 张图片（含接戏图），请移除多余连线再生成")
         if getattr(client, "mock", False):
             path, url = await run_in_threadpool(
                 self._mock_video,
@@ -583,6 +643,8 @@ class VideoGenerate:
 
         ctx.task.upstream_task_id = upstream_id
         ctx.task.result = {
+            **({"h3_execution_prompt": prompt, "h3_workflow_id": entry.model_str,
+                "resolution": resolution} if t8 else {}),
             "upstream_task_id": upstream_id,
             "model": entry.upstream_model,
             "model_label": model_label(entry),
@@ -707,7 +769,7 @@ class VideoGenerate:
             model=entry,
             params={
                 "duration": seconds,
-                "resolution": ctx.param("resolution"),
+                "resolution": submitted.get("resolution") or ctx.param("resolution"),
                 "ratio": ctx.param("ratio"),
                 "last_frame_url": status.last_frame_url,
                 "singing_audio": bool((ctx.task.result or {}).get("singing_audio")),
@@ -733,6 +795,7 @@ class VideoGenerate:
         return TaskOutcome.done(
             result={
                 "prompt": prompt,
+                **{key: submitted[key] for key in ("h3_execution_prompt", "h3_workflow_id") if key in submitted},
                 "model": entry.upstream_model,
                 "model_label": model_label(entry),
                 "provider_key": entry.provider_key,

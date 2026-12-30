@@ -47,6 +47,7 @@ from app.services.canvas_graph import (
     shot_headers,
     topological_order,
 )
+from app.services.ark import chenyu
 from app.services.comfyui import MAX_REFERENCE_AUDIOS, audio_reference_slot_capacity, is_h3_video_workflow
 from app.services.dialogue import (
     align_shot_voice_directions, cue_ranges, rehearsal_seconds, shot_speech_lines, single_voice_owner,
@@ -837,7 +838,9 @@ def _voice_inputs(incoming: list[dict], nodes: dict[str, dict], data: dict, prom
         if (nodes[source].get("data", {}).get("params") or {}).get("instrumental"):
             raise ValueError(f"「{actor}」连接的是纯伴奏，请换成人声样本。")
         assigned.add(actor)
-    if data.get("execution_engine") != "comfyui" and not single_voice_owner(cues):
+    if (data.get("execution_engine") != "comfyui"
+            and not chenyu.is_target(data.get("model_str") or params.get("model_str"))
+            and not single_voice_owner(cues)):
         raise ValueError("当前接口仅支持单人音色参考，多人对话请拆镜或选择 H3 工作流。")
     return voices
 
@@ -1739,7 +1742,7 @@ async def _start_runnable_nodes(
                     if name and asset_id in ref_ids:
                         labels[asset_id] = name
             payload["canvas_reference_labels"] = labels
-            if _uses_comfy_engine(node_type, data):
+            if _uses_comfy_engine(node_type, data) or chenyu.is_target(payload.get("model_str")):
                 payload["canvas_manual_first_frame"] = "first_frame" in frames
             params = {key: value for key, value in params.items() if key not in payload}
         payload.update(params)

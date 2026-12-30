@@ -896,7 +896,7 @@ button.sh-member { font: inherit; font-size: 12px; cursor: pointer; }
 
 
 /* ---------- 服务详情里的「模型」一节（原「模型清单」弹窗，p8set2 改为内嵌） ---------- */
-.sh-set-models { margin-top: 18px; padding-top: 14px; border-top: 1px solid #24242b; }
+.sh-set-models { container-type: inline-size; margin-top: 18px; padding-top: 14px; border-top: 1px solid #24242b; }
 .sh-set-models-head { align-items: center; margin: 0 0 10px; }
 .sh-set-models-head small { display: inline-flex; align-items: center; gap: 4px; cursor: help; }
 .sh-set-models-head small svg { opacity: 0.7; }
@@ -963,13 +963,13 @@ button.sh-member { font: inherit; font-size: 12px; cursor: pointer; }
 .sh-set-models-cand .row:hover { background: #1f1f26; }
 .sh-set-models-cand .row small { color: #8a8a96; font-size: 11px; }
 
-.sh-set-models-list { display: grid; gap: 6px; }
+.sh-set-models-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .sh-set-models-list .row {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
+  gap: 8px 10px;
+  padding: 10px;
   border: 1px solid #25252c;
   border-radius: 9px;
   background: #17171c;
@@ -977,24 +977,30 @@ button.sh-member { font: inherit; font-size: 12px; cursor: pointer; }
 }
 .sh-set-models-list .row:hover { border-color: #33333c; }
 .sh-set-models-list .row.off { opacity: 0.6; }
-.sh-set-models-list .name { width: 170px; max-width: 100%; }
-.sh-set-models-list .id,
+.sh-set-models-list .name { min-width: 0; width: 100%; height: 32px; }
+.sh-set-models-list .sf-cs-btn { height: 32px; border-radius: 7px; }
+.sh-set-model-actions { display: flex; align-items: center; gap: 8px; }
+.sh-set-model-id, .sh-set-model-ref, .sh-set-model-generation { grid-column: 1 / -1; }
+.sh-set-model-id { display: flex; align-items: baseline; gap: 10px; color: #9696a4; font-size: 12px; line-height: 1.5; white-space: nowrap; }
+.sh-set-model-id .id { min-width: 0; color: #b9b9c5; white-space: normal; overflow-wrap: anywhere; user-select: text; }
+.sh-set-model-ref { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; border-top: 1px solid #292930; padding-top: 8px; }
+.sh-set-model-ref small { flex: 1 1 170px; color: #a6a6b3; font-size: 12px; line-height: 1.5; text-wrap: balance; }
+.sh-set-model-generation { justify-self: start; }
+@container (max-width: 375px) {
+  .sh-set-models-list .row { grid-template-columns: minmax(0, 1fr) auto; }
+  .sh-set-models-list .name { grid-column: 1 / -1; }
+}
+@container (max-width: 280px) {
+  .sh-set-models-head { display: grid; grid-template-columns: 1fr auto; justify-items: start; row-gap: 8px; }
+  .sh-set-models-head .sh-grow { display: none; }
+  .sh-set-models-head .sh-set-more { justify-self: end; }
+  .sh-set-model-id { display: grid; gap: 2px; }
+}
 .sh-set-models-cand .id { min-width: 0; max-width: 240px; overflow: hidden; color: #8a8a95; font-size: 11.5px; white-space: nowrap; text-overflow: ellipsis; word-break: normal; }
 .sh-set-switch.sm { flex: none; }
 @media (prefers-reduced-motion: reduce) {
   .sh-set-more-menu { animation: none; }
   .sh-set-models-list .row { transition: none; }
-}
-
-/* 一行放下：名字定宽，模型 ID 占剩余空间并截断，右侧操作不再被挤到下一行 */
-.sh-set-models-list .row { flex-wrap: nowrap; }
-.sh-set-models-list .row > .sh-grow { display: none; }
-.sh-set-models-list .name { flex: none; width: 150px; }
-.sh-set-models-list .id { flex: 1 1 0; max-width: none; }
-.sh-set-models-list .row > *:not(.name):not(.id) { flex: none; }
-@media (max-width: 980px) {
-  .sh-set-models-list .row { flex-wrap: wrap; }
-  .sh-set-models-list .id { flex-basis: 100%; order: 9; }
 }
 
 /* ===== q1125：按下态（原来只有悬停）、ComfyUI 读取失败行 ===== */

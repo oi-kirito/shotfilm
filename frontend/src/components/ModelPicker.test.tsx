@@ -137,6 +137,53 @@ describe('ModelPicker', () => {
     expect(onChange).toHaveBeenCalledWith('ark:usable')
   })
 
+  it.each([
+    ['chenyu-t8:minimax-h3-comfyui-max-10021', {}],
+    ['custom:future', { prompt_profile: 'h3' }],
+    ['custom:video', { video_protocol: 'media' }],
+  ] as const)('recognizes explicit and default H3 API targets without saving a selection (%s)', async (target, capabilities) => {
+    vi.mocked(get).mockResolvedValueOnce({ models: [
+      { model_str: 'ark:video', name: 'Other', is_default: true },
+      { model_str: target, name: 'Video', is_winner: true, capabilities },
+    ] })
+    const onChange = vi.fn()
+    const onH3ReferenceWorkflow = vi.fn()
+    const picker = (value: string) => (
+      <ModelPicker scene="video_generation" value={value} autoDefault={false}
+        onChange={onChange} onH3ReferenceWorkflow={onH3ReferenceWorkflow} />
+    )
+    const { rerender } = render(picker(''))
+    await waitFor(() => expect(onH3ReferenceWorkflow).toHaveBeenLastCalledWith(target))
+    rerender(picker('ark:video'))
+    expect(onH3ReferenceWorkflow).toHaveBeenLastCalledWith(null)
+    rerender(picker(target))
+    expect(onH3ReferenceWorkflow).toHaveBeenLastCalledWith(target)
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('keeps workflow ids separate from API models and respects explicit non-H3 profiles', async () => {
+    vi.mocked(get)
+      .mockResolvedValueOnce({ models: [
+        { model_str: 'custom:minimax-h3', name: 'Generic', capabilities: { prompt_profile: 'generic' } },
+        { model_str: 'custom:locked', name: 'Unavailable', capabilities: { prompt_profile: 'h3' }, is_winner: true, available: false },
+      ] })
+      .mockResolvedValueOnce({ items: [
+        { id: 'u24', name: 'U24', output_type: 'video', prompt_profile: 'h3' },
+        { id: 'first', name: 'First', output_type: 'video', prompt_profile: 'h3', field_map: { first_frame: 'image' } },
+      ] })
+    const onH3ReferenceWorkflow = vi.fn()
+    const picker = (value: string) => (
+      <ModelPicker scene="video_generation" value={value} autoDefault={false} includeComfyWorkflows
+        onChange={vi.fn()} onH3ReferenceWorkflow={onH3ReferenceWorkflow} />
+    )
+    const { rerender } = render(picker('__comfy_workflow__:u24'))
+    await waitFor(() => expect(onH3ReferenceWorkflow).toHaveBeenLastCalledWith('u24'))
+    for (const value of ['__comfy_workflow__:first', 'custom:minimax-h3', '']) {
+      rerender(picker(value))
+      expect(onH3ReferenceWorkflow).toHaveBeenLastCalledWith(null)
+    }
+  })
+
   it('does not continuously retry an automatic replacement rolled back by the server', async () => {
     const onChange = vi.fn()
     const picker = (value: string) => (

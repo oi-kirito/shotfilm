@@ -23,6 +23,7 @@ async def test_truncated_outline_never_replaces_existing_episodes(monkeypatch):
     monkeypatch.setattr(comic, "pick_model", AsyncMock(return_value=entry))
     monkeypatch.setattr(comic, "resolve_system_prompt", AsyncMock(return_value=""))
     monkeypatch.setattr(comic, "_production_rules", AsyncMock(return_value=""))
+    monkeypatch.setattr(comic, "_official_h3_target", AsyncMock(return_value=False))
     malformed = '{"characters":[{"name":"甲"}],"episodes":[{"title":"半截'
     response = {"choices": [{"message": {"content": malformed}}]}
     client = SimpleNamespace(protocol="openai", enabled=True, stream_chat=AsyncMock(return_value=response))

@@ -53,6 +53,7 @@ async def test_thirty_second_grouping_requires_model_duration_support(monkeypatc
     entry = SimpleNamespace(specs={"duration": durations})
     monkeypatch.setattr(comic, "_production_rules", AsyncMock(return_value=""))
     monkeypatch.setattr(comic, "resolve_model_entry", AsyncMock(return_value=entry))
+    monkeypatch.setattr("app.services.model_catalog.resolve", comic.resolve_model_entry)
 
     assert await comic._clip_group_limit(ctx, project, None) == expected
 
@@ -268,6 +269,7 @@ async def test_live_action_h3_saves_a_single_fifteen_second_clip_with_four_cuts(
             if api:
                 monkeypatch.setattr(comic, "resolve_model_entry", AsyncMock(return_value=SimpleNamespace(
                     upstream_model="minimax-h3-720p", provider_key="qy", capabilities={})))
+                monkeypatch.setattr("app.services.model_catalog.resolve", comic.resolve_model_entry)
             monkeypatch.setattr(comic, "get_ark_client", lambda _key: object())
             monkeypatch.setattr(comic, "ark_chat", AsyncMock(return_value=SimpleNamespace(
                 text=json.dumps({"shots": shots}))))

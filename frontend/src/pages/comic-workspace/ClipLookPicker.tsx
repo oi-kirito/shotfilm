@@ -4,6 +4,7 @@
    只改片段上的选择，不改素材本身；选择变了的段已有成片会标过期。 */
 import { useMemo, useState } from 'react'
 import { Images } from 'lucide-react'
+import ChipSelect from '../../components/ChipSelect'
 import { put, thumbUrl } from '../../lib/api'
 import { friendlyError } from '../../lib/friendlyError'
 import { useToast } from '../../lib/store'
@@ -113,37 +114,28 @@ export default function ClipLookPicker({ projectId, episodeId, clip, clips, frag
               {shownUrl && <img src={thumbUrl(shownUrl, 80)} alt="" />}
               <span className="sh-clook-name">{a.name}</span>
             </>}
-            {canChoose && <select
-              aria-label={`${a.name}的片段形象`}
+            {canChoose && <ChipSelect dark menuMaxHeight={240}
+              ariaLabel={`${a.name}的片段形象`}
               value={current?.id || ''}
               disabled={disabled || !!busy}
-              onChange={(e) => void apply(a, e.currentTarget.value, eligible.slice(0, last + 1))}
+              onChange={(id) => {
+                if (id !== (current?.id || '')) void apply(a, id, eligible.slice(0, last + 1))
+              }}
               title="选了以后，出片用这套定妆图；和上一段用的不一样时，这一段不接上一段的结尾画面"
-            >
-              <option value="">{autoLabel}</option>
-              {looks.map((l, i) => (
-                <option key={l.id} value={l.id}>
-                  {lookName(l.label, i + 1)}{l.url === a.image_url ? '（当前）' : ''}
-                </option>
-              ))}
-            </select>}
+              options={[{ value: '', label: autoLabel }, ...looks.map((l, i) => ({
+                value: l.id, label: lookName(l.label, i + 1) + (l.url === a.image_url ? '（当前）' : ''),
+              }))]}
+            />}
             {eligible.length > 1 && canChoose ? (
-              <select
+              <ChipSelect dark menuMaxHeight={240}
                 className="sh-clook-until"
-                aria-label={a.name + '的形象应用范围'}
+                ariaLabel={a.name + '的形象应用范围'}
                 value={endpoint.id}
                 disabled={disabled || !!busy}
-                onChange={(e) => {
-                  const id = e.currentTarget.value
-                  setUntil((m) => ({ ...m, [a.id]: id }))
-                }}
+                onChange={(id) => setUntil((m) => ({ ...m, [a.id]: id }))}
                 title="下次选形象时一起应用到这几段（只算这个角色出场的段）"
-              >
-                <option value={clip.id}>只这一段</option>
-                {eligible.slice(1).map((c) => (
-                  <option key={c.id} value={c.id}>到片段 {numberOf(c)}</option>
-                ))}
-              </select>
+                options={eligible.map((c, i) => ({ value: c.id, label: i ? '到片段 ' + numberOf(c) : '只这一段' }))}
+              />
             ) : null}
             {!!a.look_plans?.length && <span className="sh-clook-voice">声音 · {eff.voicePlan && `${eff.voicePlan.label} · `}{voiceName}</span>}
             {busy === a.id ? <span className="sh-clook-busy">保存中…</span> : null}

@@ -17,6 +17,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { ChevronDown, ChevronLeft, ChevronRight, Maximize2, Minimize2, Search } from 'lucide-react'
 import type { FrameChange } from './comic-workspace/ClipFrameSettings'
 import { ApiError, api, del, downloadFile, get, patch, post, thumbUrl, videoUrl } from '../lib/api'
+import { videoResolution } from '../lib/chenyuT8'
 import {
   rememberProjectTitle,
   rememberProjectView,
@@ -474,7 +475,7 @@ type EpisodeStat = {
   ok: boolean
   pct: number
   thumb: string | null
-  /** 11-27：视频模型是 U24（H3 工作流），这一集却是按普通分镜拆的（有镜头超过 5 秒），出片前要重拆。旧后端没有这个字段 */
+  /** 当前 H3 模型与本集已有分镜不匹配，出片前要重拆。旧后端没有这个字段 */
   split_mismatch?: boolean
 }
 
@@ -932,6 +933,7 @@ function ComicWorkspace() {
   const [videoModelLabel, setVideoModelLabel] = useState('')
   /* 分镜脚本页「分镜提示词格式」按钮上显示的实际格式（ModelPicker 按当前视频模型回报） */
   const [sbFormat, setSbFormat] = useState('')
+  const [sbH3Target, setSbH3Target] = useState<string | null>(null)
   /* 片段编辑区：默认看「分镜描述」（中文、按镜头），原始提示词收进「完整提示词」 */
   const [promptView, setPromptView] = useState<'desc' | 'raw'>('desc')
   const [expandedEditor, setExpandedEditor] = useState(false)
@@ -1161,7 +1163,6 @@ function ComicWorkspace() {
     const [w, h] = ratio.split(':').map((x) => Number(x))
     return w > 0 && h > 0 ? w / h : 9 / 16
   })()
-  const resolution = (cfg.resolution as string) || '720p'
   /* 三个模型选择要跟着项目走，否则刷新一次就丢回默认 */
   const modelsSeededFor = useRef<string | null>(null)
   const stageSaveSeq = useRef(0)
@@ -1846,6 +1847,7 @@ function ComicWorkspace() {
     ))
   const episodeVideoModelValue = episodeId ? episodeVideoModels[episodeId] || videoModel : ''
   const [h3ReferenceWorkflow, setH3ReferenceWorkflow] = useState<string | null>(null)
+  const resolution = videoResolution(episodeVideoModelValue || h3ReferenceWorkflow || sbH3Target || '', cfg)
   /* 出片前置条件：有没有可用的视频模型（API 渠道里的视频模型，或 ComfyUI 视频工作流）。
      null = 还没查到。新电脑没配任何 Key 时以前点「生成本片段」会提交一个必然失败的任务。 */
   const [videoModelsReady, setVideoModelsReady] = useState<boolean | null>(null)
@@ -3645,6 +3647,17 @@ function ComicWorkspace() {
     window.setTimeout(() => URL.revokeObjectURL(url), 2000)
   }
 
+  function extraLookNotice(targets: ProjectAsset[]) {
+    let extra = 0
+    for (const a of targets) {
+      if (a.kind !== 'character' || !a.look_plans || a.look_plans.length < 2) continue
+      const missing = a.look_plans.filter(plan => !a.looks?.some(look => look.id === plan.look_id))
+      // 第一套未出图的形象用作主图，其余才是额外请求。
+      extra += Math.max(0, missing.length - 1)
+    }
+    return extra ? `另有 ${extra} 套角色形象待补，预计生成 ${targets.length + extra} 张图。` : ''
+  }
+
   /* 出图要花额度：点下去先确认一次（对齐「重新出片」的二次确认）。 */
   const extractAll = async (kind?: string) => {
     const scope = kind ? KIND_LABELS[kind] || '素材' : '全部素材'
@@ -3657,7 +3670,7 @@ function ComicWorkspace() {
     }
     const yes = await ask.confirm({
       title: todo ? `生成 ${todo} 个还没有形象图的${kind ? scope : '素材'}？` : `一键生成${scope}？`,
-      body: local ? `使用本地 Krea2 生成 ${sheetSize} 近景和三视图，保留已有图片。` : `使用「${imageName}」生成还没出图或失败的${kind ? scope : '素材'}，保留已有图片。每张消耗一次出图额度，过程中可停止。`,
+      body: (local ? `使用本地 Krea2 生成 ${sheetSize} 近景和三视图，保留已有图片。` : `使用「${imageName}」生成还没出图或失败的${kind ? scope : '素材'}，保留已有图片。每张消耗一次出图额度，过程中可停止。`) + extraLookNotice(pending),
       okText: '开始生成',
     })
     if (!yes) return
@@ -3822,7 +3835,7 @@ function ComicWorkspace() {
     const names = targets.slice(0, 5).map(a => a.name).join('、') + (ids.length > 5 ? ' 等' : '')
     const yes = await ask.confirm({
       title: updateVisible ? `更新当前筛选的 ${ids.length} 张素材图？` : `重新生成选中的 ${ids.length} 个素材？`,
-      body: names + '\n' + (local ? `将用本地 Krea2 生成 ${sheetSize} 角色设定板并替换已选图片。` : `将用「${imageName}」重新生成并替换已选图片，每张消耗一次出图额度。`),
+      body: names + '\n' + (local ? `将用本地 Krea2 生成 ${sheetSize} 角色设定板并替换已选图片。` : `将用「${imageName}」重新生成并替换已选图片，每张消耗一次出图额度。`) + extraLookNotice(targets),
       okText: '开始生成',
       danger: true,
     })
@@ -3866,6 +3879,7 @@ function ComicWorkspace() {
   /* 11-27：拆分镜按视频模型决定拆法，没选视频模型就拆、之后换模型要重拆。
      12-09：不再单独弹框（以前和「重新生成分镜」「一次拆 N 集」连弹两次），改成并进那一个确认框里的一句话。 */
   function splitModelNote(epIds: string[]): string {
+    if (sbH3Target) return ''
     const missing = epIds.filter((eid) => !String(episodeVideoModels[eid] || videoModel || '').trim())
     if (!missing.length) return ''
     return epIds.length > 1 ? `其中 ${missing.length} 集还没选视频模型，之后换模型可能要重拆。` : '还没选视频模型，之后换模型可能要重拆。'
@@ -3898,7 +3912,7 @@ function ComicWorkspace() {
           /* 12-09：正文只留会丢什么、花不花钱 */
           return `会清掉现有的 ${fragments.length} 个镜头` +
             (prompted ? `、${prompted} 段提示词` : '') +
-            (rendered ? `和 ${rendered} 段成片（视频文件仍在素材库）` : '') +
+            (rendered ? `和 ${rendered} 段成片的关联（视频文件仍在素材库）` : '') +
             '，不能恢复。' +
             (hasShotMarks(script?.episodes.find((e) => e.id === episodeId)?.script_text)
               ? '剧本里有分镜标记，直接切分，不花钱。'
@@ -5414,13 +5428,13 @@ function ComicWorkspace() {
         })
       }
     }
-    /* 11-27：先拆分镜、后换 U24 的集，镜头时长和分组对不上，出片前要重拆 */
+    /* 先拆分镜、后换 H3 的集，镜头时长和分组对不上，出片前要重拆 */
     const mismatchEps = episodes.filter((e) => epStats[e.id]?.split_mismatch)
     if (mismatchEps.length) {
       todoItems.push({
         key: 'splitmm', tone: 'warn',
-        label: `第 ${mismatchEps.map((e) => e.index).join('、')} 集要按 U24 重拆分镜`,
-        title: '这几集是按普通分镜拆的（有镜头超过 5 秒），现在的视频模型是 U24（H3），要按 15 秒一组、每组 4–5 镜出片。点这里进第一集，再点「重拆本集」',
+        label: `第 ${mismatchEps.map((e) => e.index).join('、')} 集要按 H3 重拆分镜`,
+        title: '这些集的分镜不符合 H3 的 15 秒多镜头规则。点这里进入第一集，再点「重拆本集」。重拆会替换原分镜、提示词和成片关联。',
         onClick: () => { selectEpisode(mismatchEps[0].id); setEpDetail(true); void goStage('video') },
       })
     }
@@ -6532,7 +6546,7 @@ function ComicWorkspace() {
                       : assetRunStats.queued
                         ? `${assetRunStats.queued} 个排队中`
                         : assetRunStats.failed
-                          ? '可在素材卡片上重新生成'
+                          ? assetRunStats.ready < assets.length ? '点「全部生成」补齐失败和待生成的素材' : '可在素材卡片上重新生成'
                           : ''}
                   </span>
                   <div
@@ -6875,7 +6889,9 @@ function ComicWorkspace() {
                       <div className="sh-sb-eyebrow">剧本拆分结果</div>
                       <div className="sh-sb-title">分镜脚本</div>
                       <div className="sh-sb-desc">
-                        逐场设计分镜并自动调整。已生成的片段可随时查看、编辑和制作视频。
+                        {sbH3Target
+                          ? 'H3 默认按 15 秒一段拆分，每段包含多个镜头。短稿不凑时长。已有片段不会自动重拆。'
+                          : '逐场设计分镜并自动调整。已生成的片段可随时查看、编辑和制作视频。'}
                       </div>
                     </div>
                     <div className="sh-sb-tools">
@@ -6885,6 +6901,7 @@ function ComicWorkspace() {
                           scene="video_generation"
                           value={videoModel}
                           onPromptFormat={setSbFormat}
+                          onH3ReferenceWorkflow={setSbH3Target}
                           onChange={(model) => changeVideoModel(model)}
                           autoDefault={false}
                           includeComfyWorkflows
@@ -6972,9 +6989,9 @@ function ComicWorkspace() {
                               ) : s?.split_mismatch ? (
                                 <span
                                   className="sh-sb-badge warn"
-                                  title="这一集是按普通分镜拆的（有镜头超过 5 秒），现在的视频模型是 U24（H3），要按 15 秒一组、每组 4–5 镜出片。点「重拆本集」按 U24 重拆"
+                                  title="本集分镜不符合 H3 的 15 秒多镜头规则。重拆会替换原分镜、提示词和成片关联，视频文件仍在素材库。"
                                 >
-                                  要按 U24 重拆
+                                  要按 H3 重拆
                                 </span>
                               ) : unfinished ? (
                                 <span className="sh-sb-badge warn">出片未完成</span>
@@ -7519,7 +7536,7 @@ function ComicWorkspace() {
                             ) : null}
                             <div className="sh-ed-editor">
                               {currentClipApi && !currentPromptBusy ? (
-                                <OfficialPromptNote key={currentClipApi.id} warnings={officialNote?.warnings}
+                                <OfficialPromptNote key={`note-${currentClipApi.id}`} warnings={officialNote?.warnings}
                                   prompt={promptDirty ? promptDraft : currentClipApi.prompt || ''}
                                   duration={currentClipApi.duration_sec} shots={currentClipApi.shots || []} />
                               ) : null}
@@ -7560,7 +7577,7 @@ function ComicWorkspace() {
                                   </div>
                                 )
                               })() : currentClipApi && showDesc ? (
-                                <ClipShotsView key={currentClipApi.id} clip={currentClipApi} fragments={currentClip?.fragments || []} assets={assets}
+                                <ClipShotsView key={`shots-${currentClipApi.id}`} clip={currentClipApi} fragments={currentClip?.fragments || []} assets={assets}
                                   replay={shotReplay}
                                   onReplay={historyUrl && !previewVersion && !editingWide ? changeReplay : undefined}
                                   episodeIndex={curEp?.index}
@@ -8390,7 +8407,7 @@ function ComicWorkspace() {
       {frameTarget && currentClipApi?.id === frameTarget && currentClip && (
         <Suspense fallback={null}>
           <ClipFrameSettings key={frameTarget} clip={currentClipApi} members={currentClip.fragments}
-            number={clipNoOf(currentClipApi)} ratio={ratio} allowLast={!!h3ReferenceWorkflow}
+            number={clipNoOf(currentClipApi)} ratio={ratio} allowLast={!!h3ReferenceWorkflow && episodeVideoModelValue === COMFY_VIDEO_PREFIX + h3ReferenceWorkflow}
             mode={firstFrameModeOf(currentClip.fragments)} assets={assets} kinds={KIND_LABELS}
             inEpisode={asset => assetInEpisode(asset, curEp, importParts)}
             onSave={saveFrameSettings} onClose={() => setFrameTarget(null)} />

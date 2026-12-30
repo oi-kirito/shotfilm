@@ -32,6 +32,8 @@ class _Session:
         self.flushes = 0
 
     async def execute(self, _stmt):
+        if _stmt.column_descriptions[0]["entity"] is comic.ModelEntry:
+            return _Rows([])
         return _Rows(next(self._results))
 
     async def get(self, _model, _row_id):
@@ -88,7 +90,7 @@ def _ctx(session):
 
 
 def _phase_ctx(session, *, reuse=True, **params):
-    payload = {"episode_id": "e1", "reuse_prompts": reuse, **params}
+    payload = {"episode_id": "e1", "reuse_prompts": reuse, "models": {"video_generation": "test:video"}, **params}
     return SimpleNamespace(
         session=session,
         task=SimpleNamespace(result={"phase": "prompts"}),

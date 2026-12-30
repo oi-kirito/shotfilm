@@ -46,6 +46,7 @@ async def test_h3_long_dialogue_gets_a_budget_and_warns_without_retry(monkeypatc
         provider_key="text", upstream_model="planner")))
     monkeypatch.setattr(comic, "resolve_model_entry", AsyncMock(return_value=SimpleNamespace(
         upstream_model="minimax-h3-720p", provider_key="qy", capabilities={})))
+    monkeypatch.setattr("app.services.model_catalog.resolve", comic.resolve_model_entry)
     monkeypatch.setattr(comic, "get_ark_client", lambda _key: object())
     monkeypatch.setattr(comic, "ark_chat", chat)
     engine = create_async_engine("sqlite+aiosqlite://")
