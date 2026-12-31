@@ -458,7 +458,6 @@ function SceneModelPicker({
   }, [scene, reloadKey])
 
   useEffect(() => {
-    if (scene !== 'text_generation' && scene !== 'image_generation') return
     const refresh = () => setReloadKey(k => k + 1)
     window.addEventListener(REFRESH_MODELS_EVENT, refresh)
     return () => window.removeEventListener(REFRESH_MODELS_EVENT, refresh)

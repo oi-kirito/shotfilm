@@ -48,6 +48,21 @@ afterEach(() => {
 const trigger = () => screen.getByRole('button', { name: /^选择模型/ }) as HTMLButtonElement
 
 describe('ModelPicker', () => {
+  it('refreshes the home video default after adding and removing a model without remounting', async () => {
+    const video = { model_str: 'chenyu-t8:minimax-h3-comfyui-max-10021', name: '晨羽 T8', available: true, is_winner: true }
+    vi.mocked(get).mockResolvedValueOnce({ models: [] })
+      .mockResolvedValueOnce({ models: [video] })
+      .mockResolvedValueOnce({ models: [] })
+    const onChange = vi.fn()
+    render(<ModelPicker scene="video_generation" value="" autoDefault={false} onChange={onChange} onPromptFormat={() => undefined} />)
+    await waitFor(() => expect(trigger().textContent).toContain('未选视频模型'))
+    fireEvent(window, new Event('shuo:refresh-models'))
+    await waitFor(() => expect(trigger().textContent).toContain(video.name))
+    fireEvent(window, new Event('shuo:refresh-models'))
+    await waitFor(() => expect(trigger().textContent).toContain('未选视频模型'))
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
   const personal = { model_str: 'codex-personal:codex-text', provider_key: 'codex-personal', name: '我的 Codex · 文本' }
 
   it('never auto-selects a personal model from browser recents or fallback, even when first', async () => {
